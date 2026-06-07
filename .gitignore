@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.env
+bin/
+lib/
+lib64/
+include/
+pyvenv.cfg
+*.wav
+*.mp3
+ recordings/
