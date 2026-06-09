@@ -1,203 +1,247 @@
-# Pro Climate Dialer 📞
+# Pro Climate Dialer v8.0
 
-AI-автообзвонщик для ООО «Про Климат» — автоматические звонки клиентам с предложением климатического оборудования.
+Омноканальная AI-платформа продаж для ООО «Про Климат» (Владивосток).
+
+Автоматические голосовые звонки через Yandex Realtime API, текстовый бот-продавец в MAX/Telegram, интеграция с Bitrix24.
 
 ## Архитектура
 
 ```
-Caller → SIP (Telphin) → FreeSWITCH → ESL → AI Agent (Python)
-                                              ↕
-                                      Yandex Realtime API
-                                    (STT + YandexGPT + TTS)
-```
-
-## Версии
-
-| Версия | Файл | STT | LLM | TTS | Латентность |
-|--------|------|-----|-----|-----|-------------|
-| v1 | `fs_ai_agent.py` | Yandex HTTP | OpenRouter | Yandex HTTP | ~6-8s |
-| v2 | `fs_ai_agent_v2.py` | Yandex gRPC | OpenRouter | Yandex gRPC | ~4-5s |
-| v3 | `fs_ai_agent_v3.py` | Yandex gRPC | OpenRouter | Yandex gRPC | ~4-5s |
-| v4 | `ari_agent_v4.py` | Yandex gRPC + Vosk | OpenRouter | Yandex gRPC | ~4s |
-| v5 | `fs_ai_agent_v5.py` | Yandex streaming gRPC | OpenRouter | Yandex gRPC | ❌ INVALID_ARGUMENT |
-| v6 | `fs_ai_agent_v6.py` | Yandex file gRPC | OpenRouter | Yandex gRPC v3 | ~12-15s/turn |
-| **v7** | `fs_ai_agent_v7.py` | **Yandex Realtime API** | **YandexGPT** | **Realtime API** | **~0.5-0.8s** |
-
-## v7 — Yandex Realtime API (текущая)
-
-Единый WebSocket-пайплайн: STT + YandexGPT + TTS + серверный VAD в одном соединении.
-
-### Ключевые преимущества v7:
-- **Латентность ~0.5-0.8s** вместо ~4.3s в v6
-- Серверный VAD (не нужен webrtcvad на клиенте)
-- Встроенный barge-in (клиент перебивает — бот замолкает)
-- Стриминг аудио в обоих направлениях (без файлового I/O для STT/TTS)
-- Одна WebSocket-связь вместо трёх отдельных API
-
-### Персонаж
-
-**Евгения (Женя)** — девушка-менеджер из ООО «Про Климат». Звонит клиентам предложить климатическое оборудование.
-
-- Голос: `jane` (cheerful) — молодой, дружелюбный женский голос
-- Стиль: тёплая, краткая, 8-12 слов за фразу
-- Серверный VAD: threshold=0.6, silence=600ms
-
-## Установка и запуск
-
-### Требования
-
-- Linux-сервер (Ubuntu/Debian)
-- FreeSWITCH с ESL (порт 8021)
-- SIP-транк (Telphin)
-- Python 3.10+
-- Yandex Cloud аккаунт с доступом к Realtime API
-
-### 1. Установка FreeSWITCH
-
-```bash
-# Установите FreeSWITCH (пример для Debian/Ubuntu)
-apt-get update && apt-get install -y freeswitch freeswitch-mod-esl freeswitch-mod-sofia
-```
-
-### 2. Настройка SIP-транка (Telphin)
-
-В `/etc/freeswitch/sip_profiles/external/telphin.xml`:
-
-```xml
-<include>
-  <gateway name="telphin">
-    <param name="username" value="ВАШ_SIP_ЛОГИН"/>
-    <param name="password" value="ВАШ_SIP_ПАРОЛЬ"/>
-    <param name="proxy" value="sip.telphin.com:5060"/>
-    <param name="register" value="true"/>
-  </gateway>
-</include>
-```
-
-### 3. Установка Python-зависимостей
-
-```bash
-cd /opt/ai-caller
-python3 -m venv .
-source bin/activate
-pip install aiohttp webrtcvad grpcio protobuf python-dotenv
-
-# Yandex Cloud SDK для gRPC STT/TTS
-pip install yandex-cloud-ml-sdk
-```
-
-### 4. Настройка переменных окружения
-
-Создайте `/opt/ai-caller/.env`:
-
-```env
-# Yandex Cloud (Realtime API)
-YC_REALTIME_API_KEY=your_yandex_api_key
-YC_REALTIME_FOLDER_ID=your_folder_id
-
-# Для v6 (fallback)
-YC_API_KEY=your_yandex_api_key
-YC_FOLDER_ID=your_folder_id
-
-# OpenRouter (для v6)
-OPENROUTER_API_KEY=your_openrouter_key
-
-# Тестовый номер
-TARGET_PHONE=+7XXXXXXXXXX
-```
-
-### 5. Настройка systemd-сервиса
-
-Создайте `/etc/systemd/system/fs-ai-agent.service`:
-
-```ini
-[Unit]
-Description=FreeSWITCH AI Agent v7 (Yandex Realtime API)
-After=freeswitch.service
-
-[Service]
-Type=simple
-WorkingDirectory=/opt/ai-caller
-ExecStart=/opt/ai-caller/bin/python3 /opt/ai-caller/fs_ai_agent_v7.py
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
-
-```bash
-systemctl daemon-reload
-systemctl enable fs-ai-agent
-systemctl start fs-ai-agent
-```
-
-### 6. Запуск тестового звонка
-
-```bash
-/opt/ai-caller/bin/python3 /opt/ai-caller/fs_ai_agent_v7.py --call
+┌──────────────────────────────────────────────────────────────┐
+│                     Сервер 1 (62.113.41.135)                 │
+│                                                               │
+│  ┌─────────────┐   ┌──────────────┐   ┌───────────────────┐ │
+│  │  FreeSWITCH  │◄──│  AI Core     │──►│  Yandex Realtime  │ │
+│  │  (ESL 8021)  │   │  CallHandler │   │  API (WebSocket)  │ │
+│  └──────┬───────┘   └──────┬───────┘   └───────────────────┘ │
+│         │                  │                                   │
+│         │           ┌──────┴───────┐                          │
+│         │           │  Scenario    │   ┌───────────────────┐ │
+│         │           │  Engine +    │   │  Voice Humanizer   │ │
+│         │           │  ПОАП        │   │  (fillers, pauses) │ │
+│         │           └──────────────┘   └───────────────────┘ │
+│         │                                                   │
+│  ┌──────┴───────────────────────────────────────────────┐   │
+│  │                   Middleware (FastAPI :8000)           │   │
+│  │  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌─────────┐ │   │
+│  │  │  Queue   │ │ Bitrix24 │ │ WhatCRM  │ │  Auth   │ │   │
+│  │  │  Manager │ │ Client   │ │ (mock)   │ │  + JWT  │ │   │
+│  │  └──────────┘ └──────────┘ └──────────┘ └─────────┘ │   │
+│  └──────────────────────────────────────────────────────┘   │
+│                          │                                    │
+│  ┌───────────────────────┴───────────────────────────────┐   │
+│  │                  SQLite WAL (db/ai_dialer.db)          │   │
+│  └───────────────────────────────────────────────────────┘   │
+│                                                               │
+│  ┌───────────────────────────────────────────────────────┐   │
+│  │                   Text Bot Seller                      │   │
+│  │  ┌────────────┐  ┌──────────────┐  ┌──────────────┐  │   │
+│  │  │  Handler   │  │   Cascade    │  │  Channel     │  │   │
+│  │  │  (50 sess) │  │   Manager    │  │  Router      │  │   │
+│  │  └────────────┘  └──────────────┘  └──────────────┘  │   │
+│  └───────────────────────────────────────────────────────┘   │
+└──────────────────────────────────────────────────────────────┘
 ```
 
 ## Структура проекта
 
 ```
 /opt/ai-caller/
-├── fs_ai_agent_v7.py       # v7 — Yandex Realtime API (текущая)
-├── fs_ai_agent_v6.py       # v6 — file-based gRPC (fallback)
-├── fs_ai_agent_v5.py       # v5 — streaming STT (не работает)
-├── fs_ai_agent_v4.py       # v4 — ARI + Vosk fallback
-├── fs_ai_agent_v3.py       # v3 — gRPC STT/TTS
-├── fs_ai_agent_v2.py       # v2 — gRPC STT/TTS
-├── fs_ai_agent.py          # v1 — HTTP STT/TTS
-├── yandex_speechkit.py     # Модуль Yandex SpeechKit (HTTP + gRPC)
-├── .env                    # Переменные окружения
-├── bin/                    # Python venv
-└── lib/                    # Python venv
+├── core/                   # Ядро телефонии
+│   ├── esl_client.py       # FreeSWITCH ESL клиент
+│   ├── realtime_client.py  # Yandex Realtime API (STT+GPT+TTS)
+│   ├── call_handler.py     # Оркестрация звонка + ScenarioEngine + VoiceHumanizer
+│   ├── audio_utils.py      # Утилиты работы с аудио (PCM/WAV/FIFO)
+│   └── vad.py              # Детекция голосовой активности (Silero + Simple)
+├── scenarios/              # Сценарии разговоров
+│   ├── base.py             # FSM: ScenarioState, ScenarioTransition
+│   ├── engine.py           # ScenarioEngine — управление состояниями
+│   ├── poap.py             # ПОАП (Присоединение→Ответ→Аргументация→Призыв)
+│   └── loader.py           # Загрузчик YAML-сценариев
+├── middleware/              # API и интеграции
+│   ├── app.py              # Инициализация приложения (singleton)
+│   ├── api.py              # FastAPI маршруты (17 эндпоинтов)
+│   ├── database.py         # SQLite WAL (calls_queue, deals_cache, callbacks, calls_history)
+│   ├── models.py           # Pydantic модели данных
+│   ├── queue.py            # Менеджер очереди звонков (max 1 параллельный)
+│   ├── classifier.py       # Intent-классификатор ([INTENT:tag] + keywords)
+│   ├── bitrix.py           # Bitrix24 REST API + OAuth2 + webhooks
+│   ├── whatcrm.py          # WhatCRM (mock) + DEF-маршрутизация + каскад
+│   └── auth.py             # API-key аутентификация + JWT
+├── humanizer/              # Озвучивание речи
+│   ├── humanizer.py        # VoiceHumanizer (fillers, pauses, emotions)
+│   └── presets.py          # Пресеты: default, formal, friendly, empathetic
+├── text_bot/               # Текстовый бот-продавец
+│   ├── handler.py          # TextBotHandler (50 сессий, 24/7)
+│   ├── cascade.py          # CascadeManager (MAX→Telegram→менеджер)
+│   └── channel_router.py   # DEF-маршрутизация (МТС→MAX, остальные→Telegram)
+├── ui/                     # Bitrix24 iframe
+│   ├── templates/deal.html # Карточка сделки с кнопкой «Позвонить»
+│   └── static/app.js       # JS логика iframe
+├── tests/                  # Тесты (184 теста)
+│   ├── unit/               # 6 модулей, ~100 тестов
+│   ├── integration/        # 2 модуля, ~13 тестов
+│   └── e2e/                # 1 модуль, 2 теста
+├── deploy/                 # Деплой
+│   ├── systemd/            # 2 service-файла
+│   ├── nginx/              # Реверс-прокси + SSL
+│   ├── cron/               # Ежедневная метрика
+│   └── docker-compose.dev.yml
+├── scripts/                # Утилиты
+│   ├── init_db.py          # Создание таблиц SQLite
+│   ├── load_def_codes.py   # Загрузка DEF-кодов
+│   ├── generate_audio_cache.py  # Генерация аудиокэша через Yandex TTS
+│   └── seed_scenarios.py   # Валидация и загрузка сценариев
+├── config/
+│   ├── settings.yaml       # Основной конфиг
+│   └── scenarios/          # YAML-сценарии
+│       ├── cold_call.yaml  # Холодный звонок (11 состояний)
+│       ├── follow_up.yaml  # Перезвон (12 состояний)
+│       └── confirmation.yaml # Подтверждение встречи (6 состояний)
+├── main.py                 # Точка входа
+├── requirements.txt        # Зависимости Python
+└── .env.example            # Шаблон переменных окружения
 ```
 
-## Yandex Realtime API
+## Ключевые возможности
 
-v7 использует Yandex Realtime API — единый WebSocket-пайплайн:
+### Голосовой ИИ-звонок
+- Yandex Realtime API: STT → YandexGPT → TTS за один WebSocket
+- Persona: Евгения/Женя, голос jane cheerful
+- TTFA ≤ 450 мс через FIFO-стриминг
+- Автоматическое распознавание намерений через [INTENT:tag]
+- Запись разговоров в WAV 8kHz
 
-- **URL**: `wss://ai.api.cloud.yandex.net/v1/realtime?model=gpt://<FOLDER_ID>/speech-realtime-250923`
-- **Аутентификация**: `Authorization: Api-Key <API_KEY>`
-- **Аудио**: PCM 16-bit LE, 8000 Hz (для телефонии)
-- **Протокол**: совместим с OpenAI Realtime API
-- **Доступные голоса**: alena, dasha, jane, oksana, omazh, zahar, ermil, filipp
-- **Стоимость**: ~7₽ за 60-секундный звонок
+### ПОАП-методология
+- Присоединение → Ответ → Аргументация → Призыв
+- Строго ОДНА попытка нажима (call_to_action)
+- Автоматический переход к предложению мессенджера при отказе
 
-### События протокола
+### Сценарии (FSM)
+- Холодный звонок: greeting → offer → objection_price (ПОАП) → appointment → confirm
+- Перезвон: greeting_callback → recall_context → appointment
+- Подтверждение: greeting_confirm → confirm_details → confirm
+- Глобальные переходы: не_звоните → messenger_offer из любого состояния
 
-| Событие | Направление | Описание |
-|---------|-------------|----------|
-| `session.update` | Клиент → Сервер | Настройка сессии (промпт, аудио, VAD) |
-| `input_audio_buffer.append` | Клиент → Сервер | Отправка аудио (base64 PCM) |
-| `response.create` | Клиент → Сервер | Запрос генерации ответа |
-| `input_audio_buffer.speech_started` | Сервер → Клиент | Клиент начал говорить (barge-in) |
-| `input_audio_buffer.speech_stopped` | Сервер → Клиент | Клиент замолчал |
-| `conversation.item.input_audio_transcription.completed` | Сервер → Клиент | Распознанный текст |
-| `response.output_audio.delta` | Сервер → Клиент | Чанк аудио ответа (base64 PCM) |
-| `response.done` | Сервер → Клиент | Ответ завершён |
+### Текстовый бот-продавец
+- MAX + Telegram через WhatCRM
+- DEF-маршрутизация: МТС→MAX, остальные→Telegram
+- Каскадная доставка: MAX 30 мин → Telegram 24 ч → задача менеджеру
+- До 50 параллельных сессий, 24/7
+- Эмодзи, сокращения, разделение длинных сообщений
 
-## Логирование
+### Bitrix24
+- Local App (серверное): iframe в карточке сделки
+- REST API: crm.deal.update, disk.file.upload
+- Webhooks: ONCRMDEAL_UPDATE
+- OAuth2 с автообновлением токенов
+
+### Voice Humanizer
+- 20% — filler-слова (эмм, ну, вот, значит)
+- 15% — паузы (многоточия)
+- 10% — естественные оговорки
+- Эмоциональные маркеры по состоянию сценария
+
+## Быстрый старт
+
+### Требования
+- Python 3.10+
+- FreeSWITCH с ESL
+- Telphin SIP-транк
+- Yandex Cloud API Key + Folder ID
+
+### Установка
 
 ```bash
-# Просмотр логов
-tail -f /var/log/fs-ai-agent.log
+# 1. Клонирование
+git clone https://github.com/ybatkovsky-jpg/pro-climate-dialer.git
+cd pro-climate-dialer
 
-# Статус сервиса
-systemctl status fs-ai-agent
+# 2. Создание venv
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+
+# 3. Настройка окружения
+cp .env.example .env
+# Заполнить .env реальными ключами
+
+# 4. Инициализация БД
+python scripts/init_db.py
+python scripts/seed_scenarios.py
+
+# 5. Генерация аудиокэша (опционально)
+python scripts/generate_audio_cache.py
+
+# 6. Запуск
+python main.py
 ```
 
-## Roadmap
+### Запуск через systemd
 
-- [ ] Предзаписанные приветствия и прощания (несколько вариантов интонации)
-- [ ] Сценарии диалога (ветвление в зависимости от ответов)
-- [ ] Слова-заполнители (ну, эм, вот) для естественности
-- [ ] Интеграция с CRM
-- [ ] Дашборд статистики звонков
-- [ ] Автодозвон по расписанию
+```bash
+# Установка сервисов
+cp deploy/systemd/*.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable fs-ai-dialer fs-ai-middleware
+systemctl start fs-ai-dialer fs-ai-middleware
+```
+
+### Nginx
+
+```bash
+cp deploy/nginx/ai-dialer.conf /etc/nginx/sites-available/
+ln -s /etc/nginx/sites-available/ai-dialer.conf /etc/nginx/sites-enabled/
+nginx -t && systemctl reload nginx
+```
+
+## API Endpoints
+
+| Метод | Путь | Описание |
+|-------|------|----------|
+| POST | `/api/calls/start` | Запустить звонок |
+| POST | `/api/calls/stop/{call_id}` | Остановить звонок |
+| GET | `/api/calls/status/{call_id}` | Статус звонка |
+| GET | `/api/calls/history` | История звонков |
+| GET | `/api/queue` | Текущая очередь |
+| POST | `/api/queue/add` | Добавить в очередь |
+| DELETE | `/api/queue/{call_id}` | Удалить из очереди |
+| GET | `/api/deals/{deal_id}` | Данные сделки |
+| POST | `/api/callbacks` | Запланировать перезвон |
+| GET | `/api/metrics/daily` | Метрики за день |
+| GET | `/api/health` | Health check |
+| GET | `/b24/install` | Установка Bitrix24 App |
+| POST | `/b24/handler` | Webhook от Bitrix24 |
+| GET | `/b24/deal/{deal_id}` | iframe сделки |
+| POST | `/webhooks/whatcrm` | Входящее сообщение WhatCRM |
+| POST | `/webhooks/whatcrm/status` | Статус доставки WhatCRM |
+
+## Тестирование
+
+```bash
+# Все тесты
+pytest tests/ -v
+
+# Только unit
+pytest tests/unit/ -v
+
+# С покрытием
+pytest tests/ --cov=. --cov-report=term-missing
+```
+
+## Конфигурация
+
+Основной файл: `config/settings.yaml`
+
+Переменные окружения (.env):
+- `YANDEX_API_KEY` — ключ Yandex Cloud
+- `YANDEX_FOLDER_ID` — ID каталога Yandex
+- `API_AUTH_KEY` — ключ аутентификации API
+- `OPENROUTER_API_KEY` — ключ OpenRouter (для текстового бота)
+- `BITRIX24_CLIENT_ID` — Client ID приложения Bitrix24
+- `BITRIX24_CLIENT_SECRET` — Client Secret приложения Bitrix24
+- `WHATCRM_API_KEY` — ключ WhatCRM API
 
 ## Лицензия
 
-Приватный проект ООО «Про Климат»
+Частный проект ООО «Про Климат».

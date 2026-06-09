@@ -1,0 +1,82 @@
+# Follow-up Scenario — Дожим
+# Про Климат v8 — повторный звонок заинтересованным клиентам
+
+name: follow_up
+display_name: "Дожим (Follow-up)"
+description: "Повторный звонок клиентам, которые ранее интересовались климатическим оборудованием"
+voice: jane
+emotion: cheerful
+max_turns: 15
+max_duration_s: 120
+push_attempts: 1
+
+greeting: "Здравствуйте! Это Женя из Про Климат. Вы ранее интересовались нашим оборудованием, звоню узнать — есть ли вопросы?"
+reprompt_phrase: "Вас не слышно. Вы ещё на линии?"
+farewell_positive: "Отлично, договорились! До встречи!"
+farewell_negative: "Понимаю. Если что — мы всегда на связи. Хорошего дня!"
+transfer_phrase: "Переключаю на специалиста, он ответит на все вопросы."
+
+system_prompt_template: ""
+
+intent_actions:
+  appointment: schedule
+  agree: schedule
+  confirm: schedule
+  refusal: push
+  cancel: hangup
+  not_interested: push
+  expensive: push
+  already_have: continue
+  no_time: callback
+  busy: callback
+  callback: callback
+  transfer: transfer
+  question: continue
+  greeting: continue
+
+keywords:
+  appointment:
+    - "записать"
+    - "приехать"
+    - "встретить"
+    - "замер"
+  refusal:
+    - "нет"
+    - "не нужно"
+    - "передумал"
+    - "отказ"
+  expensive:
+    - "дорого"
+    - "стоимость"
+    - "цена"
+  question:
+    - "сколько"
+    - "как"
+    - "когда"
+    - "какой"
+  callback:
+    - "перезвонить"
+    - "позже"
+    - "другое время"
+
+objections:
+  - intent: refusal
+    join: "Понимаю, решение может занять время."
+    answer: "Хочу напомнить — за вами закреплена скидка 15%, она действует ещё неделю."
+    argument: "Это реальная экономия — от 10 000 рублей на стандартной установке."
+    call_to_action: "Могу продлить скидку ещё на неделю, если вам нужно больше времени?"
+    push_allowed: true
+
+  - intent: expensive
+    join: "Понимаю, цена имеет значение."
+    answer: "Мы добавили рассрочку до 12 месяцев без переплат — это как раз для таких случаев."
+    argument: "Плюс ваша закреплённая скидка даёт минимальную цену на рынке Владивостока."
+    call_to_action: "Хотите, запишу на замер — специалист приедет и всё посчитает?"
+    push_allowed: true
+
+  - intent: not_interested
+    join: "Понимаю, планы могут меняться."
+    answer: "Просто хочу отметить — если решите позже, скидка уже не будет действовать."
+    argument: "Установка в сезон всегда дороже на 20-30%, сейчас самое выгодное время."
+    call_to_action: "Могу отправить расчёт на мессенджер — просто для информации?"
+    push_allowed: true

@@ -1,11 +1,46 @@
-__pycache__/
-*.pyc
+# Environment & secrets
 .env
+.env.bak
+.env.v7.bak
+
+# Database
+db/*.db
+db/*.db-wal
+db/*.db-shm
+
+# Python venv
+venv/
 bin/
 lib/
 lib64/
 include/
 pyvenv.cfg
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+
+# Logs
+*.log
+
+# Recordings
 *.wav
 *.mp3
- recordings/
+recordings/
+
+# Audio cache
+audio_cache/
+
+# B24 tokens
+config/b24_tokens.json
+
+# Backups
+*.bak

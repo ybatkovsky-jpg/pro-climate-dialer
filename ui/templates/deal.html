@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Звонки — Про Климат</title>
+    <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+    <div id="app">
+        <!-- Header -->
+        <header class="header">
+            <div class="header__logo">
+                <span class="header__icon">❄️</span>
+                <h1>AI Звонки</h1>
+                <span class="header__version">v8.0</span>
+            </div>
+            <div class="header__status">
+                <span id="server-status" class="status-dot status-dot--offline"></span>
+                <span id="server-status-text">Подключение...</span>
+            </div>
+        </header>
+
+        <!-- Main content -->
+        <main class="main">
+            <!-- Left panel: Current call -->
+            <section class="panel panel--call">
+                <h2 class="panel__title">📞 Текущий звонок</h2>
+                <div id="call-info" class="call-info">
+                    <div class="call-info__empty">Нет активных звонков</div>
+                </div>
+                <div class="call-controls" id="call-controls" style="display:none;">
+                    <button id="btn-stop-call" class="btn btn--danger">Завершить звонок</button>
+                </div>
+            </section>
+
+            <!-- Right panel: Queue + Stats -->
+            <section class="panel panel--queue">
+                <h2 class="panel__title">📋 Очередь звонков</h2>
+                <div id="queue-info" class="queue-info">
+                    <div class="queue-info__stats">
+                        <div class="stat">
+                            <span class="stat__value" id="queue-pending">0</span>
+                            <span class="stat__label">Ожидание</span>
+                        </div>
+                        <div class="stat">
+                            <span class="stat__value" id="queue-scheduled">0</span>
+                            <span class="stat__label">Запланировано</span>
+                        </div>
+                        <div class="stat">
+                            <span class="stat__value" id="queue-completed">0</span>
+                            <span class="stat__label">Завершено</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Add to queue form -->
+                <div class="queue-form">
+                    <h3>Добавить в очередь</h3>
+                    <div class="form-group">
+                        <label for="phone-input">Телефон</label>
+                        <input type="text" id="phone-input" placeholder="89141234567"
+                               class="form-input" maxlength="11">
+                    </div>
+                    <div class="form-group">
+                        <label for="scenario-select">Сценарий</label>
+                        <select id="scenario-select" class="form-input">
+                            <option value="cold_call">Холодный звонок</option>
+                            <option value="follow_up">Дожим</option>
+                            <option value="confirmation">Подтверждение</option>
+                        </select>
+                    </div>
+                    <button id="btn-add-queue" class="btn btn--primary">Добавить</button>
+                </div>
+            </section>
+        </main>
+
+        <!-- Bottom: Stats -->
+        <section class="panel panel--stats">
+            <h2 class="panel__title">📊 Статистика</h2>
+            <div id="stats-info" class="stats-grid">
+                <div class="stat-card">
+                    <span class="stat-card__value" id="stat-total">0</span>
+                    <span class="stat-card__label">Всего звонков</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-card__value" id="stat-appointments">0</span>
+                    <span class="stat-card__label">Записались</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-card__value" id="stat-callbacks">0</span>
+                    <span class="stat-card__label">Перезвонить</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-card__value" id="stat-refusals">0</span>
+                    <span class="stat-card__label">Отказы</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-card__value" id="stat-duration">0s</span>
+                    <span class="stat-card__label">Среднее время</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-card__value" id="stat-ttfa">0ms</span>
+                    <span class="stat-card__label">Средний TTFA</span>
+                </div>
+            </div>
+        </section>
+    </div>
+
+    <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,561 @@
+"""
+ESL Client — Pure Python FreeSWITCH Event Socket Library client.
+
+No dependency on python-ESL (swig). Uses raw TCP sockets with asyncio.
+
+Protocol: FreeSWITCH Event Socket Library (ESL)
+  - Connect to ESL (port 8021)
+  - Originate calls via Telphin SIP trunk
+  - Execute uuid_* commands
+  - Listen for events (CHANNEL_ANSWER, CHANNEL_HANGUP, etc.)
+
+Key design: Single reader coroutine that distributes messages
+to event handlers and API callers via asyncio.Queue.
+
+Constraints:
+  - MAX_CONCURRENT_CALLS = 1 (1 CPU / 1 GB RAM)
+  - Telphin SIP trunk on port 5080
+  - CallerID: 74212929876
+"""
+
+import asyncio
+import logging
+import os
+import re
+import stat
+import time
+from typing import Optional, Callable, Awaitable
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+ESL_HOST = os.getenv("ESL_HOST", "127.0.0.1")
+ESL_PORT = int(os.getenv("ESL_PORT", "8021"))
+ESL_PASSWORD = os.getenv("ESL_PASSWORD", "ClueCon")
+
+SIP_PROFILE = os.getenv("SIP_PROFILE", "telphin_out")
+CALLER_ID = os.getenv("CALLER_ID", "74212929876")
+CALLER_ID_NAME = os.getenv("CALLER_ID_NAME", "ProKlimat")
+
+MAX_CONCURRENT_CALLS = int(os.getenv("MAX_CONCURRENT_CALLS", "1"))
+
+FIFO_DIR = os.getenv("FIFO_DIR", "/tmp/ai_caller_fifos")
+RECORD_DIR = os.getenv("RECORD_DIR", "/var/records/ai_caller")
+
+
+# ---------------------------------------------------------------------------
+# ESL Protocol helpers
+# ---------------------------------------------------------------------------
+class ESLMessage:
+    """Parsed ESL message (command reply or event)."""
+
+    def __init__(self):
+        self.headers: dict[str, str] = {}
+        self.body: str = ""
+        self.content_type: str = ""
+
+    def get_header(self, name: str) -> str:
+        return self.headers.get(name, "")
+
+    @property
+    def reply_text(self) -> str:
+        return self.body.strip()
+
+    @property
+    def is_ok(self) -> bool:
+        return "+OK" in self.body or self.get_header("Reply-Text").startswith("+OK")
+
+
+def _parse_esl_headers(data: str) -> dict[str, str]:
+    """Parse ESL header lines into a dict."""
+    headers = {}
+    for line in data.split("\n"):
+        if ": " in line:
+            key, value = line.split(": ", 1)
+            headers[key.strip()] = value.strip()
+    return headers
+
+
+async def _read_esl_message(reader: asyncio.StreamReader) -> Optional[ESLMessage]:
+    """Read and parse an ESL message from the socket."""
+    msg = ESLMessage()
+
+    # Read headers until blank line
+    header_lines = []
+    while True:
+        try:
+            line_bytes = await reader.readline()
+        except (ConnectionError, asyncio.IncompleteReadError):
+            return None
+        if not line_bytes:
+            return None
+        line = line_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
+        if not line:
+            break
+        header_lines.append(line)
+
+    if not header_lines:
+        return None
+
+    msg.headers = _parse_esl_headers("\n".join(header_lines))
+    msg.content_type = msg.headers.get("Content-Type", "")
+
+    # Read body if Content-Length present
+    content_length = int(msg.headers.get("Content-Length", "0"))
+    if content_length > 0:
+        try:
+            body_bytes = await reader.readexactly(content_length)
+            msg.body = body_bytes.decode("utf-8", errors="replace")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            return None
+
+    return msg
+
+
+# ---------------------------------------------------------------------------
+# ESL Client — single reader architecture
+# ---------------------------------------------------------------------------
+class ESLClient:
+    """
+    Pure-Python async ESL client for FreeSWITCH.
+
+    Uses a SINGLE reader coroutine that reads all incoming messages
+    and dispatches them via asyncio.Queue. This avoids the race
+    condition where event_loop and api calls both try to read.
+
+    Message routing:
+      - "text/event-plain" → event handlers
+      - "command/reply" → reply_queue (for api/bgapi callers)
+      - "api/response" → reply_queue
+      - "text/disconnect-notice" → reconnect logic
+    """
+
+    def __init__(self):
+        self._reader: Optional[asyncio.StreamReader] = None
+        self._writer: Optional[asyncio.StreamWriter] = None
+        self._connected = False
+        self._authenticated = False
+        self._active_calls: dict[str, dict] = {}
+        self._event_handlers: dict[str, list[Callable]] = {}
+        self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_CALLS)
+        self._reader_task: Optional[asyncio.Task] = None
+        self._running = False
+
+        # Single queue for command replies
+        self._reply_queue: asyncio.Queue[ESLMessage] = asyncio.Queue()
+
+        # Pending bgapi futures
+        self._bgapi_futures: dict[str, asyncio.Future] = {}
+
+        # Command ID counter for correlating replies
+        self._cmd_lock = asyncio.Lock()
+
+    # ------------------------------------------------------------------
+    # Connection lifecycle
+    # ------------------------------------------------------------------
+    async def connect(self) -> bool:
+        """Connect and authenticate with FreeSWITCH ESL."""
+        try:
+            self._reader, self._writer = await asyncio.open_connection(
+                ESL_HOST, ESL_PORT
+            )
+
+            # Read the auth request
+            msg = await _read_esl_message(self._reader)
+            if not msg or msg.content_type != "auth/request":
+                logger.error("ESL: Expected auth/request, got: %s", msg)
+                return False
+
+            # Send auth
+            self._writer.write((f"auth {ESL_PASSWORD}\n\n").encode("utf-8"))
+            await self._writer.drain()
+            reply = await _read_esl_message(self._reader)
+            if not reply or not reply.is_ok:
+                logger.error("ESL: Authentication failed")
+                return False
+
+            self._connected = True
+            self._authenticated = True
+
+            # Subscribe to events
+            self._writer.write(
+                b"event plain CHANNEL_ANSWER CHANNEL_HANGUP CHANNEL_HANGUP_COMPLETE CUSTOM\n\n"
+            )
+            await self._writer.drain()
+            # Consume the subscription reply (before reader task starts)
+            sub_reply = await _read_esl_message(self._reader)
+            if not sub_reply or not sub_reply.is_ok:
+                logger.warning("ESL: Event subscription may have failed")
+
+            logger.info("ESL connected to %s:%s", ESL_HOST, ESL_PORT)
+
+            # Start the single reader task
+            self._running = True
+            self._reader_task = asyncio.create_task(self._reader_loop())
+
+            return True
+
+        except Exception as e:
+            logger.error("ESL connection failed: %s", e)
+            self._connected = False
+            return False
+
+    async def disconnect(self):
+        """Close ESL connection."""
+        self._running = False
+        if self._reader_task:
+            self._reader_task.cancel()
+            try:
+                await self._reader_task
+            except asyncio.CancelledError:
+                pass
+        if self._writer:
+            try:
+                self._writer.close()
+                await self._writer.wait_closed()
+            except Exception:
+                pass
+        self._connected = False
+        self._authenticated = False
+        logger.info("ESL disconnected")
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected and self._authenticated
+
+    # ------------------------------------------------------------------
+    # Single reader loop — THE ONLY PLACE that reads from socket
+    # ------------------------------------------------------------------
+    async def _reader_loop(self):
+        """
+        Background task: reads ALL incoming ESL messages and
+        routes them to the correct destination.
+
+        This is the ONLY coroutine that reads from self._reader.
+        All other operations send commands and await the reply_queue.
+        """
+        while self._running:
+            try:
+                msg = await _read_esl_message(self._reader)
+                if not msg:
+                    # Connection lost
+                    logger.warning("ESL: Connection lost")
+                    self._connected = False
+                    break
+
+                content_type = msg.content_type
+
+                if content_type == "text/event-plain":
+                    # This is an event — dispatch to handlers
+                    await self._dispatch_event(msg)
+
+                elif content_type in ("command/reply", "api/response",
+                                       "text/event-json"):
+                    # This is a reply to a command — put in reply queue
+                    await self._reply_queue.put(msg)
+
+                elif content_type == "text/disconnect-notice":
+                    logger.warning("ESL: Disconnect notice received")
+                    self._connected = False
+                    break
+
+                else:
+                    # Unknown message type — still put in reply queue
+                    # in case someone is waiting
+                    await self._reply_queue.put(msg)
+
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                logger.exception("Error in ESL reader loop")
+                await asyncio.sleep(0.5)
+
+        logger.info("ESL reader loop exited")
+
+    async def _dispatch_event(self, msg: ESLMessage):
+        """Parse an event message and dispatch to handlers."""
+        event_headers = _parse_esl_headers(msg.body)
+        event_name = event_headers.get("Event-Name", "UNKNOWN")
+        uuid = event_headers.get("Unique-ID", "")
+
+        event_data = {
+            "event_name": event_name,
+            "uuid": uuid,
+            "caller_id": event_headers.get("Caller-Caller-ID-Number", ""),
+            "destination": event_headers.get("Caller-Destination-Number", ""),
+            "answer_state": event_headers.get("Answer-State", ""),
+            "hangup_cause": event_headers.get("Hangup-Cause", ""),
+            "headers": event_headers,
+        }
+
+        if event_name == "CHANNEL_ANSWER":
+            self._active_calls[uuid] = {
+                "answered_at": time.time(),
+                "caller_id": event_data["caller_id"],
+                "destination": event_data["destination"],
+            }
+            await self._dispatch("CHANNEL_ANSWER", event_data)
+
+        elif event_name in ("CHANNEL_HANGUP", "CHANNEL_HANGUP_COMPLETE"):
+            self._active_calls.pop(uuid, None)
+            await self._dispatch("CHANNEL_HANGUP", event_data)
+
+        elif event_name == "CUSTOM":
+            event_data["subclass"] = event_headers.get("Event-Subclass", "")
+            await self._dispatch("CUSTOM", event_data)
+
+    # ------------------------------------------------------------------
+    # Event handling
+    # ------------------------------------------------------------------
+    def on(self, event_name: str, handler: Callable[[dict], Awaitable[None]]):
+        """Register an async event handler."""
+        self._event_handlers.setdefault(event_name, []).append(handler)
+
+    async def _dispatch(self, event_name: str, event_data: dict):
+        """Dispatch an event to all registered handlers."""
+        handlers = self._event_handlers.get(event_name, [])
+        for handler in handlers:
+            try:
+                await handler(event_data)
+            except Exception:
+                logger.exception("Error in event handler for %s", event_name)
+
+    # ------------------------------------------------------------------
+    # Low-level send/receive (ALL reads go through reply_queue)
+    # ------------------------------------------------------------------
+    async def _send_command(self, command: str):
+        """Send an ESL command."""
+        if not self._writer:
+            return
+        self._writer.write((command + "\n\n").encode("utf-8"))
+        await self._writer.drain()
+
+    async def _send_api(self, command: str) -> Optional[ESLMessage]:
+        """Send an API command and wait for the reply."""
+        async with self._cmd_lock:
+            await self._send_command(f"api {command}")
+            try:
+                # Wait for reply from the reader loop
+                return await asyncio.wait_for(self._reply_queue.get(), timeout=10.0)
+            except asyncio.TimeoutError:
+                logger.error("ESL API timeout: %s", command)
+                return None
+
+    async def _send_bgapi(self, command: str) -> Optional[str]:
+        """Send a background API command. Returns Job-UUID."""
+        async with self._cmd_lock:
+            await self._send_command(f"bgapi {command}")
+            try:
+                reply = await asyncio.wait_for(self._reply_queue.get(), timeout=10.0)
+            except asyncio.TimeoutError:
+                logger.error("ESL bgapi timeout: %s", command)
+                return None
+
+            if reply:
+                reply_text = reply.get_header("Reply-Text") or reply.body
+                if "+OK" in reply_text:
+                    job_uuid = reply_text.replace("+OK", "").strip()
+                    return job_uuid
+            return None
+
+    # ------------------------------------------------------------------
+    # Call origination
+    # ------------------------------------------------------------------
+    async def originate(
+        self,
+        destination: str,
+        caller_id: Optional[str] = None,
+        context: str = "public",
+        variables: Optional[dict] = None,
+    ) -> Optional[str]:
+        """
+        Originate a call through Telphin SIP trunk.
+
+        Uses synchronous `api` (not `bgapi`) like v7, with &park().
+        Returns the session UUID on success, None on failure.
+        Respects MAX_CONCURRENT_CALLS semaphore.
+        """
+        if not self.is_connected:
+            logger.error("Cannot originate: ESL not connected")
+            return None
+
+        async with self._semaphore:
+            cid = caller_id or CALLER_ID
+
+            # Build originate command — v7 style with &park()
+            var_str = (
+                f"origination_caller_id_number={cid},"
+                f"origination_caller_id_name={CALLER_ID_NAME},"
+                f"return_ring_ready=true"
+            )
+
+            if variables:
+                extra = ",".join(f"{k}={v}" for k, v in variables.items())
+                var_str += f",{extra}"
+
+            cmd = (
+                f"originate "
+                f"{{{var_str}}}"
+                f"sofia/gateway/{SIP_PROFILE}/{destination} "
+                f"&park()"
+            )
+
+            logger.info("Originating call to %s (CID: %s)", destination, cid)
+
+            # Use api (synchronous) — v7 pattern
+            result = await self._send_api(cmd)
+
+            if result:
+                result_text = result.body.strip()
+                logger.info("Originate result: %s", result_text[:200])
+
+                if "+OK" in result_text:
+                    # Extract UUID from response: +OK <uuid>
+                    match = re.search(
+                        r'[\w]{8}-[\w]{4}-[\w]{4}-[\w]{4}-[\w]{12}',
+                        result_text
+                    )
+                    if match:
+                        session_uuid = match.group(0)
+                        logger.info("Call originated, UUID=%s", session_uuid)
+                        return session_uuid
+                    else:
+                        logger.warning("Originate OK but no UUID found in: %s",
+                                       result_text[:100])
+                        return result_text.replace("+OK", "").strip()
+                else:
+                    logger.error("Originate failed: %s", result_text[:200])
+                    return None
+            else:
+                logger.error("Originate: no response from ESL")
+                return None
+
+    # ------------------------------------------------------------------
+    # FIFO pipe management
+    # ------------------------------------------------------------------
+    async def create_fifo(self, call_id: str) -> str:
+        """Create a named pipe (FIFO) for streaming audio."""
+        os.makedirs(FIFO_DIR, exist_ok=True)
+        fifo_path = os.path.join(FIFO_DIR, call_id)
+
+        if os.path.exists(fifo_path):
+            os.unlink(fifo_path)
+
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, lambda: os.mkfifo(fifo_path))
+        os.chmod(fifo_path, stat.S_IRUSR | stat.S_IWUSR)
+        logger.debug("Created FIFO: %s", fifo_path)
+        return fifo_path
+
+    async def remove_fifo(self, fifo_path: str):
+        """Remove a FIFO pipe."""
+        try:
+            if os.path.exists(fifo_path):
+                os.unlink(fifo_path)
+        except OSError:
+            logger.warning("Failed to remove FIFO: %s", fifo_path)
+
+    # ------------------------------------------------------------------
+    # Session commands
+    # ------------------------------------------------------------------
+    async def execute_uuid_cmd(self, uuid: str, app: str, args: str = "") -> bool:
+        """Execute a uuid_* FreeSWITCH API command."""
+        cmd = f"uuid_{app} {uuid} {args}".strip()
+        result = await self._send_api(cmd)
+        if result:
+            return "+OK" in result.body or result.is_ok
+        return False
+
+    async def playback(self, uuid: str, audio_path: str) -> bool:
+        """Play audio file to a session."""
+        return await self.execute_uuid_cmd(uuid, "broadcast", f"playback::{audio_path}")
+
+    async def start_record(self, uuid: str, record_path: Optional[str] = None) -> bool:
+        """Start recording a session."""
+        os.makedirs(RECORD_DIR, exist_ok=True)
+        path = record_path or os.path.join(RECORD_DIR, f"{uuid}.wav")
+        result = await self._send_api(f"uuid_record {uuid} start {path}")
+        return result is not None
+
+    async def stop_record(self, uuid: str) -> bool:
+        """Stop recording a session."""
+        path = os.path.join(RECORD_DIR, f"{uuid}.wav")
+        result = await self._send_api(f"uuid_record {uuid} stop {path}")
+        return result is not None
+
+    async def hangup(self, uuid: str, cause: str = "NORMAL_CLEARING") -> bool:
+        """Hang up a session."""
+        result = await self._send_api(f"uuid_kill {uuid} {cause}")
+        return result is not None
+
+    async def transfer(self, uuid: str, dest: str) -> bool:
+        """Transfer a session."""
+        result = await self._send_api(f"uuid_transfer {uuid} {dest}")
+        return result is not None
+
+    async def send_dtmf(self, uuid: str, dtmf: str) -> bool:
+        """Send DTMF to a session."""
+        result = await self._send_api(f"uuid_send_dtmf {uuid} {dtmf}")
+        return result is not None
+
+    async def broadcast(self, uuid: str, path: str) -> bool:
+        """Broadcast audio to a session."""
+        return await self.execute_uuid_cmd(uuid, "broadcast", f"playback::{path}")
+
+    # ------------------------------------------------------------------
+    # Audio streaming via FIFO
+    # ------------------------------------------------------------------
+    async def stream_pcm_to_fifo(
+        self,
+        fifo_path: str,
+        pcm_data: bytes,
+        chunk_size: int = 320,  # 20ms @ 8kHz 16-bit
+    ):
+        """Write PCM audio data to a FIFO pipe for FreeSWITCH playback."""
+        try:
+            loop = asyncio.get_running_loop()
+            fd = await loop.run_in_executor(
+                None, lambda: os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK)
+            )
+            try:
+                offset = 0
+                while offset < len(pcm_data):
+                    chunk = pcm_data[offset:offset + chunk_size]
+                    await loop.run_in_executor(None, lambda c=chunk: os.write(fd, c))
+                    offset += chunk_size
+                    await asyncio.sleep(0.02)  # Pace to real-time
+            finally:
+                await loop.run_in_executor(None, os.close, fd)
+        except OSError as e:
+            logger.error("FIFO write error (%s): %s", fifo_path, e)
+
+    # ------------------------------------------------------------------
+    # Status / diagnostics
+    # ------------------------------------------------------------------
+    @property
+    def active_call_count(self) -> int:
+        return len(self._active_calls)
+
+    @property
+    def active_calls(self) -> dict:
+        return dict(self._active_calls)
+
+    async def get_calls_count(self) -> int:
+        """Return number of active calls."""
+        if not self.is_connected:
+            return 0
+        result = await self._send_api("show calls count")
+        if result:
+            try:
+                return int(result.body.strip().split("\n")[0])
+            except (ValueError, IndexError):
+                return 0
+        return 0
+
+
+# ---------------------------------------------------------------------------
+# Singleton
+# ---------------------------------------------------------------------------
+esl_client = ESLClient()

@@ -1,0 +1,27 @@
+[Unit]
+Description=Pro Climate Dialer v8 — AI Sales Platform
+After=network.target freeswitch.service
+Wants=freeswitch.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/ai-caller
+EnvironmentFile=/opt/ai-caller/.env
+ExecStart=/opt/ai-caller/venv/bin/python main.py
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+# Resource limits (1 CPU / 1 GB RAM)
+MemoryMax=700M
+CPUQuota=100%
+
+# Security
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/ai-caller /tmp/ai_caller_fifos /var/records/ai_caller
+
+[Install]
+WantedBy=multi-user.target

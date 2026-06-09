@@ -1,0 +1,51 @@
+# Confirmation Scenario — Подтверждение встречи
+# Про Климат v8 — короткий звонок для подтверждения
+
+name: confirmation
+display_name: "Подтверждение встречи"
+description: "Звонок для подтверждения назначенной встречи или замера"
+voice: jane
+emotion: friendly
+max_turns: 8
+max_duration_s: 60
+push_attempts: 0
+
+greeting: "Здравствуйте! Это Женя, Про Климат. Звоню подтвердить нашу встречу на завтра. Вы готовы?"
+reprompt_phrase: "Вас не слышно. Подскажите, вы на линии?"
+farewell_positive: "Отлично, до завтра! Будем ждать."
+farewell_negative: "Жаль. Перенесём на другое время — наш специалист свяжется с вами."
+transfer_phrase: "Переключаю на специалиста для уточнения деталей."
+
+system_prompt_template: ""
+
+intent_actions:
+  confirm: schedule
+  agree: schedule
+  appointment: schedule
+  reschedule: callback
+  cancel: hangup
+  refusal: hangup
+  question: continue
+  transfer: transfer
+  greeting: continue
+
+keywords:
+  confirm:
+    - "да"
+    - "подтверждаю"
+    - "конечно"
+    - "приду"
+    - "жду"
+    - "готов"
+  reschedule:
+    - "перенести"
+    - "другое время"
+    - "не могу"
+    - "не получится"
+  cancel:
+    - "отмена"
+    - "не нужно"
+    - "отказ"
+    - "не приду"
+
+objections: []  # No objections in confirmation — keep it simple

@@ -1,0 +1,225 @@
+"""
+Database Models — SQLite schema and ORM-like models.
+
+Uses Repository pattern for future PostgreSQL migration.
+SQLite with WAL mode for MVP (1 CPU / 1 GB RAM).
+"""
+
+import json
+import logging
+import os
+import sqlite3
+import time
+from dataclasses import dataclass, field, asdict
+from typing import Optional
+from enum import Enum
+
+logger = logging.getLogger(__name__)
+
+DB_PATH = os.getenv("DB_PATH", os.path.join(
+    os.path.dirname(os.path.dirname(__file__)), "db", "dialer.db"
+))
+
+
+# ---------------------------------------------------------------------------
+# Enums
+# ---------------------------------------------------------------------------
+class CallOutcome(Enum):
+    APPOINTMENT = "appointment"
+    CALLBACK = "callback"
+    REFUSAL = "refusal"
+    NO_ANSWER = "no_answer"
+    BUSY = "busy"
+    TRANSFER = "transfer"
+    TIMEOUT = "timeout"
+    ERROR = "error"
+    CALLER_HANGUP = "caller_hangup"
+
+
+class DealStatus(Enum):
+    NEW = "new"
+    IN_PROGRESS = "in_progress"
+    APPOINTMENT_SET = "appointment_set"
+    CALLBACK_SCHEDULED = "callback_scheduled"
+    CLOSED_WON = "closed_won"
+    CLOSED_LOST = "closed_lost"
+
+
+class MessageType(Enum):
+    MAX = "max"           # MAX messenger (ЧтоCRM)
+    TELEGRAM = "telegram"  # Telegram (ЧтоCRM)
+
+
+# ---------------------------------------------------------------------------
+# Data models
+# ---------------------------------------------------------------------------
+@dataclass
+class CallRecord:
+    """Record of a completed call."""
+    id: Optional[int] = None
+    call_id: str = ""              # UUID
+    phone: str = ""
+    scenario: str = ""
+    deal_id: Optional[int] = None  # FK to Deal
+    status: str = "initiated"      # initiated, answered, completed, failed
+    outcome: str = ""              # CallOutcome value
+    duration_s: float = 0.0
+    ttfa_ms: Optional[float] = None
+    turns: int = 0
+    push_attempts: int = 0
+    barge_ins: int = 0
+    reprompts: int = 0
+    intents_json: str = "[]"       # JSON array of intent strings
+    hangup_cause: str = ""
+    recording_path: str = ""
+    started_at: float = 0.0
+    answered_at: float = 0.0
+    ended_at: float = 0.0
+    created_at: float = field(default_factory=time.time)
+
+    @property
+    def intents(self) -> list[str]:
+        return json.loads(self.intents_json) if self.intents_json else []
+
+    @intents.setter
+    def intents(self, value: list[str]):
+        self.intents_json = json.dumps(value, ensure_ascii=False)
+
+
+@dataclass
+class Deal:
+    """Deal / lead record linked to Bitrix24."""
+    id: Optional[int] = None
+    bitrix_deal_id: Optional[str] = None  # Bitrix24 deal ID
+    contact_name: str = ""
+    phone: str = ""
+    source: str = "call"             # call, message, manual
+    status: str = DealStatus.NEW.value
+    scenario: str = "cold_call"
+    last_call_id: Optional[str] = None
+    last_call_outcome: str = ""
+    callback_at: Optional[float] = None  # Unix timestamp
+    appointment_at: Optional[float] = None
+    notes: str = ""
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+
+
+@dataclass
+class MessageRecord:
+    """Record of a text message (MAX / Telegram via ЧтоCRM)."""
+    id: Optional[int] = None
+    deal_id: Optional[int] = None
+    channel: str = ""                # MessageType value
+    direction: str = "outbound"      # inbound, outbound
+    phone: str = ""
+    text: str = ""
+    cascade_step: int = 0
+    sent_at: Optional[float] = None
+    delivered_at: Optional[float] = None
+    read_at: Optional[float] = None
+    created_at: float = field(default_factory=time.time)
+
+
+@dataclass
+class DEFCode:
+    """DEF-code to operator mapping for cascade routing."""
+    id: Optional[int] = None
+    def_code: str = ""              # e.g. "914"
+    operator: str = ""              # e.g. "МТС", "Мегафон", "Билайн"
+    region: str = ""                # e.g. "Приморский край"
+    route: str = "max"              # "max" or "telegram"
+
+
+# ---------------------------------------------------------------------------
+# Database initialization
+# ---------------------------------------------------------------------------
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    call_id TEXT UNIQUE NOT NULL,
+    phone TEXT NOT NULL,
+    scenario TEXT NOT NULL DEFAULT 'cold_call',
+    deal_id INTEGER,
+    status TEXT NOT NULL DEFAULT 'initiated',
+    outcome TEXT NOT NULL DEFAULT '',
+    duration_s REAL NOT NULL DEFAULT 0.0,
+    ttfa_ms REAL,
+    turns INTEGER NOT NULL DEFAULT 0,
+    push_attempts INTEGER NOT NULL DEFAULT 0,
+    barge_ins INTEGER NOT NULL DEFAULT 0,
+    reprompts INTEGER NOT NULL DEFAULT 0,
+    intents_json TEXT NOT NULL DEFAULT '[]',
+    hangup_cause TEXT NOT NULL DEFAULT '',
+    recording_path TEXT NOT NULL DEFAULT '',
+    started_at REAL NOT NULL DEFAULT 0.0,
+    answered_at REAL NOT NULL DEFAULT 0.0,
+    ended_at REAL NOT NULL DEFAULT 0.0,
+    created_at REAL NOT NULL DEFAULT (strftime('%s','now')),
+    FOREIGN KEY (deal_id) REFERENCES deals(id)
+);
+
+CREATE TABLE IF NOT EXISTS deals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bitrix_deal_id TEXT,
+    contact_name TEXT NOT NULL DEFAULT '',
+    phone TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'call',
+    status TEXT NOT NULL DEFAULT 'new',
+    scenario TEXT NOT NULL DEFAULT 'cold_call',
+    last_call_id TEXT,
+    last_call_outcome TEXT NOT NULL DEFAULT '',
+    callback_at REAL,
+    appointment_at REAL,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT (strftime('%s','now')),
+    updated_at REAL NOT NULL DEFAULT (strftime('%s','now'))
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    deal_id INTEGER,
+    channel TEXT NOT NULL DEFAULT 'max',
+    direction TEXT NOT NULL DEFAULT 'outbound',
+    phone TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL DEFAULT '',
+    cascade_step INTEGER NOT NULL DEFAULT 0,
+    sent_at REAL,
+    delivered_at REAL,
+    read_at REAL,
+    created_at REAL NOT NULL DEFAULT (strftime('%s','now')),
+    FOREIGN KEY (deal_id) REFERENCES deals(id)
+);
+
+CREATE TABLE IF NOT EXISTS def_codes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    def_code TEXT UNIQUE NOT NULL,
+    operator TEXT NOT NULL DEFAULT '',
+    region TEXT NOT NULL DEFAULT '',
+    route TEXT NOT NULL DEFAULT 'max'
+);
+
+CREATE INDEX IF NOT EXISTS idx_calls_phone ON calls(phone);
+CREATE INDEX IF NOT EXISTS idx_calls_deal_id ON calls(deal_id);
+CREATE INDEX IF NOT EXISTS idx_calls_status ON calls(status);
+CREATE INDEX IF NOT EXISTS idx_deals_phone ON deals(phone);
+CREATE INDEX IF NOT EXISTS idx_deals_bitrix_id ON deals(bitrix_deal_id);
+CREATE INDEX IF NOT EXISTS idx_deals_status ON deals(status);
+CREATE INDEX IF NOT EXISTS idx_deals_callback ON deals(callback_at);
+CREATE INDEX IF NOT EXISTS idx_messages_deal_id ON messages(deal_id);
+CREATE INDEX IF NOT EXISTS idx_def_codes_code ON def_codes(def_code);
+"""
+
+
+def init_db(db_path: Optional[str] = None):
+    """Initialize the database schema."""
+    path = db_path or DB_PATH
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA journal_mode=WAL")  # WAL mode for better concurrency
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.executescript(SCHEMA_SQL)
+    conn.commit()
+    conn.close()
+    logger.info("Database initialized at %s", path)

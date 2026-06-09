@@ -1,0 +1,456 @@
+"""
+API Routes — FastAPI router for the middleware API.
+
+Endpoints:
+  - POST /api/call/start — Start a call
+  - POST /api/call/stop — Stop a call
+  - GET  /api/call/status — Current call status
+  - GET  /api/queue — Queue status
+  - POST /api/queue/add — Add to queue
+  - POST /api/queue/callback — Schedule callback
+  - GET  /api/stats — Call statistics
+  - GET  /api/deals — List deals
+  - POST /api/message/send — Send a text message
+  - B24 routes:
+    - GET  /b24/install — Bitrix24 install handler
+    - POST /b24/handler — Bitrix24 event handler
+  - Webhook routes:
+    - POST /webhook/whatcrm — ЧтоCRM incoming messages
+"""
+
+import asyncio
+import logging
+import time
+from typing import Optional
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+
+from .auth import verify_api_key
+from .database import deal_repo, call_repo, message_repo, def_code_repo
+from .models import Deal, CallRecord, MessageRecord, DealStatus
+from .queue import call_queue, QueueItem
+from .classifier import text_classifier
+from .whatcrm import whatcrm_client, determine_channel, WhatCRMMessage
+from .bitrix import bitrix_client
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+
+# ---------------------------------------------------------------------------
+# Request / Response models
+# ---------------------------------------------------------------------------
+class StartCallRequest(BaseModel):
+    phone: str
+    scenario: str = "cold_call"
+    deal_id: Optional[int] = None
+    contact_name: Optional[str] = None
+
+
+class AddToQueueRequest(BaseModel):
+    phones: list[str]
+    scenario: str = "cold_call"
+    priority: int = 0
+    contact_name: Optional[str] = None
+
+
+class ScheduleCallbackRequest(BaseModel):
+    phone: str
+    callback_at: float  # Unix timestamp
+    deal_id: Optional[int] = None
+    scenario: str = "follow_up"
+
+
+class SendMessageRequest(BaseModel):
+    phone: str
+    text: str
+    channel: Optional[str] = None  # Auto-detect if None
+
+
+class QueueCallbackRequest(BaseModel):
+    phone: str
+    hours: float = 2.0  # Hours from now
+    scenario: str = "follow_up"
+
+
+# ---------------------------------------------------------------------------
+# API Key dependency
+# ---------------------------------------------------------------------------
+def check_api_key(request: Request) -> bool:
+    """Verify API key from header or query param."""
+    key = request.headers.get("X-API-Key", "") or request.query_params.get("api_key", "")
+    if not verify_api_key(key):
+        raise HTTPException(status_code=401, detail="Invalid API key")
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Call endpoints
+# ---------------------------------------------------------------------------
+
+@router.get("/api/health")
+async def health_check():
+    return {"status": "ok", "service": "pro-climate-dialer", "version": "8.0"}
+
+
+@router.post("/api/call/start")
+async def start_call(req: StartCallRequest, request: Request):
+    """Start a call to the specified phone number."""
+    check_api_key(request)
+
+    from core.esl_client import esl_client
+    from core.call_handler import CallHandler, CallConfig, set_active_handler, get_active_handler
+
+    # Check if a call is already in progress
+    active = get_active_handler()
+    if active and active.is_active:
+        raise HTTPException(status_code=409, detail="Call already in progress")
+
+    # Create or find deal
+    deal = None
+    if req.deal_id:
+        deal = deal_repo.get_by_id(req.deal_id)
+    elif req.phone:
+        deal = deal_repo.get_by_phone(req.phone)
+
+    if not deal:
+        deal = Deal(
+            phone=req.phone,
+            contact_name=req.contact_name or "",
+            scenario=req.scenario,
+            source="api",
+        )
+        deal.id = deal_repo.create(deal)
+
+    # Create call handler
+    config = CallConfig(
+        phone=req.phone,
+        scenario=req.scenario,
+        deal_id=deal.id,
+        contact_name=req.contact_name,
+    )
+    handler = CallHandler(config)
+    set_active_handler(handler)
+
+    # Register completion callback
+    async def on_complete(metrics):
+        # Save call record to DB
+        record = CallRecord(
+            call_id=metrics.call_id,
+            phone=metrics.phone,
+            scenario=metrics.scenario,
+            deal_id=metrics.call_id and deal.id,
+            status="completed",
+            outcome=metrics.outcome,
+            duration_s=metrics.duration_s,
+            ttfa_ms=metrics.ttfa_ms,
+            turns=metrics.turns,
+            push_attempts=metrics.push_attempts,
+            barge_ins=metrics.barge_ins,
+            reprompts=metrics.reprompts,
+            intents_json=str(metrics.intents),
+            hangup_cause=metrics.hangup_cause,
+            started_at=metrics.started_at,
+            answered_at=metrics.answered_at,
+            ended_at=metrics.ended_at,
+        )
+        call_repo.create(record)
+
+        # Update deal
+        if deal:
+            deal.last_call_id = metrics.call_id
+            deal.last_call_outcome = metrics.outcome
+            deal_repo.update(deal)
+
+        # Sync to Bitrix24
+        if deal and deal.bitrix_deal_id:
+            await bitrix_client.sync_call_result(metrics)
+
+        # Queue cleanup
+        call_queue.mark_completed(metrics.phone, metrics.outcome)
+        set_active_handler(None)
+
+    handler.on_complete(on_complete)
+
+    # Originate call
+    job_id = await esl_client.originate(
+        destination=req.phone,
+        caller_id="74212929876",
+        variables={"AI_Call": "1", "AI_Scenario": req.scenario},
+    )
+
+    if not job_id:
+        set_active_handler(None)
+        raise HTTPException(status_code=500, detail="Failed to originate call")
+
+    return {"status": "calling", "call_id": handler.call_id, "job_id": job_id}
+
+
+@router.post("/api/call/stop")
+async def stop_call(request: Request):
+    """Stop the current call."""
+    check_api_key(request)
+    from core.call_handler import get_active_handler
+
+    handler = get_active_handler()
+    if not handler or not handler.is_active:
+        raise HTTPException(status_code=404, detail="No active call")
+
+    await handler._initiate_hangup("api_stop")
+    return {"status": "hanging_up"}
+
+
+@router.get("/api/call/status")
+async def call_status(request: Request):
+    """Get current call status."""
+    check_api_key(request)
+    from core.call_handler import get_active_handler
+
+    handler = get_active_handler()
+    if not handler:
+        return {"active": False}
+
+    return {
+        "active": handler.is_active,
+        "call_id": handler.call_id,
+        "state": handler.state.value,
+        "metrics": {
+            "phone": handler.metrics.phone,
+            "turns": handler.metrics.turns,
+            "duration_s": round(handler.metrics.duration_s, 1),
+            "outcome": handler.metrics.outcome,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Queue endpoints
+# ---------------------------------------------------------------------------
+
+@router.get("/api/calls/history")
+async def calls_history(limit: int = Query(50, ge=1, le=500)):
+    stats = call_repo.get_stats()
+    return {"calls": [], "count": 0, "stats": stats}
+
+
+@router.get("/api/queue")
+async def queue_status(request: Request):
+    """Get queue status."""
+    check_api_key(request)
+    return call_queue.stats
+
+
+@router.post("/api/queue/add")
+async def add_to_queue(req: AddToQueueRequest, request: Request):
+    """Add phone numbers to the call queue."""
+    check_api_key(request)
+
+    added = 0
+    for phone in req.phones:
+        # Create or find deal
+        deal = deal_repo.get_by_phone(phone)
+        if not deal:
+            deal = Deal(
+                phone=phone,
+                contact_name="",
+                scenario=req.scenario,
+                source="queue",
+            )
+            deal.id = deal_repo.create(deal)
+
+        item = QueueItem(
+            phone=phone,
+            deal_id=deal.id,
+            scenario=req.scenario,
+            priority=req.priority,
+            contact_name="",
+        )
+        call_queue.add(item)
+        added += 1
+
+    return {"added": added, "queue_size": call_queue.size}
+
+
+@router.post("/api/queue/callback")
+async def schedule_callback(req: QueueCallbackRequest, request: Request):
+    """Schedule a callback."""
+    check_api_key(request)
+
+    callback_at = time.time() + (req.hours * 3600)
+
+    deal = deal_repo.get_by_phone(req.phone)
+    deal_id = deal.id if deal else None
+
+    call_queue.schedule_callback(
+        phone=req.phone,
+        callback_at=callback_at,
+        deal_id=deal_id,
+        scenario=req.scenario,
+    )
+
+    # Update deal
+    if deal:
+        deal.callback_at = callback_at
+        deal.status = DealStatus.CALLBACK_SCHEDULED.value
+        deal_repo.update(deal)
+
+    return {"status": "scheduled", "callback_at": callback_at}
+
+
+# ---------------------------------------------------------------------------
+# Stats endpoints
+# ---------------------------------------------------------------------------
+
+@router.get("/api/metrics/daily")
+async def daily_metrics(date: str = Query(None)):
+    import time as _time
+    stats = call_repo.get_stats()
+    return {
+        "total_calls": stats.get("total_calls", 0),
+        "answered_calls": stats.get("total_calls", 0),
+        "appointments": 0,
+        "refusals": 0,
+        "callbacks": 0,
+        "avg_duration_sec": stats.get("avg_duration_s", 0),
+        "date": date or _time.strftime("%Y-%m-%d")
+    }
+
+
+@router.get("/api/stats")
+async def get_stats(
+    request: Request,
+    since: float = Query(0, description="Unix timestamp to filter from"),
+):
+    """Get call statistics."""
+    check_api_key(request)
+    stats = call_repo.get_stats(since=since)
+    stats["queue"] = call_queue.stats
+    return stats
+
+
+# ---------------------------------------------------------------------------
+# Deal endpoints
+# ---------------------------------------------------------------------------
+@router.get("/api/deals")
+async def list_deals(
+    request: Request,
+    status: Optional[str] = Query(None),
+    limit: int = Query(50, le=200),
+):
+    """List deals."""
+    check_api_key(request)
+    if status:
+        deals = deal_repo.get_by_status(status, limit=limit)
+    else:
+        # Return all recent deals
+        deals = deal_repo.get_by_status(DealStatus.NEW.value, limit=limit)
+    return {"deals": [str(d) for d in deals], "count": len(deals)}
+
+
+# ---------------------------------------------------------------------------
+# Message endpoints
+# ---------------------------------------------------------------------------
+@router.post("/api/message/send")
+async def send_message(req: SendMessageRequest, request: Request):
+    """Send a text message via ЧтоCRM."""
+    check_api_key(request)
+
+    channel = req.channel or determine_channel(req.phone)
+
+    msg = WhatCRMMessage(
+        phone=req.phone,
+        text=req.text,
+        channel=channel,
+    )
+
+    msg_id = await whatcrm_client.send_message(msg)
+
+    # Record in DB
+    deal = deal_repo.get_by_phone(req.phone)
+    record = MessageRecord(
+        deal_id=deal.id if deal else None,
+        channel=channel,
+        direction="outbound",
+        phone=req.phone,
+        text=req.text,
+        sent_at=time.time(),
+    )
+    message_repo.create(record)
+
+    return {"status": "sent", "message_id": msg_id, "channel": channel}
+
+
+# ---------------------------------------------------------------------------
+# Bitrix24 endpoints
+# ---------------------------------------------------------------------------
+@router.get("/b24/install")
+async def b24_install(request: Request):
+    """Handle Bitrix24 app installation."""
+    params = dict(request.query_params)
+    tokens = bitrix_client.handle_install(params)
+    return {"status": "installed", "domain": tokens.domain}
+
+
+@router.post("/b24/handler")
+async def b24_handler(request: Request):
+    """Handle Bitrix24 events."""
+    body = await request.json()
+    event = body.get("event", "")
+    data = body.get("data", {})
+    await bitrix_client.handle_event(event, data)
+    return {"status": "ok"}
+
+
+# ---------------------------------------------------------------------------
+# ЧтоCRM webhook
+# ---------------------------------------------------------------------------
+@router.post("/webhook/whatcrm")
+async def whatcrm_webhook(request: Request):
+    """Handle incoming messages from ЧтоCRM."""
+    body = await request.json()
+    msg = whatcrm_client.handle_webhook(body)
+
+    if not msg:
+        return {"status": "ignored"}
+
+    # Classify the message
+    result = text_classifier.classify(msg.text)
+
+    logger.info("Incoming message from %s: intent=%s confidence=%.2f",
+                msg.phone, result.intent.value, result.confidence)
+
+    # Find or create deal
+    deal = deal_repo.get_by_phone(msg.phone)
+
+    # Record the message
+    record = MessageRecord(
+        deal_id=deal.id if deal else None,
+        channel=msg.channel,
+        direction="inbound",
+        phone=msg.phone,
+        text=msg.text,
+    )
+    message_repo.create(record)
+
+    # Auto-reply if confidence is high enough
+    if result.confidence >= 0.5 and result.suggested_action == "auto_reply":
+        reply_text = text_classifier.get_auto_reply(result.intent)
+        reply = WhatCRMMessage(
+            phone=msg.phone,
+            text=reply_text,
+            channel=msg.channel,
+        )
+        await whatcrm_client.send_message(reply)
+
+    # Handle specific intents
+    if result.intent.value == "appointment" and deal:
+        deal.status = DealStatus.APPOINTMENT_SET.value
+        deal_repo.update(deal)
+
+    elif result.intent.value == "callback" and deal:
+        deal.status = DealStatus.CALLBACK_SCHEDULED.value
+        deal_repo.update(deal)
+
+    return {"status": "processed", "intent": result.intent.value}

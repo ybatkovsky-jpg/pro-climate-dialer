@@ -1,0 +1,31 @@
+[Unit]
+Description=Pro Climate AI Dialer v8.0
+After=network.target freeswitch.service
+Wants=freeswitch.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/ai-caller
+ExecStart=/opt/ai-caller/venv/bin/python main.py
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/opt/ai-caller
+MemoryMax=700M
+MemoryHigh=600M
+CPUQuota=80%
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ai-dialer
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/ai-caller/db /opt/ai-caller/logs /opt/ai-caller/audio_cache /tmp/proclimate
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,28 @@
+# Pro Climate Dialer v8 — Cron jobs
+# Add to crontab: crontab -e
+# Or copy to /etc/cron.d/ai-caller
+
+# Process due callbacks every 5 minutes
+*/5 * * * * root cd /opt/ai-caller && /opt/ai-caller/venv/bin/python -c "
+import sys; sys.path.insert(0, '.')
+from middleware.queue import call_queue
+items = call_queue.process_due_callbacks()
+if items:
+    print(f'Activated {len(items)} callbacks')
+" >> /var/log/ai-caller-cron.log 2>&1
+
+# Generate daily stats at 23:59
+59 23 * * * root cd /opt/ai-caller && /opt/ai-caller/venv/bin/python -c "
+import sys; sys.path.insert(0, '.')
+from middleware.database import call_repo
+import json, time
+stats = call_repo.get_stats(since=time.time() - 86400)
+with open('/var/log/ai-caller-daily-stats.json', 'w') as f:
+    json.dump(stats, f, ensure_ascii=False, indent=2)
+" >> /var/log/ai-caller-cron.log 2>&1
+
+# Clean up old FIFO pipes every hour
+0 * * * * root find /tmp/ai_caller_fifos -type p -mtime +1 -delete 2>/dev/null
+
+# Clean up old recordings (older than 30 days)
+0 3 * * * root find /var/records/ai_caller -name "*.wav" -mtime +30 -delete 2>/dev/null

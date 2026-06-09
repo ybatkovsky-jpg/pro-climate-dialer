@@ -42,7 +42,7 @@ YANDEX_FOLDER_ID = os.getenv("YC_REALTIME_FOLDER_ID", os.getenv("YC_FOLDER_ID", 
 # Realtime API settings
 REALTIME_MODEL = "speech-realtime-250923"
 REALTIME_VOICE = "jane"
-REALTIME_ROLE = "cheerful"  # jane supports: friendly, cheerful, neutral
+REALTIME_ROLE = ""  # Deprecated: Yandex Realtime API no longer supports role/emotion parameter
 REALTIME_RATE = 8000  # 8kHz for telephony
 REALTIME_VAD_THRESHOLD = 0.6   # Higher = less sensitive, reduces false triggers from echo
 REALTIME_VAD_SILENCE_MS = 600  # Longer silence required before responding
@@ -271,7 +271,6 @@ class RealtimeClient:
                     "output": {
                         "format": {"type": "audio/pcm", "rate": REALTIME_RATE},
                         "voice": REALTIME_VOICE,
-                        "role": REALTIME_ROLE,
                     }
                 }
             }

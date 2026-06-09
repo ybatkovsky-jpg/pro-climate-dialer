@@ -1,0 +1,74 @@
+# ============================================================================
+# Pro Climate AI Dialer v8.0 — Main Configuration
+# ============================================================================
+#
+# Environment variables (${VAR}) are resolved at startup via python-dotenv.
+# Create a .env file in the project root with your secrets.
+# ============================================================================
+
+server:
+  host: "0.0.0.0"
+  port: 8000
+  debug: false
+
+freeswitch:
+  esl_host: "127.0.0.1"
+  esl_port: 8021
+  esl_password: "ClueCon"
+  sip_gateway: "telphin"
+  caller_id: "74212929876"
+
+yandex:
+  api_key: "${YANDEX_API_KEY}"
+  folder_id: "${YANDEX_FOLDER_ID}"
+  model: "speech-realtime-250923"
+  voice: "jane"
+  emotion: "cheerful"
+
+persona:
+  name: "Евгения"
+  short_name: "Женя"
+  company: "ООО Про Климат"
+  city: "Владивосток"
+
+scenarios:
+  directory: "config/scenarios"
+  default: "cold_call"
+
+calls:
+  max_concurrent: 1
+  max_duration_sec: 300
+  max_turns: 20
+  silence_timeout_sec: 10
+  max_attempts: 3
+
+database:
+  path: "db/ai_dialer.db"
+  wal_mode: true
+
+bitrix24:
+  enabled: false
+  portal: ""
+  client_id: ""
+  client_secret: ""
+
+whatcrm:
+  enabled: false
+  api_key: ""
+  base_url: "https://api.whatcrm.ru/v1"
+
+humanizer:
+  preset: "default"
+
+text_bot:
+  max_sessions: 50
+  session_timeout_min: 30
+
+api:
+  auth_key: "${API_AUTH_KEY}"
+
+logging:
+  level: "INFO"
+  file: "logs/ai_dialer.log"
+  max_size_mb: 50
+  backup_count: 5
