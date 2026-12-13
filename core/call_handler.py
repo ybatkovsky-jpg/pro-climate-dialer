@@ -113,6 +113,7 @@ class CallMetrics:
     hangup_cause: str = ""
     caller_speech_ratio: float = 0.0
     outcome: str = ""  # "appointment", "callback", "refusal", "no_answer", "error"
+    deal_id: Optional[int] = None
 
 
 @dataclass
@@ -121,7 +122,7 @@ class CallConfig:
     phone: str = ""
     scenario: str = "cold_call"
     caller_id: Optional[str] = None
-    deal_id: Optional[str] = None  # Bitrix24 deal ID
+    deal_id: Optional[int] = None  # Local deal ID, resolved to Bitrix24 by repository
     contact_name: Optional[str] = None
     contact_data: Optional[dict] = None
     max_duration_s: int = MAX_CALL_DURATION_S
@@ -148,6 +149,7 @@ class CallHandler:
             call_id=self._call_id,
             phone=config.phone,
             scenario=config.scenario,
+            deal_id=config.deal_id,
         )
         self._session_uuid: Optional[str] = None  # FreeSWITCH UUID
         self._realtime: Optional[YandexRealtimeClient] = None
@@ -274,6 +276,7 @@ class CallHandler:
             logger.exception("Error in call %s", self._call_id[:8])
             await self._set_state(CallState.FAILED)
             self._metrics.hangup_cause = "internal_error"
+            self._metrics.outcome = "technical_failure"
         finally:
             await self._cleanup()
 
