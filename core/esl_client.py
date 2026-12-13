@@ -529,23 +529,49 @@ class ESLClient:
         pcm_data: bytes,
         chunk_size: int = 320,  # 20ms @ 8kHz 16-bit
     ):
-        """Write PCM audio data to a FIFO pipe for FreeSWITCH playback."""
+        """Write PCM16 with bounded backpressure and monotonic pacing.
+
+        FIFO operations are nonblocking; no executor jobs survive cancellation.
+        Failures propagate so the playback worker cannot count lost audio as delivered.
+        """
+        if not isinstance(pcm_data, bytes) or len(pcm_data) % 2:
+            raise ValueError("invalid PCM16")
+        if not isinstance(chunk_size, int) or chunk_size <= 0 or chunk_size % 2:
+            raise ValueError("invalid PCM chunk size")
+        if not pcm_data:
+            return
+        loop = asyncio.get_running_loop()
+        fd = os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0))
         try:
-            loop = asyncio.get_running_loop()
-            fd = await loop.run_in_executor(
-                None, lambda: os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK)
-            )
-            try:
-                offset = 0
-                while offset < len(pcm_data):
-                    chunk = pcm_data[offset:offset + chunk_size]
-                    await loop.run_in_executor(None, lambda c=chunk: os.write(fd, c))
-                    offset += chunk_size
-                    await asyncio.sleep(0.02)  # Pace to real-time
-            finally:
-                await loop.run_in_executor(None, os.close, fd)
-        except OSError as e:
-            logger.error("FIFO write error (%s): %s", fifo_path, e)
+            if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+                raise OSError("audio destination is not FIFO")
+            deadline = loop.time()
+            offset = 0
+            while offset < len(pcm_data):
+                end = min(offset + chunk_size, len(pcm_data))
+                stalled_until = loop.time() + 0.25
+                while offset < end:
+                    try:
+                        written = os.write(fd, pcm_data[offset:end])
+                    except BlockingIOError:
+                        if loop.time() >= stalled_until:
+                            raise TimeoutError("FIFO backpressure timeout")
+                        await asyncio.sleep(0.005)
+                        continue
+                    except InterruptedError:
+                        if loop.time() >= stalled_until:
+                            raise TimeoutError("FIFO write interrupted repeatedly")
+                        await asyncio.sleep(0)
+                        continue
+                    if written <= 0:
+                        raise OSError("FIFO write returned no progress")
+                    offset += written
+                    deadline += written / 16000
+                # Avoid bursts after a slow reader, without adding fixed sleep overhead.
+                deadline = max(deadline, loop.time())
+                await asyncio.sleep(max(0.0, deadline - loop.time()))
+        finally:
+            os.close(fd)
 
     # ------------------------------------------------------------------
     # Status / diagnostics
