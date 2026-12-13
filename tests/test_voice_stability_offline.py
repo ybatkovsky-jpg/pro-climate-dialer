@@ -1,6 +1,9 @@
 """Offline regression tests: no cloud credentials, SIP trunk or paid calls."""
 import asyncio
 import json
+import os
+import tempfile
+import stat
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -168,6 +171,74 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             player.submit(b"a")
         self.assertEqual(player.pending_bytes, 0)
+
+
+class FifoTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_fifo_preserves_pcm(self):
+        client = ESLClient()
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "audio")
+            os.mkfifo(path)
+            reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                pcm = bytes(range(256)) * 5
+                await client.stream_pcm_to_fifo(path, pcm)
+                self.assertEqual(os.read(reader, 4096), pcm)
+            finally:
+                os.close(reader)
+
+    async def test_partial_writes_are_retried(self):
+        client = ESLClient()
+        recorded = bytearray()
+        def write(fd, data):
+            count = min(2, len(data))
+            recorded.extend(data[:count])
+            return count
+        with patch("core.esl_client.os.open", return_value=123), \
+             patch("core.esl_client.os.fstat", return_value=type("Stat", (), {"st_mode": stat.S_IFIFO})()), \
+             patch("core.esl_client.os.write", side_effect=write), \
+             patch("core.esl_client.os.close") as close:
+            await client.stream_pcm_to_fifo("audio", b"abcdefgh", chunk_size=4)
+            self.assertEqual(recorded, b"abcdefgh")
+            close.assert_called_once_with(123)
+
+    async def test_backpressure_recovers(self):
+        client = ESLClient()
+        with patch("core.esl_client.os.open", return_value=123), \
+             patch("core.esl_client.os.fstat", return_value=type("Stat", (), {"st_mode": stat.S_IFIFO})()), \
+             patch("core.esl_client.os.write", side_effect=[BlockingIOError(), 4]) as write, \
+             patch("core.esl_client.os.close"):
+            await client.stream_pcm_to_fifo("audio", b"abcd")
+            self.assertEqual(write.call_count, 2)
+
+    async def test_backpressure_timeout_closes_descriptor(self):
+        client = ESLClient()
+        with patch("core.esl_client.os.open", return_value=123), \
+             patch("core.esl_client.os.fstat", return_value=type("Stat", (), {"st_mode": stat.S_IFIFO})()), \
+             patch("core.esl_client.os.write", side_effect=BlockingIOError()), \
+             patch("core.esl_client.os.close") as close:
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(client.stream_pcm_to_fifo("audio", b"abcd"), 1)
+            close.assert_called_once_with(123)
+
+    async def test_missing_reader_is_not_silent_success(self):
+        client = ESLClient()
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "audio")
+            os.mkfifo(path)
+            with self.assertRaises(OSError):
+                await client.stream_pcm_to_fifo(path, b"abcd")
+
+    async def test_ordinary_file_is_rejected(self):
+        client = ESLClient()
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "audio")
+            with open(path, "wb") as file:
+                file.write(b"unchanged")
+            with self.assertRaises(OSError):
+                await client.stream_pcm_to_fifo(path, b"abcd")
+            with open(path, "rb") as file:
+                self.assertEqual(file.read(), b"unchanged")
 
 
 if __name__ == "__main__":
