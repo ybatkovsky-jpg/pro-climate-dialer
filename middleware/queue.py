@@ -183,7 +183,7 @@ class CallQueue:
 
             self._current_item = None
 
-    def mark_failed(self, phone: str, reason: str = ""):
+    def mark_failed(self, phone: str, reason: str = "", *, retry: bool = True):
         """Mark a call as failed."""
         if self._current_item and self._current_item.phone == phone:
             item = self._current_item
@@ -191,14 +191,14 @@ class CallQueue:
             self._last_call_at = time.time()
 
             # Re-queue with retry if attempts remain
-            if item.attempt < MAX_RETRY_ATTEMPTS:
+            if retry and item.attempt < MAX_RETRY_ATTEMPTS:
                 retry_item = QueueItem(
                     phone=item.phone,
                     deal_id=item.deal_id,
                     scenario=item.scenario,
                     priority=max(item.priority - 1, 0),  # Lower priority on retry
                     attempt=item.attempt,
-                    scheduled_at=time.time() + RETRY_INTERVALS[min(item.attempt - 1, len(RETRY_INTERVALS) - 1)],
+                    scheduled_at=time.time() + RETRY_INTERVALS[max(0, min(item.attempt - 1, len(RETRY_INTERVALS) - 1))],
                     status=QueueItemStatus.PENDING,
                     contact_name=item.contact_name,
                     deal_data=item.deal_data,
@@ -209,7 +209,7 @@ class CallQueue:
                             time.strftime("%H:%M", time.localtime(retry_item.scheduled_at)))
             else:
                 item.status = QueueItemStatus.FAILED
-                logger.info("Max retries reached for %s", phone)
+                logger.info("Call marked failed without retry: reason=%s", reason)
 
             self._current_item = None
 
