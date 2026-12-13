@@ -299,7 +299,7 @@ class YandexRealtimeClient:
         """Signal interruption — stop current TTS generation."""
         msg = {"type": "interrupt"}
         if self._playback is not None:
-            self._playback.clear()
+            await self._playback.interrupt()
         await self._send_json(msg)
         self._state.is_speaking = False
         logger.debug("Sent interrupt signal")
