@@ -141,6 +141,7 @@ class ESLClient:
         self._event_handlers: dict[str, list[Callable]] = {}
         self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_CALLS)
         self._reader_task: Optional[asyncio.Task] = None
+        self._event_tasks: set[asyncio.Task] = set()
         self._running = False
 
         # Single queue for command replies
@@ -211,6 +212,12 @@ class ESLClient:
                 await self._reader_task
             except asyncio.CancelledError:
                 pass
+        # Cancel outstanding callbacks without awaiting the current callback itself.
+        tasks = [task for task in self._event_tasks if task is not asyncio.current_task()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         if self._writer:
             try:
                 self._writer.close()
@@ -249,7 +256,11 @@ class ESLClient:
 
                 if content_type == "text/event-plain":
                     # This is an event — dispatch to handlers
-                    await self._dispatch_event(msg)
+                    # Event callbacks may issue ESL commands or span an entire call.
+                    # Never await them in the sole socket reader.
+                    task = asyncio.create_task(self._dispatch_event(msg))
+                    self._event_tasks.add(task)
+                    task.add_done_callback(self._event_done)
 
                 elif content_type in ("command/reply", "api/response",
                                        "text/event-json"):
@@ -273,6 +284,11 @@ class ESLClient:
                 await asyncio.sleep(0.5)
 
         logger.info("ESL reader loop exited")
+
+    def _event_done(self, task: asyncio.Task):
+        self._event_tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("ESL event dispatch failed", exc_info=(type(task.exception()), task.exception(), task.exception().__traceback__))
 
     async def _dispatch_event(self, msg: ESLMessage):
         """Parse an event message and dispatch to handlers."""
