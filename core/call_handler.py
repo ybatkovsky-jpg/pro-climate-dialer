@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional, Callable, Awaitable
 
-from .esl_client import esl_client, FIFO_DIR
+from .esl_client import esl_client, FIFO_DIR, PersistentFifoWriter
 from .realtime_client import (
     YandexRealtimeClient, SessionConfig, IntentResult,
     create_realtime_client
@@ -152,6 +152,8 @@ class CallHandler:
         self._session_uuid: Optional[str] = None  # FreeSWITCH UUID
         self._realtime: Optional[YandexRealtimeClient] = None
         self._fifo_path: Optional[str] = None
+        self._fifo_writer: Optional[PersistentFifoWriter] = None
+        self._cleanup_started = False
         self._barge_in = BargeInDetector()
         self._silence_detector = SilenceTimeoutDetector(
             reprompt_timeout_s=REPROMPT_TIMEOUT_S,
@@ -244,7 +246,7 @@ class CallHandler:
                              self._call_id[:8])
                 await self._set_state(CallState.FAILED)
                 self._metrics.hangup_cause = "yandex_connection_failed"
-                await self._cleanup()
+                self._metrics.outcome = "technical_failure"
                 return
 
             await self._set_state(CallState.ACTIVE)
@@ -354,8 +356,11 @@ class CallHandler:
         # add post-TTS micro-pauses here if needed)
 
         # Stream to FreeSWITCH FIFO
-        if self._fifo_path and os.path.exists(self._fifo_path):
-            await esl_client.stream_pcm_to_fifo(self._fifo_path, pcm_data)
+        if not self._fifo_path:
+            raise RuntimeError("playback FIFO is not configured")
+        if self._fifo_writer is None:
+            self._fifo_writer = PersistentFifoWriter(self._fifo_path)
+        await self._fifo_writer.write(pcm_data)
 
         # Record TTFA
         if self._metrics.ttfa_ms is None and self._realtime:
@@ -473,6 +478,10 @@ class CallHandler:
     # ------------------------------------------------------------------
     async def _cleanup(self):
         """Clean up all resources for this call."""
+        if self._cleanup_started:
+            return
+        self._cleanup_started = True
+        self._running = False
         # Cancel background tasks
         for task in self._tasks:
             if not task.done():
@@ -484,18 +493,32 @@ class CallHandler:
                 pass
         self._tasks.clear()
 
-        # Disconnect Yandex
+        # Disconnect playback before closing its sink.
         if self._realtime:
-            await self._realtime.disconnect()
-            self._realtime = None
+            try:
+                await self._realtime.disconnect()
+            except Exception:
+                logger.exception("Realtime cleanup failed")
+            finally:
+                self._realtime = None
+        if self._fifo_writer:
+            try:
+                await self._fifo_writer.close()
+            except Exception:
+                logger.exception("FIFO writer cleanup failed")
+            finally:
+                self._fifo_writer = None
 
         # Stop recording
         if self._config.record and self._session_uuid:
-            await esl_client.stop_record(self._session_uuid)
+            try:
+                await esl_client.stop_record(self._session_uuid)
+            except Exception:
+                logger.exception("Recording cleanup failed")
 
         # Clean up FIFO
         if self._fifo_path:
-            await esl_client._remove_fifo(self._fifo_path)
+            await esl_client.remove_fifo(self._fifo_path)
             self._fifo_path = None
 
         # Calculate final metrics
@@ -503,7 +526,10 @@ class CallHandler:
         if self._metrics.answered_at:
             self._metrics.duration_s = self._metrics.ended_at - self._metrics.answered_at
 
-        await self._set_state(CallState.COMPLETED)
+        if self._state == CallState.FAILED or self._metrics.outcome == "technical_failure":
+            await self._set_state(CallState.FAILED)
+        else:
+            await self._set_state(CallState.COMPLETED)
 
         # Notify callback
         if self._on_complete:
