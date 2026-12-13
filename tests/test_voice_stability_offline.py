@@ -7,7 +7,8 @@ import stat
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from core.esl_client import ESLClient, ESLMessage
+from core.esl_client import ESLClient, ESLMessage, PersistentFifoWriter
+from core.call_handler import CallHandler, CallConfig, CallState
 from core.audio_playback import AudioPlayback, PlaybackOverflow
 from core.realtime_client import YandexRealtimeClient
 
@@ -239,6 +240,88 @@ class FifoTests(unittest.IsolatedAsyncioTestCase):
                 await client.stream_pcm_to_fifo(path, b"abcd")
             with open(path, "rb") as file:
                 self.assertEqual(file.read(), b"unchanged")
+
+
+class CallLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_persistent_fifo_remains_open_between_frames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "audio")
+            os.mkfifo(path)
+            reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            writer = PersistentFifoWriter(path)
+            try:
+                await writer.write(b"abcd")
+                fd = writer._fd
+                self.assertEqual(os.read(reader, 4), b"abcd")
+                with self.assertRaises(BlockingIOError):
+                    os.read(reader, 4)
+                await writer.write(b"efgh")
+                self.assertEqual(writer._fd, fd)
+                self.assertEqual(os.read(reader, 4), b"efgh")
+                await writer.close()
+                self.assertEqual(os.read(reader, 4), b"")
+                await writer.close()
+                with self.assertRaises(RuntimeError):
+                    await writer.write(b"ijkl")
+            finally:
+                await writer.close()
+                os.close(reader)
+
+    async def test_call_cleanup_once_preserves_failed_state(self):
+        call = CallHandler(CallConfig(record=False))
+        call._state = CallState.FAILED
+        call.metrics.outcome = "technical_failure"
+        call._fifo_writer = AsyncMock()
+        writer = call._fifo_writer
+        call._realtime = AsyncMock()
+        realtime = call._realtime
+        done = AsyncMock()
+        call.on_complete(done)
+        await asyncio.gather(call._cleanup(), call._cleanup())
+        self.assertEqual(call.state, CallState.FAILED)
+        writer.close.assert_awaited_once()
+        realtime.disconnect.assert_awaited_once()
+        done.assert_awaited_once()
+
+    async def test_missing_fifo_raises(self):
+        call = CallHandler(CallConfig(record=False))
+        with self.assertRaises(RuntimeError):
+            await call._handle_tts_audio(b"ab")
+
+    async def test_sink_failure_notifies_without_new_frame(self):
+        from unittest.mock import MagicMock
+        client = YandexRealtimeClient()
+        entered = asyncio.Event()
+        async def receive():
+            entered.set()
+            await asyncio.Event().wait()
+        async def sink(pcm):
+            raise OSError("test sink failure")
+        client._ws = MagicMock(closed=False)
+        client._ws.receive = receive
+        client._ws.close = AsyncMock()
+        client._running = True
+        client._playback = AudioPlayback(sink)
+        client._playback.start()
+        client._playback.task.add_done_callback(client._playback_finished)
+        callback = AsyncMock()
+        client.on_error(callback)
+        client._recv_task = asyncio.create_task(client._recv_loop())
+        self.addAsyncCleanup(client.disconnect)
+        await asyncio.wait_for(entered.wait(), 1)
+        client._playback.submit(b"ab")
+        await asyncio.wait_for(client._recv_task, 1)
+        callback.assert_awaited_once_with("audio_playback_failed")
+        self.assertFalse(client.is_connected)
+
+    async def test_local_playback_error_does_not_reconnect(self):
+        call = CallHandler(CallConfig(record=False))
+        call._realtime = AsyncMock()
+        call._initiate_hangup = AsyncMock()
+        await call._handle_yandex_error("audio_playback_failed")
+        call._realtime.reconnect.assert_not_awaited()
+        call._initiate_hangup.assert_awaited_once_with("audio_playback_failed")
+        self.assertEqual(call.metrics.outcome, "technical_failure")
 
 
 if __name__ == "__main__":
