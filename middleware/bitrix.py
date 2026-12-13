@@ -292,15 +292,20 @@ class Bitrix24Client:
 
         b24_deal_id = local_deal.bitrix_deal_id
 
+        # Technical failures must not advance or close the sales pipeline.
+        technical_failure = (getattr(getattr(call_metrics, "state", None), "value", None) == "failed"
+                             or call_metrics.outcome in ("technical_failure", "error"))
+        ttfa = "н/д" if call_metrics.ttfa_ms is None else f"{call_metrics.ttfa_ms:.0f}ms"
+        heading = "AI Звонок: технический сбой" if technical_failure else "AI Звонок завершён"
         # Build comment
         comment = (
-            f"🤖 AI Звонок завершён\n"
+            f"{heading}\n"
             f"Телефон: {call_metrics.phone}\n"
             f"Сценарий: {call_metrics.scenario}\n"
             f"Длительность: {call_metrics.duration_s:.0f} сек\n"
             f"Ходов: {call_metrics.turns}\n"
             f"Результат: {call_metrics.outcome}\n"
-            f"TTFA: {call_metrics.ttfa_ms:.0f}ms\n"
+            f"TTFA: {ttfa}\n"
             f"Push-попыток: {call_metrics.push_attempts}\n"
             f"Barge-in: {call_metrics.barge_ins}\n"
         )
@@ -308,7 +313,10 @@ class Bitrix24Client:
             comment += f"Причина завершения: {call_metrics.hangup_cause}\n"
 
         # Add timeline comment
-        await self.add_deal_comment(b24_deal_id, comment)
+        if not await self.add_deal_comment(b24_deal_id, comment):
+            return False
+        if technical_failure:
+            return True
 
         # Update deal stage based on outcome
         stage_map = {
@@ -318,8 +326,8 @@ class Bitrix24Client:
             "transfer": "EXECUTING",
         }
         new_stage = stage_map.get(call_metrics.outcome)
-        if new_stage:
-            await self.update_deal_stage(b24_deal_id, new_stage)
+        if new_stage and not await self.update_deal_stage(b24_deal_id, new_stage):
+            return False
 
         logger.info("Synced call result to B24 deal %s: %s",
                      b24_deal_id, call_metrics.outcome)
