@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from core.esl_client import ESLClient, ESLMessage
+from core.audio_playback import AudioPlayback, PlaybackOverflow
 from core.realtime_client import YandexRealtimeClient
 
 
@@ -68,6 +69,105 @@ class VoiceStabilityTests(unittest.IsolatedAsyncioTestCase):
         await client.disconnect()
         self.assertIsNone(client._recv_task)
         self.assertFalse(client.state.is_connected)
+
+
+class PlaybackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_order_and_accounting(self):
+        received = []
+        async def sink(pcm):
+            received.append(pcm)
+        player = AudioPlayback(sink, max_bytes=16)
+        player.start()
+        self.addAsyncCleanup(player.close)
+        for frame in (b"aa", b"bb", b"cc"):
+            player.submit(frame)
+        await asyncio.wait_for(player.queue.join(), 1)
+        self.assertEqual(received, [b"aa", b"bb", b"cc"])
+        self.assertEqual(player.pending_bytes, 0)
+        self.assertEqual(player.delivered_bytes, 6)
+        self.assertEqual(player.peak_bytes, 6)
+
+    async def test_overflow_is_bounded(self):
+        player = AudioPlayback(AsyncMock(), max_bytes=4)
+        player.start()
+        self.addAsyncCleanup(player.close)
+        player.submit(b"abcd")
+        with self.assertRaises(PlaybackOverflow):
+            player.submit(b"ef")
+        self.assertEqual(player.pending_bytes, 4)
+        self.assertEqual(player.overflows, 1)
+
+    async def test_interrupt_and_resume(self):
+        entered = asyncio.Event()
+        stopped = asyncio.Event()
+        received = []
+        async def sink(pcm):
+            if pcm == b"aa":
+                entered.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.set()
+            else:
+                received.append(pcm)
+        player = AudioPlayback(sink)
+        player.start()
+        self.addAsyncCleanup(player.close)
+        player.submit(b"aa")
+        player.submit(b"bb")
+        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(player.interrupt(), 1)
+        await asyncio.wait_for(player.queue.join(), 1)
+        self.assertTrue(stopped.is_set())
+        self.assertEqual(player.pending_bytes, 0)
+        self.assertEqual(player.discarded_bytes, 4)
+        player.submit(b"cc")
+        await asyncio.wait_for(player.queue.join(), 1)
+        self.assertEqual(received, [b"cc"])
+        self.assertFalse(player.failed)
+
+    async def test_timeout_marks_failure(self):
+        async def sink(pcm):
+            await asyncio.Event().wait()
+        player = AudioPlayback(sink, timeout=0.01)
+        player.start()
+        self.addAsyncCleanup(player.close)
+        player.submit(b"aa")
+        player.submit(b"bb")
+        await asyncio.wait_for(player.task, 1)
+        self.assertTrue(player.failed)
+        self.assertEqual(player.pending_bytes, 0)
+        with self.assertRaises(PlaybackOverflow):
+            player.submit(b"cc")
+
+    async def test_network_callback_not_blocked_by_playback(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        async def sink(pcm):
+            entered.set()
+            await release.wait()
+        client = YandexRealtimeClient()
+        client._playback = AudioPlayback(sink)
+        client._playback.start()
+        self.addAsyncCleanup(client.disconnect)
+        await asyncio.wait_for(client._handle_binary_message(b"aa"), 1)
+        await asyncio.wait_for(entered.wait(), 1)
+        callback = AsyncMock()
+        client.on_transcript(callback)
+        await asyncio.wait_for(client._handle_text_message(json.dumps({
+            "type": "transcript.final", "data": {"text": "Test"}
+        })), 1)
+        callback.assert_awaited_once()
+        release.set()
+        await asyncio.wait_for(client._playback.queue.join(), 1)
+
+    async def test_invalid_pcm_rejected(self):
+        player = AudioPlayback(AsyncMock())
+        player.start()
+        self.addAsyncCleanup(player.close)
+        with self.assertRaises(ValueError):
+            player.submit(b"a")
+        self.assertEqual(player.pending_bytes, 0)
 
 
 if __name__ == "__main__":
