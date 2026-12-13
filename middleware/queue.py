@@ -77,6 +77,30 @@ class CallQueue:
         self._last_call_at: float = 0.0
         self._running = False
         self._process_task: Optional[asyncio.Task] = None
+        self._technical_failures = 0
+        self._paused_reason: Optional[str] = None
+        self._failure_threshold = 3
+
+    @property
+    def paused(self) -> bool:
+        return self._paused_reason is not None
+
+    def record_technical_failure(self):
+        self._technical_failures += 1
+        if self._technical_failures >= self._failure_threshold:
+            self._paused_reason = "consecutive_technical_failures"
+            logger.error("Outbound calling paused: consecutive technical failures")
+
+    def record_healthy_call(self):
+        if not self.paused:
+            self._technical_failures = 0
+
+    def resume_after_operator_check(self):
+        if self._current_item is not None:
+            raise RuntimeError("Call still in progress")
+        self._technical_failures = 0
+        self._paused_reason = None
+        logger.info("Outbound calling pause reset by operator")
 
     # ------------------------------------------------------------------
     # Queue management
@@ -128,6 +152,8 @@ class CallQueue:
           - Scheduled time
           - Max attempts
         """
+        if self.paused or self._current_item is not None:
+            return None
         now = time.time()
 
         # Check calling hours
@@ -281,6 +307,9 @@ class CallQueue:
         scheduled = sum(1 for i in self._queue if i.status == QueueItemStatus.SCHEDULED)
         return {
             "queue_size": len(self._queue),
+            "paused": self.paused,
+            "paused_reason": self._paused_reason,
+            "consecutive_technical_failures": self._technical_failures,
             "pending": pending,
             "scheduled": scheduled,
             "completed": self._completed_count,
