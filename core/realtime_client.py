@@ -191,6 +191,7 @@ class YandexRealtimeClient:
             if self._on_audio:
                 self._playback = AudioPlayback(self._on_audio)
                 self._playback.start()
+                self._playback.task.add_done_callback(self._playback_finished)
             # Start receive loop
             self._running = True
             self._recv_task = asyncio.create_task(self._recv_loop())
@@ -204,6 +205,16 @@ class YandexRealtimeClient:
             logger.warning("Realtime connection failed: category=%s status=%s", category, status)
             await self.disconnect()
             return False
+
+    def _playback_finished(self, task: asyncio.Task):
+        # A local sink failure must wake the network reader even if no more
+        # provider frames arrive. Do not reconnect to the cloud for this.
+        player = self._playback
+        if self._running and player is not None and player.task is task and player.failed:
+            self._state.is_connected = False
+            logger.error("Playback worker failed")
+            if self._recv_task is not None:
+                self._recv_task.cancel()
 
     async def disconnect(self):
         """Gracefully close WebSocket connection."""
@@ -348,7 +359,7 @@ class YandexRealtimeClient:
                     await self._playback.close()
                 if self._on_error:
                     await self._on_error("audio_playback_failed")
-                break
+                return
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -356,6 +367,9 @@ class YandexRealtimeClient:
                 await asyncio.sleep(0.1)
 
         self._state.is_connected = False
+        if self._running and self._playback is not None and self._playback.failed:
+            if self._on_error:
+                await self._on_error("audio_playback_failed")
         logger.info("Recv loop exited")
 
     async def _handle_text_message(self, raw: str):
