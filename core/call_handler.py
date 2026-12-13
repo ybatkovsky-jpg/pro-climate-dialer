@@ -364,6 +364,10 @@ class CallHandler:
     async def _handle_yandex_error(self, error_msg: str):
         """Handle Yandex API error."""
         logger.error("Call %s: Yandex error: %s", self._call_id[:8], error_msg)
+        if error_msg == "audio_playback_failed":
+            self._metrics.outcome = "technical_failure"
+            await self._initiate_hangup("audio_playback_failed")
+            return
         # Attempt reconnect
         if self._realtime:
             reconnected = await self._realtime.reconnect()
