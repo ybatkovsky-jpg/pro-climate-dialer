@@ -19,6 +19,7 @@ Endpoints:
 """
 
 import asyncio
+import json
 import logging
 import time
 from typing import Optional
@@ -136,41 +137,48 @@ async def start_call(req: StartCallRequest, request: Request):
 
     # Register completion callback
     async def on_complete(metrics):
-        # Save call record to DB
-        record = CallRecord(
-            call_id=metrics.call_id,
-            phone=metrics.phone,
-            scenario=metrics.scenario,
-            deal_id=metrics.call_id and deal.id,
-            status="completed",
-            outcome=metrics.outcome,
-            duration_s=metrics.duration_s,
-            ttfa_ms=metrics.ttfa_ms,
-            turns=metrics.turns,
-            push_attempts=metrics.push_attempts,
-            barge_ins=metrics.barge_ins,
-            reprompts=metrics.reprompts,
-            intents_json=str(metrics.intents),
-            hangup_cause=metrics.hangup_cause,
-            started_at=metrics.started_at,
-            answered_at=metrics.answered_at,
-            ended_at=metrics.ended_at,
-        )
-        call_repo.create(record)
-
-        # Update deal
-        if deal:
+        technical_failure = (metrics.state.value == "failed"
+                             or metrics.outcome in ("technical_failure", "error"))
+        outcome = "technical_failure" if technical_failure else metrics.outcome
+        try:
+            record = CallRecord(
+                call_id=metrics.call_id,
+                phone=metrics.phone,
+                scenario=metrics.scenario,
+                deal_id=deal.id,
+                status="failed" if technical_failure else "completed",
+                outcome=outcome,
+                duration_s=metrics.duration_s,
+                ttfa_ms=metrics.ttfa_ms,
+                turns=metrics.turns,
+                push_attempts=metrics.push_attempts,
+                barge_ins=metrics.barge_ins,
+                reprompts=metrics.reprompts,
+                intents_json=json.dumps(metrics.intents, ensure_ascii=False),
+                hangup_cause=metrics.hangup_cause,
+                started_at=metrics.started_at,
+                answered_at=metrics.answered_at,
+                ended_at=metrics.ended_at,
+            )
+            call_repo.create(record)
             deal.last_call_id = metrics.call_id
-            deal.last_call_outcome = metrics.outcome
+            deal.last_call_outcome = outcome
             deal_repo.update(deal)
-
-        # Sync to Bitrix24
-        if deal and deal.bitrix_deal_id:
-            await bitrix_client.sync_call_result(metrics)
-
-        # Queue cleanup
-        call_queue.mark_completed(metrics.phone, metrics.outcome)
-        set_active_handler(None)
+            if deal.bitrix_deal_id:
+                try:
+                    if not await bitrix_client.sync_call_result(metrics):
+                        logger.warning("CRM sync failed for call %s", metrics.call_id)
+                except Exception:
+                    logger.exception("CRM sync failed for call %s", metrics.call_id)
+        finally:
+            try:
+                if technical_failure:
+                    call_queue.mark_failed(metrics.phone, reason=metrics.hangup_cause, retry=False)
+                else:
+                    call_queue.mark_completed(metrics.phone, outcome)
+            finally:
+                if get_active_handler() is handler:
+                    set_active_handler(None)
 
     handler.on_complete(on_complete)
 
