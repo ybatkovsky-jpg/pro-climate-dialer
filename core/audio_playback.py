@@ -23,17 +23,23 @@ class AudioPlayback:
         self.interruptions = 0
         self._active = None
         self._interrupting = False
+        self._cancelled_frame = None
+        self._interrupt_lock = asyncio.Lock()
+        self.discarded_bytes = 0
 
     def start(self):
         if self.task is None:
             self.task = asyncio.create_task(self._run())
 
     def submit(self, pcm):
-        if self.failed or self._interrupting or self.task is None or self.task.done():
+        if self.failed or self.task is None or self.task.done():
             raise PlaybackOverflow("playback_unavailable")
         if not isinstance(pcm, bytes) or len(pcm) % 2:
             raise ValueError("invalid PCM16")
         if not pcm:
+            return
+        if self._interrupting:
+            self.discarded_bytes += len(pcm)
             return
         if self.pending_bytes + len(pcm) > self.max_bytes:
             self.overflows += 1
@@ -53,9 +59,11 @@ class AudioPlayback:
                         await asyncio.wait_for(self._active, self.timeout)
                         self.delivered_bytes += len(pcm)
                     except asyncio.CancelledError:
-                        if not self._interrupting or asyncio.current_task().cancelling():
+                        if self._cancelled_frame is not self._active or asyncio.current_task().cancelling():
                             raise
+                        self.discarded_bytes += len(pcm)
                     finally:
+                        self._cancelled_frame = None
                         self._active = None
                 finally:
                     self.pending_bytes -= len(pcm)
@@ -71,21 +79,24 @@ class AudioPlayback:
         while not self.queue.empty():
             _, pcm = self.queue.get_nowait()
             self.pending_bytes -= len(pcm)
+            self.discarded_bytes += len(pcm)
             self.queue.task_done()
 
     async def interrupt(self):
         """Cancel the cooperative sink and discard pending frames."""
-        self.interruptions += 1
-        self._interrupting = True
-        try:
-            self.clear()
-            active = self._active
-            if active is not None:
-                active.cancel()
-                await asyncio.gather(active, return_exceptions=True)
-            self.clear()
-        finally:
-            self._interrupting = False
+        async with self._interrupt_lock:
+            self.interruptions += 1
+            self._interrupting = True
+            try:
+                self.clear()
+                active = self._active
+                if active is not None:
+                    self._cancelled_frame = active
+                    active.cancel()
+                    await asyncio.gather(active, return_exceptions=True)
+                self.clear()
+            finally:
+                self._interrupting = False
 
     async def close(self):
         if self.task is not None:
