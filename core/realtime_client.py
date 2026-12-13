@@ -364,7 +364,7 @@ class YandexRealtimeClient:
             intent_result = self._parse_intent(text)
             self._state.last_intent = intent_result
 
-            if self._first_response_at is None:
+            if self._state.first_response_at is None:
                 self._state.first_response_at = time.time()
                 # TTFA = time from session start to first response
                 if self._state.started_at:
@@ -378,6 +378,7 @@ class YandexRealtimeClient:
                 await self._on_intent(intent_result)
 
         elif msg_type == "response.end":
+            self._state.is_speaking = False
             logger.debug("Response generation ended")
 
         elif msg_type == "speech.end":
@@ -402,7 +403,7 @@ class YandexRealtimeClient:
         """
         if not self._state.is_speaking:
             self._state.is_speaking = True
-            if self._first_audio_sent_at is None:
+            if self._state.first_audio_sent_at is None:
                 self._state.first_audio_sent_at = time.time()
 
         self._state.audio_chunks_received += 1
