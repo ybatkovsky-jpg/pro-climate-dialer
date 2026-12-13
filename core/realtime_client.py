@@ -191,20 +191,25 @@ class YandexRealtimeClient:
             return True
 
         except Exception as e:
-            logger.error("Failed to connect to Yandex Realtime: %s", e)
-            self._state.is_connected = False
+            status = getattr(e, "status", None)
+            category = {401: "authentication", 402: "payment_required",
+                        403: "access_denied", 429: "rate_or_quota"}.get(status, "connection_failure")
+            logger.warning("Realtime connection failed: category=%s status=%s", category, status)
+            await self.disconnect()
             return False
 
     async def disconnect(self):
         """Gracefully close WebSocket connection."""
         self._running = False
         if self._recv_task:
-            self._recv_task.cancel()
-            try:
-                await self._recv_task
-            except asyncio.CancelledError:
-                pass
+            task = self._recv_task
             self._recv_task = None
+            if task is not asyncio.current_task():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
 
         if self._ws and not self._ws.closed:
             await self._ws.close()
