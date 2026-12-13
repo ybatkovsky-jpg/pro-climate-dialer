@@ -28,6 +28,8 @@ from dataclasses import dataclass, field
 
 import aiohttp
 
+from .audio_playback import AudioPlayback, PlaybackOverflow
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -118,6 +120,7 @@ class YandexRealtimeClient:
         self._config = SessionConfig()
         self._recv_task: Optional[asyncio.Task] = None
         self._running = False
+        self._playback: Optional[AudioPlayback] = None
 
         # Callbacks
         self._on_transcript: Optional[Callable[[str, bool], Awaitable[None]]] = None
@@ -184,6 +187,10 @@ class YandexRealtimeClient:
             # Send session configuration
             await self._send_config()
 
+            # Playback has its own worker, independent of the network reader.
+            if self._on_audio:
+                self._playback = AudioPlayback(self._on_audio)
+                self._playback.start()
             # Start receive loop
             self._running = True
             self._recv_task = asyncio.create_task(self._recv_loop())
@@ -211,6 +218,12 @@ class YandexRealtimeClient:
                 except asyncio.CancelledError:
                     pass
 
+        if self._playback is not None:
+            await self._playback.close()
+            logger.info("Playback summary: peak_bytes=%d max_wait_ms=%.1f delivered_bytes=%d overflows=%d failed=%s",
+                        self._playback.peak_bytes, self._playback.max_wait_ms,
+                        self._playback.delivered_bytes, self._playback.overflows, self._playback.failed)
+            self._playback = None
         if self._ws and not self._ws.closed:
             await self._ws.close()
         if self._session and not self._session.closed:
@@ -285,6 +298,8 @@ class YandexRealtimeClient:
     async def interrupt(self):
         """Signal interruption — stop current TTS generation."""
         msg = {"type": "interrupt"}
+        if self._playback is not None:
+            self._playback.clear()
         await self._send_json(msg)
         self._state.is_speaking = False
         logger.debug("Sent interrupt signal")
@@ -326,6 +341,14 @@ class YandexRealtimeClient:
                     logger.info("WS closed by server")
                     break
 
+            except (PlaybackOverflow, ValueError):
+                logger.error("Audio playback rejected a frame; terminating realtime session")
+                self._state.is_connected = False
+                if self._playback is not None:
+                    await self._playback.close()
+                if self._on_error:
+                    await self._on_error("audio_playback_failed")
+                break
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -413,7 +436,10 @@ class YandexRealtimeClient:
 
         self._state.audio_chunks_received += 1
 
-        if self._on_audio:
+        if self._playback is not None:
+            self._playback.submit(data)
+        elif self._on_audio:
+            # Explicit direct invocation remains available for offline callers.
             await self._on_audio(data)
 
     # ------------------------------------------------------------------
