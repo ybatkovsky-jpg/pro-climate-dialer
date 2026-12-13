@@ -117,6 +117,93 @@ async def _read_esl_message(reader: asyncio.StreamReader) -> Optional[ESLMessage
 # ---------------------------------------------------------------------------
 # ESL Client — single reader architecture
 # ---------------------------------------------------------------------------
+class PersistentFifoWriter:
+    """Single-call FIFO writer; explicit ownership and serialized writes.
+
+    A cancelled write may have already reached the reader. Never retry its
+    complete frame automatically. Close explicitly at call teardown.
+    """
+
+    def __init__(self, path: str, chunk_size: int = 320):
+        if type(chunk_size) is not int or chunk_size <= 0 or chunk_size % 2:
+            raise ValueError("invalid PCM chunk size")
+        self.path = path
+        self.chunk_size = chunk_size
+        self._fd: Optional[int] = None
+        self._closed = False
+        self._lock = asyncio.Lock()
+
+    def _open(self):
+        fd = os.open(self.path, os.O_WRONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+                raise OSError("audio destination is not FIFO")
+        except BaseException:
+            os.close(fd)
+            raise
+        self._fd = fd
+
+    async def write(self, pcm_data: bytes):
+        if not isinstance(pcm_data, bytes) or len(pcm_data) % 2:
+            raise ValueError("invalid PCM16")
+        async with self._lock:
+            if self._closed:
+                raise RuntimeError("FIFO writer is closed")
+            if not pcm_data:
+                return
+            if self._fd is None:
+                self._open()
+            try:
+                await self._write_pcm(pcm_data)
+            except asyncio.CancelledError:
+                # The pipe remains open between utterances; no replay.
+                raise
+            except Exception:
+                self._closed = True
+                self._close_fd()
+                raise
+
+    async def _write_pcm(self, pcm_data: bytes):
+        fd = self._fd
+        chunk_size = self.chunk_size
+        loop = asyncio.get_running_loop()
+        deadline = loop.time()
+        offset = 0
+        while offset < len(pcm_data):
+            end = min(offset + chunk_size, len(pcm_data))
+            stalled_until = loop.time() + 0.25
+            while offset < end:
+                try:
+                    written = os.write(fd, pcm_data[offset:end])
+                except BlockingIOError:
+                    if loop.time() >= stalled_until:
+                        raise TimeoutError("FIFO backpressure timeout")
+                    await asyncio.sleep(0.005)
+                    continue
+                except InterruptedError:
+                    if loop.time() >= stalled_until:
+                        raise TimeoutError("FIFO write interrupted repeatedly")
+                    await asyncio.sleep(0)
+                    continue
+                if written <= 0:
+                    raise OSError("FIFO write returned no progress")
+                offset += written
+                deadline += written / 16000
+            # Avoid bursts after a slow reader, without adding fixed sleep overhead.
+            deadline = max(deadline, loop.time())
+            await asyncio.sleep(max(0.0, deadline - loop.time()))
+
+    def _close_fd(self):
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            os.close(fd)
+
+    async def close(self):
+        async with self._lock:
+            self._closed = True
+            self._close_fd()
+
+
 class ESLClient:
     """
     Pure-Python async ESL client for FreeSWITCH.
@@ -527,51 +614,16 @@ class ESLClient:
         self,
         fifo_path: str,
         pcm_data: bytes,
-        chunk_size: int = 320,  # 20ms @ 8kHz 16-bit
+        chunk_size: int = 320,
     ):
-        """Write PCM16 with bounded backpressure and monotonic pacing.
-
-        FIFO operations are nonblocking; no executor jobs survive cancellation.
-        Failures propagate so the playback worker cannot count lost audio as delivered.
-        """
-        if not isinstance(pcm_data, bytes) or len(pcm_data) % 2:
-            raise ValueError("invalid PCM16")
-        if not isinstance(chunk_size, int) or chunk_size <= 0 or chunk_size % 2:
-            raise ValueError("invalid PCM chunk size")
+        """Compatibility path: one writer per invocation."""
         if not pcm_data:
             return
-        loop = asyncio.get_running_loop()
-        fd = os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0))
+        writer = PersistentFifoWriter(fifo_path, chunk_size)
         try:
-            if not stat.S_ISFIFO(os.fstat(fd).st_mode):
-                raise OSError("audio destination is not FIFO")
-            deadline = loop.time()
-            offset = 0
-            while offset < len(pcm_data):
-                end = min(offset + chunk_size, len(pcm_data))
-                stalled_until = loop.time() + 0.25
-                while offset < end:
-                    try:
-                        written = os.write(fd, pcm_data[offset:end])
-                    except BlockingIOError:
-                        if loop.time() >= stalled_until:
-                            raise TimeoutError("FIFO backpressure timeout")
-                        await asyncio.sleep(0.005)
-                        continue
-                    except InterruptedError:
-                        if loop.time() >= stalled_until:
-                            raise TimeoutError("FIFO write interrupted repeatedly")
-                        await asyncio.sleep(0)
-                        continue
-                    if written <= 0:
-                        raise OSError("FIFO write returned no progress")
-                    offset += written
-                    deadline += written / 16000
-                # Avoid bursts after a slow reader, without adding fixed sleep overhead.
-                deadline = max(deadline, loop.time())
-                await asyncio.sleep(max(0.0, deadline - loop.time()))
+            await writer.write(pcm_data)
         finally:
-            os.close(fd)
+            await writer.close()
 
     # ------------------------------------------------------------------
     # Status / diagnostics
