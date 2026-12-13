@@ -104,9 +104,11 @@ async def start_call(req: StartCallRequest, request: Request):
     from core.esl_client import esl_client
     from core.call_handler import CallHandler, CallConfig, set_active_handler, get_active_handler
 
-    # Check if a call is already in progress
+    if call_queue.paused:
+        raise HTTPException(status_code=503, detail="Outbound calls paused: operator check required")
+    # Reserve the slot even while originating (handler may still be IDLE).
     active = get_active_handler()
-    if active and active.is_active:
+    if active is not None:
         raise HTTPException(status_code=409, detail="Call already in progress")
 
     # Create or find deal
@@ -173,8 +175,11 @@ async def start_call(req: StartCallRequest, request: Request):
         finally:
             try:
                 if technical_failure:
+                    call_queue.record_technical_failure()
                     call_queue.mark_failed(metrics.phone, reason=metrics.hangup_cause, retry=False)
                 else:
+                    if metrics.turns > 0:
+                        call_queue.record_healthy_call()
                     call_queue.mark_completed(metrics.phone, outcome)
             finally:
                 if get_active_handler() is handler:
@@ -183,15 +188,23 @@ async def start_call(req: StartCallRequest, request: Request):
     handler.on_complete(on_complete)
 
     # Originate call
-    job_id = await esl_client.originate(
-        destination=req.phone,
-        caller_id="74212929876",
-        variables={"AI_Call": "1", "AI_Scenario": req.scenario},
-    )
+    try:
+        job_id = await esl_client.originate(
+            destination=req.phone,
+            caller_id="74212929876",
+            variables={"AI_Call": "1", "AI_Scenario": req.scenario},
+        )
+    except Exception:
+        logger.exception("Originate failed")
+        job_id = None
 
     if not job_id:
-        set_active_handler(None)
-        raise HTTPException(status_code=500, detail="Failed to originate call")
+        from core.call_handler import CallState
+        handler.metrics.outcome = "technical_failure"
+        handler.metrics.hangup_cause = "originate_failed"
+        await handler._set_state(CallState.FAILED)
+        await handler._cleanup()
+        raise HTTPException(status_code=503, detail="Failed to originate call")
 
     return {"status": "calling", "call_id": handler.call_id, "job_id": job_id}
 
@@ -247,6 +260,20 @@ async def calls_history(limit: int = Query(50, ge=1, le=500)):
 async def queue_status(request: Request):
     """Get queue status."""
     check_api_key(request)
+    return call_queue.stats
+
+
+@router.post("/api/queue/resume")
+async def resume_queue(request: Request):
+    """Explicit operator acknowledgement after checking the services."""
+    check_api_key(request)
+    from core.call_handler import get_active_handler
+    from core.esl_client import esl_client
+    if get_active_handler() is not None or call_queue.current_item is not None:
+        raise HTTPException(status_code=409, detail="Call still in progress")
+    if not esl_client.is_connected:
+        raise HTTPException(status_code=503, detail="FreeSWITCH unavailable")
+    call_queue.resume_after_operator_check()
     return call_queue.stats
 
 
