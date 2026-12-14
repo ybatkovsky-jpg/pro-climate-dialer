@@ -145,10 +145,22 @@ class MediaBridge:
             now = asyncio.get_running_loop().time()
             if self._last_send is not None:
                 await asyncio.sleep(max(0, self._last_send - now))
+            sending = asyncio.create_task(asyncio.wait_for(self._ws.send_bytes(pcm), self.timeout_s))
             try:
-                await asyncio.wait_for(self._ws.send_bytes(pcm), self.timeout_s)
+                await asyncio.shield(sending)
+            except asyncio.CancelledError:
+                # Finish the single in-flight frame before the subsequent break.
+                # Never resend it. This keeps ordinary barge-in from killing WS.
+                try:
+                    await asyncio.shield(sending)
+                except BaseException:
+                    self.closed.set()
+                    sending.cancel()
+                    raise
+                self.frames_out += 1
+                self._last_send = asyncio.get_running_loop().time() + len(pcm) / 16000
+                raise
             except BaseException:
-                # A partially delivered WebSocket frame cannot safely be retried.
                 self.closed.set()
                 raise
             self.frames_out += 1
