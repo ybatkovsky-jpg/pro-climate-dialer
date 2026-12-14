@@ -5,8 +5,8 @@ Tests cover:
 - PCM ↔ WAV conversion
 - Silence detection
 - RMS calculation
-- Normalization
-- Duration calculation
+- Volume adjustment
+- Silence duration
 - Resampling
 """
 
@@ -17,10 +17,12 @@ from core.audio_utils import (
     pcm_to_wav,
     wav_to_pcm,
     calculate_rms,
-    detect_silence,
-    normalize_audio,
-    calculate_duration,
-    resample_audio,
+    is_silence,
+    adjust_volume,
+    generate_silence,
+    resample_8k_to_16k,
+    resample_16k_to_8k,
+    rms_to_db,
 )
 
 
@@ -125,108 +127,113 @@ class TestSilenceDetection:
 
     def test_silence_detected(self):
         pcm = _generate_silence_pcm()
-        assert detect_silence(pcm) is True
+        assert is_silence(pcm) is True
 
     def test_signal_not_silence(self):
         pcm = _generate_sine_pcm(amplitude=16000)
-        assert detect_silence(pcm) is False
+        assert is_silence(pcm) is False
 
     def test_empty_is_silence(self):
-        assert detect_silence(b"") is True
+        assert is_silence(b"") is True
 
     def test_custom_threshold(self):
         pcm = _generate_sine_pcm(amplitude=100)
         # Very low threshold — even quiet audio is not silence
-        assert detect_silence(pcm, threshold_db=-60) is False
+        assert is_silence(pcm, threshold_db=-60) is False
         # Very high threshold — everything is silence
-        assert detect_silence(pcm, threshold_db=-10) is True
+        assert is_silence(pcm, threshold_db=-10) is True
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  Test: normalization
+#  Test: volume adjustment
 # ══════════════════════════════════════════════════════════════════════
 
-class TestNormalization:
-    """Tests for audio normalization."""
+class TestVolumeAdjustment:
+    """Tests for the active explicit volume adjustment API."""
 
-    def test_normalization_increases_quiet_audio(self):
+    def test_volume_increases_quiet_audio(self):
         pcm = _generate_sine_pcm(amplitude=1000)
-        normalized = normalize_audio(pcm, target_db=-3.0)
+        normalized = adjust_volume(pcm, 2.0)
         rms_before = calculate_rms(pcm)
         rms_after = calculate_rms(normalized)
         assert rms_after > rms_before
 
     def test_normalization_preserves_length(self):
         pcm = _generate_sine_pcm()
-        normalized = normalize_audio(pcm)
+        normalized = adjust_volume(pcm, 2.0)
         assert len(normalized) == len(pcm)
 
     def test_normalization_of_silence_unchanged(self):
         pcm = _generate_silence_pcm()
-        normalized = normalize_audio(pcm)
+        normalized = adjust_volume(pcm, 2.0)
         assert normalized == pcm
 
     def test_normalization_empty_input(self):
-        assert normalize_audio(b"") == b""
+        assert adjust_volume(b"", 2.0) == b""
 
     def test_normalization_clips_extreme_gain(self):
-        """Gain should be clamped to 10x maximum."""
-        pcm = _generate_sine_pcm(amplitude=10)
-        normalized = normalize_audio(pcm)
-        # Should not crash
-        assert len(normalized) == len(pcm)
+        """Extreme gain clips to PCM16 limits without wrapping."""
+        pcm = struct.pack("<2h", 20000, -20000)
+        assert struct.unpack("<2h", adjust_volume(pcm, 10.0)) == (32767, -32768)
 
 
 # ══════════════════════════════════════════════════════════════════════
 #  Test: duration calculation
 # ══════════════════════════════════════════════════════════════════════
 
-class TestDurationCalculation:
-    """Tests for audio duration calculation."""
+class TestSilenceDuration:
+    def test_one_second(self):
+        assert len(generate_silence(1000, 8000)) == 16000
 
-    def test_duration_of_one_second(self):
-        # 8000 samples/sec * 2 bytes/sample = 16000 bytes
-        duration = calculate_duration(16000, sample_rate=8000)
-        assert abs(duration - 1.0) < 0.001
+    def test_half_second(self):
+        assert len(generate_silence(500, 8000)) == 8000
 
-    def test_duration_of_half_second(self):
-        duration = calculate_duration(8000, sample_rate=8000)
-        assert abs(duration - 0.5) < 0.001
+    def test_zero_duration(self):
+        assert generate_silence(0) == b""
 
-    def test_duration_zero_bytes(self):
-        assert calculate_duration(0) == 0.0
-
-    def test_duration_invalid_rate_raises(self):
+    @pytest.mark.parametrize("rate", [0, -8000])
+    def test_invalid_rate(self, rate):
         with pytest.raises(ValueError):
-            calculate_duration(16000, sample_rate=0)
+            generate_silence(1000, rate)
 
-
-# ══════════════════════════════════════════════════════════════════════
-#  Test: resampling
-# ══════════════════════════════════════════════════════════════════════
 
 class TestResampling:
-    """Tests for audio resampling."""
-
-    def test_same_rate_returns_same_data(self):
-        pcm = _generate_sine_pcm()
-        result = resample_audio(pcm, 8000, 8000)
-        assert result == pcm
-
-    def test_upsampling_increases_length(self):
+    def test_upsampling_preserves_duration(self):
         pcm = _generate_sine_pcm(duration_sec=0.05)
-        result = resample_audio(pcm, 8000, 16000)
-        # 2x upsampling should roughly double the byte count
-        assert len(result) > len(pcm) * 1.5
+        result = resample_8k_to_16k(pcm)
+        assert len(result) == 2 * len(pcm)
+        assert result[::4] == pcm[::2]
 
-    def test_downsampling_decreases_length(self):
-        pcm = _generate_sine_pcm(duration_sec=0.05)
-        result = resample_audio(pcm, 16000, 8000)
-        assert len(result) < len(pcm)
+    def test_downsampling_preserves_duration(self):
+        pcm = _generate_sine_pcm(sample_rate=16000, duration_sec=0.05)
+        result = resample_16k_to_8k(pcm)
+        assert len(result) == len(pcm) // 2
 
-    def test_empty_input_returns_empty(self):
-        assert resample_audio(b"", 8000, 16000) == b""
+    def test_exact_roundtrip_on_sample_grid(self):
+        pcm = struct.pack("<3h", 100, -500, 2000)
+        assert resample_16k_to_8k(resample_8k_to_16k(pcm)) == pcm
 
-    def test_invalid_rate_raises(self):
+    def test_empty_input(self):
+        assert resample_8k_to_16k(b"") == b""
+        assert resample_16k_to_8k(b"") == b""
+
+    @pytest.mark.parametrize("convert", [resample_8k_to_16k, resample_16k_to_8k, calculate_rms])
+    def test_partial_sample_rejected(self, convert):
         with pytest.raises(ValueError):
-            resample_audio(_generate_sine_pcm(), 0, 8000)
+            convert(b"\x00")
+
+
+def test_truncated_wav_rejected():
+    with pytest.raises(ValueError):
+        wav_to_pcm(pcm_to_wav(_generate_sine_pcm())[:-2])
+
+
+@pytest.mark.parametrize("factor", [-1, float("nan"), float("inf")])
+def test_invalid_volume_factor(factor):
+    with pytest.raises(ValueError):
+        adjust_volume(b"\x00\x00", factor)
+
+
+def test_decibel_reference():
+    assert rms_to_db(32768) == 0.0
+    assert rms_to_db(0) <= -90
