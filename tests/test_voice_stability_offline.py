@@ -1628,5 +1628,74 @@ class LocalVoicePreflightTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["reason"], "http_503")
 
 
+class ProviderSelectorTests(unittest.TestCase):
+    def setUp(self):
+        from core.provider_selector import ProviderSelector, VoiceProfile
+        self.primary = VoiceProfile("local", "rev1", True)
+        self.backup = VoiceProfile("yandex", "rev2", True)
+        self.selector = ProviderSelector([self.primary, self.backup], clock=lambda: 100.0)
+
+    def ready(self, profile, **changes):
+        from core.provider_selector import Readiness
+        values = dict(profile_id=profile.profile_id, revision=profile.revision, checked_at=95.0,
+                      stt_ready=True, llm_ready=True, tts_ready=True, media_ready=True, budget_ready=True)
+        values.update(changes)
+        return Readiness(**values)
+
+    def test_primary_selected_in_configured_order(self):
+        result = self.selector.reserve("call1", [self.ready(self.backup), self.ready(self.primary)])
+        self.assertEqual(result, self.primary)
+
+    def test_budget_failure_selects_backup_before_call(self):
+        result = self.selector.reserve("call1", [self.ready(self.primary, budget_ready=False), self.ready(self.backup)])
+        self.assertEqual(result, self.backup)
+
+    def test_stale_future_conflicting_or_wrong_revision_rejected(self):
+        from core.provider_selector import NoReadyProfile
+        for changes in ({"checked_at": 1.0}, {"checked_at": 101.0},
+                        {"checked_at": float("nan")}, {"revision": "old"}, {"media_ready": False}):
+            with self.assertRaises(NoReadyProfile):
+                self.selector.reserve("call1", [self.ready(self.primary, **changes)])
+        with self.assertRaises(NoReadyProfile):
+            self.selector.reserve("call1", [self.ready(self.primary), self.ready(self.primary)])
+
+    def test_unapproved_profile_never_selected(self):
+        from core.provider_selector import VoiceProfile, ProviderSelector, NoReadyProfile
+        profile = VoiceProfile("unapproved", "rev1")
+        with self.assertRaises(NoReadyProfile):
+            ProviderSelector([profile], clock=lambda: 100.0).reserve("call1", [self.ready(profile)])
+
+    def test_failure_retains_slot_until_terminal_confirmation(self):
+        self.selector.reserve("call1", [self.ready(self.primary)])
+        self.selector.mark_failure("call1")
+        with self.assertRaises(RuntimeError):
+            self.selector.release("call1", terminal_confirmed=False)
+        with self.assertRaises(RuntimeError):
+            self.selector.reserve("call2", [self.ready(self.backup)])
+        self.selector.release("call1", terminal_confirmed=True)
+        self.assertEqual(self.selector.reserve("call2", [self.ready(self.primary), self.ready(self.backup)]), self.backup)
+
+    def test_operator_recovery_requires_no_active_call_and_fresh_readiness(self):
+        from core.provider_selector import NoReadyProfile
+        self.selector.reserve("call1", [self.ready(self.primary)])
+        self.selector.mark_failure("call1")
+        with self.assertRaises(RuntimeError):
+            self.selector.clear_quarantine("local", operator_confirmed=True)
+        self.selector.release("call1", terminal_confirmed=True)
+        with self.assertRaises(RuntimeError):
+            self.selector.clear_quarantine("local", operator_confirmed=False)
+        self.selector.clear_quarantine("local", operator_confirmed=True)
+        with self.assertRaises(NoReadyProfile):
+            self.selector.reserve("call2", [self.ready(self.primary, checked_at=1.0)])
+        self.assertEqual(self.selector.reserve("call2", [self.ready(self.primary)]), self.primary)
+
+    def test_unrelated_session_cannot_release_or_quarantine(self):
+        self.selector.reserve("call1", [self.ready(self.primary)])
+        with self.assertRaises(RuntimeError):
+            self.selector.release("call2", terminal_confirmed=True)
+        with self.assertRaises(RuntimeError):
+            self.selector.mark_failure("call2")
+
+
 if __name__ == "__main__":
     unittest.main()
