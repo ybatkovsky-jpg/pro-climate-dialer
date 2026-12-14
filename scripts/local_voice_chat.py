@@ -193,6 +193,19 @@ async def run(args):
     print("Загрузка T-one...", flush=True)
     pipeline = await asyncio.to_thread(StreamingCTCPipeline.from_local, directory)
     history = []
+    dialogue = None
+    if args.scenario == "qualification":
+        from core.sales_dialogue import QualificationDialogue, GREETING
+        dialogue = QualificationDialogue()
+        class SalesGreeting:
+            async def generate(self, transcript):
+                yield SpokenDelta(GREETING)
+        usage = UsageLedger()
+        native = QwenOmniStreamingTTS(args.tts_model, args.voice, base_url=args.tts_url, usage=usage)
+        tts = TelephoneTTS(native) if args.phone_quality else native
+        async with asyncio.timeout(90):
+            await respond(sd, args, SalesGreeting(), tts, "greeting", {})
+        dialogue.greeting_played()
     print("Стенд готов. Enter — начать реплику, q — выйти. Без звонков и CRM.", flush=True)
     while True:
         command = await asyncio.to_thread(input, ">>> ")
@@ -201,7 +214,7 @@ async def run(args):
         metrics = {}
         usage = UsageLedger()
         stt = ToneStreamingSTT(pipeline, usage=usage)
-        llm = OllamaStreamingLLM(args.llm_model,
+        llm = dialogue if dialogue is not None else OllamaStreamingLLM(args.llm_model,
             "Ты тестовый голосовой менеджер Про Климат. Говори по-русски кратко, естественно, "
             "один вопрос за раз. Узнай площадь, задачу, город и удобное время. "
             "Не выдумывай цены, наличие или скидки. Не обещай заказ или звонок. "
@@ -223,16 +236,22 @@ async def run(args):
             print("Вы:", transcript, flush=True)
             # Bounded conversational context for this interactive test only.
             context = ("\n".join(history[-6:]) + "\nКлиент: " + transcript)[-4000:]
-            answer = await respond(sd, args, llm, tts, context, metrics)
+            answer = await respond(sd, args, llm, tts, transcript if dialogue is not None else context, metrics)
+            if dialogue is not None:
+                dialogue.on_response_played()
             history.extend(["Клиент: " + transcript[:600], "Менеджер: " + answer[:600]])
             history = history[-6:]
             print("ИИ:", answer)
             print(json.dumps({"latency": report(metrics), "usage": usage.snapshot()},
                              ensure_ascii=False, indent=2))
+            if dialogue is not None and dialogue.terminal:
+                print(json.dumps(dialogue.summary(), ensure_ascii=False, indent=2))
+                return
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scenario", choices=["free", "qualification"], default="free")
     parser.add_argument("--devices", action="store_true", help="list audio devices")
     parser.add_argument("--tone-dir")
     parser.add_argument("--llm-model")
@@ -254,8 +273,8 @@ def main():
         import sounddevice as sd
         print(sd.query_devices())
         return
-    if not args.tts_model or (not args.say and not all((args.tone_dir, args.llm_model))):
-        parser.error("--tts-model required; conversation also needs --tone-dir and --llm-model")
+    if not args.tts_model or (not args.say and (not args.tone_dir or (args.scenario == "free" and not args.llm_model))):
+        parser.error("--tts-model required; conversation needs --tone-dir, free mode also needs --llm-model")
     if args.say and len(args.say) > 4000:
         parser.error("--say text exceeds lab limit")
     if not 200 <= args.pause_ms <= 2000 or not -70 <= args.speech_db <= -10 or not 1 <= args.max_speech_s <= 30:
