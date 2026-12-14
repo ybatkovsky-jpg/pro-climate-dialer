@@ -181,19 +181,19 @@ class YandexRealtimeClient:
         }
 
         try:
-            self._ws = await self._session.ws_connect(
+            self._ws = await asyncio.wait_for(self._session.ws_connect(
                 YANDEX_REALTIME_URL,
                 headers=headers,
                 heartbeat=15,
                 receive_timeout=30,
-            )
+            ), timeout=10.0)
             self._state.is_connected = True
             self._state.started_at = time.time()
             self._state.session_started_monotonic = time.monotonic()
             logger.info("Connected to Yandex Realtime API")
 
             # Send session configuration
-            await self._send_config()
+            await asyncio.wait_for(self._send_config(), timeout=10.0)
             if not self._state.is_connected:
                 raise ConnectionError("session configuration failed")
 
@@ -208,6 +208,9 @@ class YandexRealtimeClient:
 
             return True
 
+        except asyncio.CancelledError:
+            await self.disconnect()
+            raise
         except Exception as e:
             status = getattr(e, "status", None)
             category = {401: "authentication", 402: "payment_required",
@@ -265,14 +268,8 @@ class YandexRealtimeClient:
         }
 
     async def reconnect(self) -> bool:
-        """Attempt to reconnect with exponential backoff."""
-        for attempt in range(1, MAX_RECONNECT_ATTEMPTS + 1):
-            logger.info("Reconnect attempt %d/%d", attempt, MAX_RECONNECT_ATTEMPTS)
-            await self.disconnect()
-            await asyncio.sleep(RECONNECT_DELAY_S * attempt)
-            if await self.connect(self._config):
-                return True
-        logger.error("All reconnection attempts failed")
+        """A lost conversational session cannot be reconstructed by reconnecting."""
+        logger.error("Realtime session reconnect refused; terminate and reconcile call")
         return False
 
     # ------------------------------------------------------------------

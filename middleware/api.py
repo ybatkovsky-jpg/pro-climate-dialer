@@ -28,6 +28,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from .auth import verify_api_key
+from . import outbound_session
 from .database import deal_repo, call_repo, message_repo, def_code_repo
 from .models import Deal, CallRecord, MessageRecord, DealStatus
 from .queue import call_queue, QueueItem
@@ -119,6 +120,8 @@ async def start_call(req: StartCallRequest, request: Request):
 
     if call_queue.paused:
         raise HTTPException(status_code=503, detail="Outbound calls paused: operator check required")
+    if outbound_session.current() is not None:
+        raise HTTPException(status_code=409, detail="Unresolved outbound session; reconciliation required")
     # Reserve the slot even while originating (handler may still be IDLE).
     active = get_active_handler()
     if active is not None:
@@ -156,6 +159,11 @@ async def start_call(req: StartCallRequest, request: Request):
         contact_name=req.contact_name,
     )
     handler = CallHandler(config)
+    try:
+        outbound_session.claim(handler.call_id)
+    except RuntimeError:
+        raise HTTPException(status_code=409, detail="Unresolved outbound session; reconciliation required") from None
+    handler._durable_session = True
     set_active_handler(handler)
 
     # Register completion callback
@@ -186,6 +194,7 @@ async def start_call(req: StartCallRequest, request: Request):
                 ended_at=metrics.ended_at,
             )
             call_repo.create(record)
+            outbound_session.release_completed(metrics.call_id)
             deal.last_call_id = metrics.call_id
             deal.last_call_outcome = outcome
             deal_repo.update(deal)
@@ -223,15 +232,23 @@ async def start_call(req: StartCallRequest, request: Request):
             session_uuid=handler.call_id,
         )
     except OriginateRejected as exc:
+        outbound_session.transition(handler.call_id, "terminal", exc.cause)
         handler.metrics.outcome = exc.outcome
         handler.metrics.hangup_cause = exc.cause
         await handler._cleanup()
         raise HTTPException(status_code=409, detail=exc.outcome) from None
+    except asyncio.CancelledError:
+        outbound_session.transition(handler.call_id, "unknown")
+        handler.metrics.outcome = "technical_failure"
+        handler.metrics.hangup_cause = "originate_cancelled"
+        await handler._cleanup()
+        raise
     except Exception:
         logger.exception("Originate failed")
         job_id = None
 
     if job_id != handler.call_id:
+        outbound_session.transition(handler.call_id, "unknown")
         from core.call_handler import CallState
         handler.metrics.outcome = "technical_failure"
         handler.metrics.hangup_cause = "originate_failed"
@@ -239,6 +256,7 @@ async def start_call(req: StartCallRequest, request: Request):
         await handler._cleanup()
         raise HTTPException(status_code=503, detail="Failed to originate call")
 
+    outbound_session.transition(handler.call_id, "acknowledged")
     return {"status": "calling", "call_id": handler.call_id, "job_id": job_id}
 
 

@@ -138,6 +138,7 @@ class TestCompleteFailedFlow:
         await deliver_voice(handler, "refusal", "Не интересует")
         assert handler.state is CallState.HANGING_UP
         assert handler.metrics.outcome == "refusal"
+        await handler.handle_hangup_event("NORMAL_CLEARING")
         await handler._cleanup()
         assert handler.state is CallState.COMPLETED
         history = isolated_repos.calls.get_by_phone(phone)
@@ -308,3 +309,59 @@ async def test_real_esl_originate_contract_at_api(
     assert record.answered_at == 0
     assert "origination_uuid=" + record.call_id in send.call_args.args[0]
     assert call_module.get_active_handler() is None
+
+
+@pytest.mark.asyncio
+async def test_a02_lost_ack_blocks_new_originate_after_restart(isolated_repos, api_client, harness, monkeypatch):
+    from middleware import outbound_session
+    _, originate = harness
+    originate.side_effect = ConnectionError("lost ack")
+    monkeypatch.setattr(api, "require_verified_media_route", lambda: None)
+    headers = {"X-API-Key": "offline-test-key"}
+    response = await api_client.post("/api/call/start", headers=headers, json={"phone": "79000000011"})
+    assert response.status_code == 503
+    saved = outbound_session.current()
+    assert saved["phase"] == "unknown"
+    assert isolated_repos.calls.get_by_call_id(saved["session_uuid"]).outcome == "technical_failure"
+    # No in-memory handler survives a process restart; the DB slot does.
+    call_module.set_active_handler(None)
+    again = await api_client.post("/api/call/start", headers=headers, json={"phone": "79000000012"})
+    assert again.status_code == 409
+    originate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a02_ack_then_loss_retains_slot(isolated_repos, api_client, harness, monkeypatch):
+    from middleware import outbound_session
+    handler, item, _ = await start_simulated_call(
+        api_client, harness, isolated_repos, monkeypatch, phone="79000000013", bitrix_id="100"
+    )
+    assert outbound_session.current()["phase"] == "acknowledged"
+    handler.metrics.outcome = "technical_failure"
+    handler.metrics.hangup_cause = "esl_disconnected"
+    await handler._cleanup()
+    assert outbound_session.current()["phase"] == "unknown"
+    assert isolated_repos.calls.get_by_call_id(handler.call_id).outcome == "technical_failure"
+    assert call_module.get_active_handler() is None
+    response = await api_client.post("/api/call/start", headers={"X-API-Key": "offline-test-key"},
+                                     json={"phone": "79000000014"})
+    assert response.status_code == 409
+    harness[1].assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a02_terminal_wins_late_answer_and_ack(isolated_repos, api_client, harness, monkeypatch):
+    from middleware import outbound_session
+    handler, _, _ = await start_simulated_call(
+        api_client, harness, isolated_repos, monkeypatch, phone="79000000015", bitrix_id="100"
+    )
+    await handler.handle_hangup_event("NORMAL_CLEARING")
+    run = AsyncMock()
+    monkeypatch.setattr(handler, "_run", run)
+    await handler.start(handler.call_id)
+    run.assert_not_awaited()
+    assert not outbound_session.transition(handler.call_id, "acknowledged")
+    assert outbound_session.current()["phase"] == "terminal"
+    await handler._cleanup()
+    assert outbound_session.current() is None
+    assert len(isolated_repos.calls.get_by_phone("79000000015")) == 1

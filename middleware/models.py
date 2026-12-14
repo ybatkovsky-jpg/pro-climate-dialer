@@ -136,6 +136,13 @@ class DEFCode:
 # Database initialization
 # ---------------------------------------------------------------------------
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS outbound_session (
+    slot INTEGER PRIMARY KEY CHECK(slot=1),
+    session_uuid TEXT NOT NULL UNIQUE,
+    phase TEXT NOT NULL CHECK(phase IN ('originating','acknowledged','answered','terminal','unknown')),
+    terminal_cause TEXT,
+    updated_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS calls (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     call_id TEXT UNIQUE NOT NULL,

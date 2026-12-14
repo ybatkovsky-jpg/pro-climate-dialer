@@ -81,7 +81,9 @@ def create_app() -> FastAPI:
 
         # Connect ESL
         from core.esl_client import esl_client
-        connected = await esl_client.connect()
+        from . import outbound_session
+        esl_client.set_reconciliation_guard(lambda: outbound_session.current() is not None)
+        connected = await esl_client.reconnect_idle()
         if not connected:
             logger.warning("ESL not connected — calls will not work until FreeSWITCH is available")
 

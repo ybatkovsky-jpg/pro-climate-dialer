@@ -155,6 +155,8 @@ class CallHandler:
             scenario=config.scenario,
             deal_id=config.deal_id,
         )
+        self._durable_session = False
+        self._remote_terminal = False
         self._session_uuid: Optional[str] = None  # FreeSWITCH UUID
         self._realtime: Optional[YandexRealtimeClient] = None
         self._fifo_path: Optional[str] = None
@@ -218,6 +220,12 @@ class CallHandler:
         Called when FreeSWITCH reports CHANNEL_ANSWER.
         session_uuid: FreeSWITCH session UUID.
         """
+        if self._durable_session:
+            from middleware import outbound_session
+            if session_uuid != self.call_id or self._cleanup_started or self._remote_terminal:
+                return
+            if not outbound_session.transition(self.call_id, "answered"):
+                return
         self._session_uuid = session_uuid
         self._metrics.answered_at = time.time()
 
@@ -248,7 +256,9 @@ class CallHandler:
                 system_prompt=system_prompt,
             )
 
-            connected = await self._realtime.connect(session_config)
+            connected = await asyncio.wait_for(self._realtime.connect(session_config), timeout=25.0)
+            if self._remote_terminal or not self._running:
+                return
             if not connected:
                 logger.error("Failed to connect to Yandex Realtime for call %s",
                              self._call_id[:8])
@@ -290,6 +300,9 @@ class CallHandler:
 
         except asyncio.CancelledError:
             logger.info("Call %s cancelled", self._call_id[:8])
+            if not self._remote_terminal:
+                self._metrics.outcome = "technical_failure"
+                self._metrics.hangup_cause = "call_cancelled"
         except Exception:
             logger.exception("Error in call %s", self._call_id[:8])
             self._metrics.outcome = "technical_failure"
@@ -489,6 +502,10 @@ class CallHandler:
         This is the external trigger (caller hung up, etc.).
         """
         logger.info("Call %s: Hangup event received: %s", self._call_id[:8], cause)
+        self._remote_terminal = True
+        if self._durable_session:
+            from middleware import outbound_session
+            outbound_session.transition(self.call_id, "terminal", cause)
         if self._state not in (CallState.COMPLETED, CallState.FAILED):
             if not self._metrics.hangup_cause:
                 self._metrics.hangup_cause = cause or "caller_hangup"
@@ -518,6 +535,10 @@ class CallHandler:
             return
         self._cleanup_started = True
         self._running = False
+        if self._durable_session:
+            from middleware import outbound_session
+            # Local teardown is not a remote terminal event. Terminal is sticky.
+            outbound_session.transition(self.call_id, "unknown")
         # Cancel background tasks
         for task in self._tasks:
             if not task.done():

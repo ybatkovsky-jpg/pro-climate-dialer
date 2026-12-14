@@ -247,17 +247,37 @@ class ESLClient:
         self._command_timeout_s = 10.0
         self._connect_timeout_s = 10.0
         self._lifecycle_lock = asyncio.Lock()
+        self._reconciliation_guard = lambda: False
 
     # ------------------------------------------------------------------
     # Connection lifecycle
     # ------------------------------------------------------------------
+    def set_reconciliation_guard(self, guard):
+        self._reconciliation_guard = guard
+
+    def _reconnect_blocked(self):
+        return bool(self._active_calls or self._reconciliation_guard()
+                    or any(not task.done() for task in self._event_tasks))
+
+    async def reconnect_idle(self, *, attempts=3, base_delay=0.25, max_delay=2.0):
+        if not 1 <= attempts <= 5 or not 0 < base_delay <= max_delay <= 5:
+            raise ValueError("invalid reconnect policy")
+        for attempt in range(attempts):
+            if self._reconnect_blocked():
+                return False
+            if await self.connect():
+                return True
+            if attempt + 1 < attempts:
+                await asyncio.sleep(min(max_delay, base_delay * 2 ** attempt))
+        return False
+
     async def connect(self) -> bool:
         """Authenticate and subscribe within a bounded handshake."""
         async with self._lifecycle_lock:
             if self.is_connected and self._reader_task and not self._reader_task.done():
                 return True
             # Reconnection during a call requires external reconciliation.
-            if self._active_calls or any(not task.done() for task in self._event_tasks):
+            if self._reconnect_blocked():
                 logger.error("ESL reconnect refused while call state is unresolved")
                 return False
             async with self._cmd_lock:
