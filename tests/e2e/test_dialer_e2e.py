@@ -242,4 +242,29 @@ async def test_recording_failure_preserves_commercial_result(
     assert queue.current_item is None
     assert queue.size == 0
     assert item.status is QueueItemStatus.COMPLETED
-    assert queue.stats["consecutive_technical_failures"] == 1
+    assert queue.stats["consecutive_technical_failures"] == 0
+    assert queue.stats["recording_failures"] == 1
+    assert queue.paused is False
+    assert queue.stats["paused_reason"] is None
+
+
+def test_recording_alert_does_not_pause_or_change_circuit(caplog):
+    queue = CallQueue()
+    for _ in range(4):
+        queue.record_recording_failure()
+    assert queue.stats["recording_failures"] == 4
+    assert queue.stats["consecutive_recording_failures"] == 4
+    assert queue.stats["recording_alert"] is True
+    assert queue.stats["consecutive_technical_failures"] == 0
+    assert queue.paused is False
+    assert queue.stats["paused_reason"] is None
+    assert caplog.text.count("recording_failure_threshold_reached") == 1
+    queue.record_healthy_recording()
+    assert queue.stats["recording_alert"] is False
+    assert queue.stats["recording_failures"] == 4
+    for _ in range(3):
+        queue.record_technical_failure()
+    assert queue.paused
+    reason = queue.stats["paused_reason"]
+    queue.record_recording_failure()
+    assert queue.stats["paused_reason"] == reason

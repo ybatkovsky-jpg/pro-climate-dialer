@@ -193,8 +193,10 @@ async def start_call(req: StartCallRequest, request: Request):
                     call_queue.mark_failed(metrics.phone, reason=metrics.hangup_cause, retry=False)
                 else:
                     if metrics.recording_error:
-                        call_queue.record_technical_failure()
-                    elif metrics.turns > 0:
+                        call_queue.record_recording_failure()
+                    elif metrics.recording_path:
+                        call_queue.record_healthy_recording()
+                    if metrics.turns > 0:
                         call_queue.record_healthy_call()
                     call_queue.mark_completed(metrics.phone, outcome)
             finally:

@@ -81,6 +81,9 @@ class CallQueue:
         self._technical_failures = 0
         self._paused_reason: Optional[str] = None
         self._failure_threshold = 3
+        self._recording_failures = 0
+        self._consecutive_recording_failures = 0
+        self._recording_failure_threshold = 3
         self._circuit_store = circuit_store
         if circuit_store is not None:
             self._paused_reason = "circuit_not_initialized"
@@ -118,6 +121,17 @@ class CallQueue:
             self._paused_reason = "consecutive_technical_failures"
             logger.error("Outbound calling paused: consecutive technical failures")
         self._persist_circuit()
+
+    def record_recording_failure(self):
+        """Independent recording alert; never changes the outbound circuit."""
+        self._recording_failures += 1
+        self._consecutive_recording_failures += 1
+        if self._consecutive_recording_failures == self._recording_failure_threshold:
+            logger.error("recording_failure_threshold_reached: consecutive=%d",
+                         self._consecutive_recording_failures)
+
+    def record_healthy_recording(self):
+        self._consecutive_recording_failures = 0
 
     def record_healthy_call(self):
         if not self.paused and self._technical_failures:
@@ -341,6 +355,9 @@ class CallQueue:
             "paused": self.paused,
             "paused_reason": self._paused_reason,
             "consecutive_technical_failures": self._technical_failures,
+            "recording_failures": self._recording_failures,
+            "consecutive_recording_failures": self._consecutive_recording_failures,
+            "recording_alert": self._consecutive_recording_failures >= self._recording_failure_threshold,
             "pending": pending,
             "scheduled": scheduled,
             "completed": self._completed_count,

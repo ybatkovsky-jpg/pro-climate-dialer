@@ -15,7 +15,7 @@ REVISION = "isolated-staging-v1"
 
 async def run_one_call(esl, store, phone, caller_id, gateway, handler_factory,
                        *, timeout_s=180, profile_id=PROFILE, revision=REVISION,
-                       budget_hold=None, prepare=None, queue_job=None):
+                       budget_hold=None, prepare=None, queue_job=None, observation=None):
     if not isinstance(phone, str) or not re.fullmatch(r"\+?[0-9]{10,15}", phone):
         raise ValueError("explicit test telephone number required")
     if not re.fullmatch(r"\+?[0-9]{10,15}", caller_id) or not re.fullmatch(r"[A-Za-z0-9_-]+", gateway):
@@ -80,6 +80,9 @@ async def run_one_call(esl, store, phone, caller_id, gateway, handler_factory,
                     continue
                 name = event.get("Event-Name")
                 if name in ("CHANNEL_HANGUP", "CHANNEL_DESTROY"):
+                    if not terminal and observation is not None:
+                        observation["termination_cause"] = event.get("Hangup-Cause") or "unknown"
+                        observation["ended_monotonic"] = asyncio.get_running_loop().time()
                     terminal = True
                     if handler is not None:
                         handler.mark_ended()
@@ -89,6 +92,8 @@ async def run_one_call(esl, store, phone, caller_id, gateway, handler_factory,
                 elif (name == "CHANNEL_ANSWER" and not terminal and task is None
                       and event.get("Call-Direction") == "outbound"
                       and event.get("variable_AI_Call") == "1"):
+                    if observation is not None:
+                        observation["answered_monotonic"] = asyncio.get_running_loop().time()
                     handler = handler_factory(session_uuid)
                     task = asyncio.create_task(handler.run())
     finally:

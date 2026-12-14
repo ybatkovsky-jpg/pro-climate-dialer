@@ -347,3 +347,8 @@ outbound gate не открыт. Новый стендовый маршрут и
 1. Заменить ESL_PASSWORD в окружении на секрет изолированного FreeSWITCH; ESL_HOST=127.0.0.1, ESL_PORT — фактический локальный порт.
 2. Задать SIP_GATEWAY равным имени разрешённого FreeSWITCH gateway и CALLER_ID равным разрешённому номеру; SIP_PROXY — отдельный legacy URI, не имя gateway.
 3. Перед вызовом сверить эти значения с аргументами --gateway, --caller-id, --esl-port, проверить утверждённый бюджет и разрешённый внутренний номер.
+
+## Единичный smoke (локальный STT → LLM → TTS)
+1. На изолированном стенде задать STAGING_INTERNAL_PHONE (разрешённый внутренний номер), ESL_PASSWORD, SIP_GATEWAY, CALLER_ID, подготовить модели, приватный каталог записи 0700 и существующую SQLite с утверждённым бюджетом; получить согласие на запись.
+2. Выполнить один раз: `python -m scripts.staging_smoke --call "$STAGING_INTERNAL_PHONE" --state /private/duplex.sqlite --caller-id "$CALLER_ID" --gateway "$SIP_GATEWAY" --tone-dir /models/tone --llm-model MODEL --tts-model TTS --record-dir /private/records --budget-period PERIOD --tariff-revision REVISION --reserve-rub AMOUNT --confirm-internal-test --confirm-commercial-module --confirm-recording`.
+3. Сохранить JSON: TTFA от конца VAD до передачи первого PCM (не акустическое измерение), запись только после WAV-проверки; стоимость null до сверки начислений, CRM not_sent до отдельной разрешённой доставки; не повторять набор при неопределённом исходе.

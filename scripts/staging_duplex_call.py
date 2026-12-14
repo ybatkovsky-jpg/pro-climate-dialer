@@ -35,7 +35,7 @@ async def audio_probe(media):
     return {"mode": "tone_and_echo", "frames_in": media.frames_in, "frames_out": media.frames_out}
 
 
-async def run(args):
+async def run(args, *, observation=None):
     budget_hold = budget_from_args(args)
     password = validate_staging_config(os.environ, caller_id=args.caller_id,
                                        gateway=args.gateway, esl_port=args.esl_port)
@@ -90,6 +90,7 @@ async def run(args):
             self.uuid = uuid
             self.media = MediaBridge(esl, uuid)
             self.terminal = False
+            self.recording_path = None
 
         def mark_ended(self):
             self.terminal = True
@@ -97,6 +98,15 @@ async def run(args):
 
         async def run(self):
             try:
+                if observation is not None:
+                    # FreeSWITCH records both legs, not a synthetic PCM file.
+                    self.recording_path = str(args.record_dir / (self.uuid + ".wav"))
+                    reply = await esl.api(f"uuid_record {self.uuid} start {self.recording_path}")
+                    if not reply.strip().startswith("+OK"):
+                        self.recording_path = None
+                        observation["recording_error"] = "start_not_acknowledged"
+                    else:
+                        observation["recording_candidate"] = self.recording_path
                 if yandex is not None:
                     # Cloud session is already configured before originate.
                     if yandex_ws is None or yandex_ws.closed:
@@ -122,11 +132,16 @@ async def run(args):
                                                         self.uuid, args.call, snapshot)
                             dialogue = QualificationDialogue(persist=persist, catalog=catalog)
                             await dialogue.save()
-                        result = await duplex_conversation(self.media, *providers, dialogue=dialogue)
+                        result = await duplex_conversation(self.media, *providers, dialogue=dialogue, observation=observation)
                         result["usage"] = usage.snapshot()
-                    print(json.dumps(result, ensure_ascii=False), flush=True)
+                    if observation is None:
+                        print(json.dumps(result, ensure_ascii=False), flush=True)
             finally:
                 try:
+                    if self.recording_path and not self.terminal:
+                        reply = await esl.api(f"uuid_record {self.uuid} stop {self.recording_path}")
+                        if not reply.strip().startswith("+OK"):
+                            observation["recording_error"] = "stop_not_acknowledged"
                     await self.media.close(terminal_confirmed=self.terminal)
                 finally:
                     if not self.terminal:
@@ -151,9 +166,11 @@ async def run(args):
             session = await run_one_call(
                 esl, store, args.call, args.caller_id, args.gateway, Handler,
                 timeout_s=180, profile_id="duplex_" + args.mode, revision="mod-audio-stream-1.1.0-staging",
-                budget_hold=budget_hold, prepare=prepare, queue_job=args.queue_job,
+                budget_hold=budget_hold, prepare=prepare, queue_job=args.queue_job, observation=observation,
             )
-            print("confirmed_terminal_session=" + session)
+            if observation is None:
+                print("confirmed_terminal_session=" + session)
+            return session
     finally:
         esl.close()
 

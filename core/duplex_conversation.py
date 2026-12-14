@@ -17,7 +17,7 @@ class Greeting:
 
 
 async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frames=25,
-                              threshold_db=-38, max_frames=1500, dialogue=None):
+                              threshold_db=-38, max_frames=1500, dialogue=None, observation=None):
     """Run on a verified media bridge. One STT turn and response at a time."""
     import numpy as np
     if stt.input_format != TELEPHONY_PCM or tts.output_format != TELEPHONY_PCM:
@@ -35,6 +35,9 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
     frames = 0
     phase = "speaking"
     input_queue = None
+    if observation is not None:
+        observation.update(turns=0, barge_in=0, ttfa_samples_ms=[])
+    endpoint_at = None
     if dialogue is not None:
         from .sales_dialogue import GREETING
         class SalesGreeting:
@@ -72,7 +75,19 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
         async with asyncio.timeout(60):
             async with asyncio.TaskGroup() as group:
                 group.create_task(generate())
-                await stream_turn(BufferedLLM(), tts, media, transcript)
+                class MeasuredSink:
+                    input_format = TELEPHONY_PCM
+                    first = True
+                    async def write(self, pcm):
+                        await media.write(pcm)
+                        if self.first:
+                            self.first = False
+                            if observation is not None and model is not greeting and endpoint_at is not None:
+                                observation["ttfa_samples_ms"].append(
+                                    (asyncio.get_running_loop().time() - endpoint_at) * 1000)
+                    async def flush(self):
+                        await media.flush()
+                await stream_turn(BufferedLLM(), tts, MeasuredSink(), transcript)
         if dialogue is not None:
             if model is greeting:
                 dialogue.greeting_played()
@@ -136,6 +151,7 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
                 frames += 1
                 silence_frames = 0 if voiced else silence_frames + 1
                 if silence_frames >= pause_frames or frames >= max_frames:
+                    endpoint_at = asyncio.get_running_loop().time()
                     phase = "finalizing"
                     input_queue.put_nowait(None)
                     speech_frames = 0
@@ -154,6 +170,8 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
                 continue
             if phase == "speaking" and task is not None:
                 await interrupt(task)
+                if observation is not None:
+                    observation["barge_in"] += 1
                 task = None
             if phase not in ("idle", "speaking"):
                 raise RuntimeError("invalid voice phase")
@@ -165,6 +183,8 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
             frames = len(prefix)
             silence_frames = speech_frames = idle_frames = 0
             turn_count += 1
+            if observation is not None:
+                observation["turns"] = turn_count
             phase = "capture"
             task = asyncio.create_task(recognize_and_reply(input_queue))
     finally:
