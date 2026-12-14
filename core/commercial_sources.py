@@ -61,6 +61,18 @@ def valid_sku(sku):
             and re.search(r"[A-Za-z]", sku) and re.search(r"[0-9]", sku))
 
 
+def verified_attributes(item):
+    attrs = item.get("technical_attributes")
+    if item.get("technical_verified") is not True or not isinstance(attrs, dict):
+        return {}
+    result = {}
+    if attrs.get("model") in ("07", "09", "12", "18", "24", "30", "36"):
+        result["model"] = attrs["model"]
+    if type(attrs.get("inverter")) is bool:
+        result["inverter"] = attrs["inverter"]
+    return result
+
+
 class CatalogClient(ReadService):
     async def price_by_sku(self, sku):
         if not valid_sku(sku):
@@ -92,7 +104,8 @@ class CatalogClient(ReadService):
         if not -5 <= age <= 60:
             raise CommercialUnavailable("stale catalog observation")
         return {"source": "WOOCOMMERCE", "product_id": item["id"], "sku": sku,
-                "price": str(amount), "currency": "RUB", "observed_at": observed.isoformat()}
+                "price": str(amount), "currency": "RUB", "observed_at": observed.isoformat(),
+                "technical_attributes": verified_attributes(item)}
 
 
 class InstallationClient(ReadService):
@@ -141,3 +154,35 @@ class InstallationClient(ReadService):
         return {"status": "preliminary", "currency": "RUB", "total": str(total),
                 "tariff_version": result["tariff_version"], "correlation_id": result["correlation_id"],
                 "final_price_confirmed": False, "items": result["items"]}
+
+
+async def preliminary_total(catalog, calculator, sku, confirmed_parameters):
+    """Combine two read-only observations, not the seller's financial approval.
+
+    Technical compatibility must be established by the catalog and an operator.
+    Never reuse the price captured during a previous turn or earlier call.
+    """
+    if not valid_sku(sku) or not isinstance(confirmed_parameters, dict):
+        raise ValueError("confirmed SKU and installation specification required")
+    if confirmed_parameters.get("ours") is not True:
+        raise ValueError("combined purchase requires our equipment tariff")
+    equipment = await catalog.price_by_sku(sku)
+    attrs = equipment["technical_attributes"]
+    if ("model" not in attrs or "inverter" not in attrs
+            or attrs["model"] != confirmed_parameters.get("model")
+            or attrs["inverter"] is not confirmed_parameters.get("inverter")):
+        raise CommercialUnavailable("equipment and installation compatibility unconfirmed")
+    installation = await calculator.calculate(confirmed_parameters)
+    # Refresh the equipment observation after the calculation. Changed price
+    # or technical facts require a fresh operator review, not a stale sum.
+    current = await catalog.price_by_sku(sku)
+    for field in ("product_id", "price", "technical_attributes"):
+        if current[field] != equipment[field]:
+            raise CommercialUnavailable("catalog changed during calculation")
+    total = rub(current["price"]) + rub(installation["total"])
+    return {"schema": "dialer-preliminary-total-v1", "status": "review_required",
+            "currency": "RUB", "equipment": current,
+            "installation": installation, "total": format(total, ".2f"),
+            "calculated_at": datetime.now(timezone.utc).isoformat(),
+            "margin_checked": False, "final_price_confirmed": False,
+            "auto_send_allowed": False}
