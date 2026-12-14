@@ -35,9 +35,45 @@ def _tree(tmp_path, *, tasks=TASKS, skip=(), docs_missing=(), config=None, evide
 
 def test_d05_audit_accepts_evidence_backed_registry(tmp_path):
     report = d05_audit.audit(_tree(tmp_path))
-    assert report["ok"] is True, report
+    # A temp tree has no git history and CI is not checked without --check-ci,
+    # so only the registry/tests/docs statuses can be confirmed there.
+    assert report["registry_valid"] is True
+    assert report["tests_verified"] is True
+    assert report["docs_verified"] is True
+    assert report["git_verified"] is False
+    assert report["git_shallow"] is False
+    assert report["ci_verified"] is None
+    assert report["ok"] is False
     assert report["accepted_count"] == 23
     assert report["open_offline"] == [] and report["problems"] == []
+
+
+def test_d05_real_repository_registry_is_valid():
+    report = d05_audit.audit()
+    assert report["registry_valid"] is True, report["problems"]
+    assert report["tests_verified"] is True
+    assert report["docs_verified"] is True
+    assert report["skip_or_xfail"] == []
+    assert report["pytest_config_filters"] == []
+
+
+def test_d05_audit_flags_duplicate_entries(tmp_path):
+    root = _tree(tmp_path)
+    plan = root / "docs" / "OFFLINE_EXECUTION_PLAN.md"
+    plan.write_text(plan.read_text(encoding="utf-8")
+                    + "- [x] D05. accepted; SHA 1721978, CI 49325578718 success.\n",
+                    encoding="utf-8")
+    report = d05_audit.audit(root)
+    assert report["registry_valid"] is False
+    assert "D05" in report["duplicates"]
+
+
+def test_d05_audit_flags_missing_tests_directory(tmp_path):
+    root = _tree(tmp_path)
+    (root / "tests").rmdir()
+    report = d05_audit.audit(root)
+    assert report["tests_verified"] is False
+    assert any("tests directory missing" in p for p in report["problems"])
 
 
 def test_d05_audit_flags_missing_sha_evidence(tmp_path):

@@ -1,8 +1,9 @@
 """D04: SQLite backup, integrity manifest, verification and restore rehearsal.
 
 Operator-facing tool; never talks to the network and never modifies the source
-database. Files are created through the D02 private-storage contract (private
-0700 parent, 0600 files, no symlinks on POSIX) and published atomically.
+database. Uses the D02 private-storage contract (private 0700 parent, 0600
+files, st_nlink == 1, no symlinks on POSIX) and publishes a backup/manifest
+pair atomically, refusing to overwrite the source database or its sidecars.
 """
 import argparse
 import hashlib
@@ -10,15 +11,16 @@ import json
 import os
 import re
 import sqlite3
-import stat
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
-from core.private_storage import checked_path, private_fd, private_parent
+from core.private_storage import checked_path, private_database, private_fd, private_parent
 
 FORMAT = "d04-sqlite-backup-v1"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+SIDECARS = ("-wal", "-shm", "-journal")
 
 
 def sha256_file(path):
@@ -44,31 +46,25 @@ def manifest_path(backup_path):
     return Path(str(backup_path) + ".json")
 
 
-def _check_private_file(path, *, missing_ok=False, strict=True):
-    """Reject symlinks/foreign ownership/wrong modes for an existing file."""
+def _require_private(path, *, missing_ok=False):
+    """Validate an existing file through D02: regular, one link, 0600 (POSIX)."""
     path = checked_path(path)
     try:
-        info = path.lstat()
+        fd = private_fd(path, os.O_RDONLY)
     except FileNotFoundError:
         if missing_ok:
             return None
         raise
-    if not stat.S_ISREG(info.st_mode):
-        raise PermissionError("private file must be regular and not a symlink")
-    if strict and os.name == "posix":
-        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
-            raise PermissionError("private file must be owned and mode 0600")
-    elif os.name == "posix" and info.st_uid != os.geteuid():
-        raise PermissionError("private file must be owned by the process user")
+    os.close(fd)
     return path
 
 
 def _validate_state(state_path):
-    state_path = _check_private_file(state_path)
-    private_parent(state_path)  # no symlink parents; POSIX parent must be 0700 owned
-    for suffix in ("-wal", "-shm", "-journal"):
-        # SQLite creates sidecars itself; require no symlinks and same owner.
-        _check_private_file(Path(str(state_path) + suffix), missing_ok=True, strict=False)
+    state_path = checked_path(state_path)
+    if not state_path.is_file():
+        raise FileNotFoundError(f"state database not found: {state_path}")
+    # D02 contract: private parent, regular single-link file, 0600 and sidecars.
+    private_database(state_path)
     return state_path
 
 
@@ -79,60 +75,89 @@ def _same_target(first, second):
         return False
 
 
-def _publish(temp_path, target_path):
-    os.replace(temp_path, target_path)
-    if os.name == "posix":
-        os.chmod(target_path, 0o600)
+def _canonical(path):
+    return Path(path).resolve()
 
 
-def _write_manifest(target_path, manifest, *, overwrite):
-    target = checked_path(target_path)
-    private_parent(target, create=True)
-    existing = _check_private_file(target, missing_ok=True)
-    if existing is not None and not overwrite:
-        raise FileExistsError(f"manifest already exists: {target}")
-    fd, temp = tempfile.mkstemp(prefix=".d04-manifest-", suffix=".tmp", dir=target.parent)
+def _reject_conflicts(out_path, manifest, state_path):
+    protected = [state_path] + [Path(str(state_path) + suffix) for suffix in SIDECARS]
+    for target in (out_path, manifest):
+        for source in protected:
+            if _same_target(target, source) or _canonical(target) == _canonical(source):
+                raise ValueError(
+                    "backup target and manifest must not overlap the source database or its sidecars")
+
+
+def _acquire_lock(out_path):
+    lock = Path(str(out_path) + ".lock")
+    checked_path(lock)
+    private_parent(lock, create=True)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            if os.name == "posix":
-                os.fchmod(handle.fileno(), 0o600)
-            json.dump(manifest, handle, ensure_ascii=False, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        if existing is not None:
-            _check_private_file(target)
-        _publish(temp, target)
-    finally:
-        if os.path.exists(temp):
-            os.unlink(temp)
-    return target
+        fd = private_fd(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        raise RuntimeError(f"backup lock already held (concurrent backup?): {lock}") from None
+    os.close(fd)
+    return lock
+
+
+def _create_private_temp(parent, prefix):
+    while True:
+        candidate = parent / (prefix + uuid4().hex + ".tmp")
+        try:
+            fd = private_fd(candidate, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        return candidate
+
+
+def _write_manifest_temp(path, manifest):
+    fd = private_fd(path, os.O_WRONLY)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(manifest, handle, ensure_ascii=False, indent=2, sort_keys=True)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _publish(temp, target, *, overwrite):
+    if overwrite:
+        os.replace(temp, target)
+        if os.name == "posix":
+            os.chmod(target, 0o600)
+        return
+    # No-overwrite publication is atomic: os.link fails if the target exists.
+    os.link(temp, target)
+    temp.unlink()
 
 
 def backup(state_path, out_path, *, now=None, overwrite=False):
-    """Consistent SQLite backup (backup API) with a private SHA-256 manifest.
-
-    Refuses to overwrite the source database, refuses an existing target unless
-    `overwrite=True`, and refuses an existing manifest unless `overwrite=True`.
-    """
-    state_path = _validate_state(state_path)
+    """Consistent SQLite backup (backup API) with a private SHA-256 manifest."""
+    state_path = checked_path(state_path)
+    if not state_path.is_file():
+        raise FileNotFoundError(f"state database not found: {state_path}")
     out_path = checked_path(out_path)
-    if out_path.exists() or _same_target(state_path, out_path):
-        if _same_target(state_path, out_path):
-            raise ValueError("backup target must not be the source database")
-        if out_path.exists() and not overwrite:
-            raise FileExistsError(f"backup target already exists: {out_path}")
-    if manifest_path(out_path).exists() and not overwrite:
-        raise FileExistsError(f"manifest already exists: {manifest_path(out_path)}")
+    manifest = manifest_path(out_path)
+    checked_path(manifest)
+    _reject_conflicts(out_path, manifest, state_path)
+    state_path = _validate_state(state_path)
+    if not overwrite:
+        _require_private(out_path, missing_ok=True)
+        _require_private(manifest, missing_ok=True)
+        if out_path.exists() or manifest.exists():
+            raise FileExistsError(f"backup or manifest already exists: {out_path}")
+    else:
+        _require_private(out_path, missing_ok=True)
+        _require_private(manifest, missing_ok=True)
     private_parent(out_path, create=True)
-    fd, temp_name = tempfile.mkstemp(prefix=".d04-backup-", suffix=".tmp", dir=out_path.parent)
-    os.close(fd)
-    temp = Path(temp_name)
+    lock = _acquire_lock(out_path)
+    temp_db = manifest_temp = None
+    published_db = False
     try:
-        os.chmod(temp, 0o600)
+        temp_db = _create_private_temp(out_path.parent, ".d04-backup-")
         source = sqlite3.connect(f"file:{state_path.as_posix()}?mode=ro", uri=True, timeout=30)
         try:
-            destination = sqlite3.connect(str(temp))
+            destination = sqlite3.connect(str(temp_db))
             try:
                 source.backup(destination)
                 destination.commit()
@@ -144,22 +169,41 @@ def backup(state_path, out_path, *, now=None, overwrite=False):
             source.close()
         if integrity != "ok":
             raise RuntimeError("backup integrity_check failed")
-        manifest = {
+        record = {
             "format": FORMAT,
             "created_at": now or datetime.now(timezone.utc).isoformat(),
             "source": str(state_path),
             "backup": str(out_path),
-            "sha256": sha256_file(temp),
-            "bytes": temp.stat().st_size,
+            "sha256": sha256_file(temp_db),
+            "bytes": temp_db.stat().st_size,
             "integrity": "ok",
             "tables": counts,
         }
-        _write_manifest(manifest_path(out_path), manifest, overwrite=overwrite)
-        _publish(temp, out_path)
-        return manifest
+        manifest_temp = _create_private_temp(out_path.parent, ".d04-manifest-")
+        _write_manifest_temp(manifest_temp, record)
+        _publish(temp_db, out_path, overwrite=overwrite)
+        published_db = True
+        temp_db = None
+        try:
+            _publish(manifest_temp, manifest, overwrite=overwrite)
+            manifest_temp = None
+        except BaseException:
+            # Keep the pair consistent: remove the backup we just published.
+            if published_db:
+                try:
+                    out_path.unlink()
+                except OSError:
+                    pass
+            raise
+        return record
     finally:
-        if temp.exists():
-            temp.unlink()
+        for temp in (temp_db, manifest_temp):
+            if temp is not None and temp.exists():
+                temp.unlink()
+        try:
+            lock.unlink()
+        except OSError:
+            pass
 
 
 def _load_manifest(backup_path):
@@ -167,7 +211,10 @@ def _load_manifest(backup_path):
     problems = []
     if not path.is_file():
         return None, ["manifest missing"]
-    _check_private_file(path)
+    try:
+        _require_private(path)
+    except PermissionError:
+        return None, ["manifest is not a private regular file"]
     try:
         manifest = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -198,7 +245,10 @@ def verify(backup_path):
     if not backup_path.is_file():
         problems.append("backup missing")
         return {"ok": False, "problems": problems}
-    _check_private_file(backup_path)
+    try:
+        _require_private(backup_path)
+    except PermissionError:
+        return {"ok": False, "problems": problems + ["backup is not a private regular file"]}
     actual = sha256_file(backup_path)
     if manifest is not None and manifest.get("sha256") != actual:
         problems.append("sha256 mismatch")
@@ -230,7 +280,10 @@ def restore_verify(backup_path, *, workspace=None):
         return {"ok": False, "problems": problems}
     if not backup_path.is_file():
         return {"ok": False, "problems": ["backup missing"]}
-    _check_private_file(backup_path)
+    try:
+        _require_private(backup_path)
+    except PermissionError:
+        return {"ok": False, "problems": ["backup is not a private regular file"]}
     with tempfile.TemporaryDirectory(prefix="d04-restore-", dir=workspace) as temp_dir:
         target = Path(temp_dir) / "restored.sqlite"
         digest = hashlib.sha256()

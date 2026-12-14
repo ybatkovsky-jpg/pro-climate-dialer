@@ -117,6 +117,8 @@ def test_d04_backup_tamper_detected_and_restore_refused(deploy_env, tmp_path):
 
 @pytest.mark.asyncio
 async def test_d04_readiness_endpoint(api_client, isolated_repos, monkeypatch, tmp_path):
+    from middleware.circuit_store import CircuitStore
+    CircuitStore(isolated_repos.path).load()  # middleware startup creates runtime state
     response = await api_client.get("/api/ready")
     assert response.status_code == 200, response.text
     body = response.json()
@@ -126,10 +128,19 @@ async def test_d04_readiness_endpoint(api_client, isolated_repos, monkeypatch, t
     assert body["outbound_blocker"] == "media_route_not_verified"
     health = await api_client.get("/api/health")
     assert health.status_code == 200 and health.json()["version"] == "8.0"
+    # A DB initialized but without runtime circuit state is not ready yet.
+    pre_start = tmp_path / "pre_start.sqlite"
+    init_db(str(pre_start))
+    monkeypatch.setattr(database, "DB_PATH", str(pre_start))
+    pre = await api_client.get("/api/ready")
+    assert pre.status_code == 503
+    assert pre.json()["checks"] == {"database": True, "schema": False}
+    assert "outbound_circuit" in pre.json()["detail"]["schema"]
     monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "absent.sqlite"))
     not_ready = await api_client.get("/api/ready")
     assert not_ready.status_code == 503
     assert not_ready.json()["status"] == "not_ready"
+    assert not_ready.json()["checks"] == {"database": False, "schema": False}
 
 
 def test_d04_diagnostics_is_sanitized(deploy_env):
@@ -206,6 +217,51 @@ def test_d04_preflight_rejects_public_db_mode_on_posix(deploy_env):
     assert report["ok"] is False
     check = next(c for c in report["checks"] if c["name"] == "state_db")
     assert "0600" in check["detail"]
+
+
+def test_d04_backup_manifest_cannot_overlap_source_or_sidecars(tmp_path):
+    import hashlib
+    # Source DB deliberately named *.json: out=state -> manifest would be source.
+    source = tmp_path / "state.json"
+    init_db(str(source))
+    before = hashlib.sha256(source.read_bytes()).hexdigest()
+    with pytest.raises(ValueError):
+        db_backup.backup(str(source), str(tmp_path / "state"), overwrite=True)
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == before
+    # Target that is a sidecar of the source.
+    with pytest.raises(ValueError):
+        db_backup.backup(str(source), str(tmp_path / "state.json-wal"))
+    with pytest.raises(ValueError):
+        db_backup.backup(str(source), str(tmp_path / "state.json-shm"))
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == before
+
+
+def test_d04_backup_refuses_hardlink_to_source(deploy_env, tmp_path):
+    state, _ = deploy_env
+    link = tmp_path / "alias.sqlite"
+    try:
+        os.link(state, link)
+    except OSError:
+        return  # filesystem does not support hard links
+    with pytest.raises(ValueError):
+        db_backup.backup(str(state), str(link), overwrite=True)
+
+
+def test_d04_backup_is_atomic_pair_with_lock(deploy_env, tmp_path):
+    state, _ = deploy_env
+    _seed(state)
+    target = tmp_path / "backup.sqlite"
+    db_backup.backup(str(state), str(target))
+    assert (tmp_path / "backup.sqlite.json").is_file()
+    assert not list(tmp_path.glob(".d04-*"))
+    # A held lock prevents a concurrent backup from the same target.
+    lock = tmp_path / "backup.sqlite.lock"
+    lock.write_text("held", encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(lock, 0o600)
+    with pytest.raises(RuntimeError):
+        db_backup.backup(str(state), str(target), overwrite=True)
+    lock.unlink()
 
 
 def test_d04_rollback_is_documented():

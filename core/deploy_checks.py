@@ -3,6 +3,10 @@
 The checks are read-only and safe on a staging host: they only open existing
 state, verify permissions and report. Creating a database, restoring a backup
 or changing production state is an operator procedure (docs/D04_DEPLOY.md).
+
+Schema contract: BASE_TABLES/columns/indexes/triggers are what init_db must
+provide before the application starts; READY_* additionally covers state that
+the middleware creates during startup (durable outbound circuit).
 """
 import json
 import os
@@ -19,13 +23,73 @@ from .private_storage import checked_path, private_parent
 APP_VERSION = "8.0.0"
 REQUIRED_SECRETS = ("ESL_PASSWORD", "API_KEY", "YANDEX_API_KEY")
 DEFAULT_MIN_DISK_MB = 256
-REQUIRED_TABLES = frozenset({
+
+BASE_TABLES = frozenset({
     "calls", "contact_opt_out", "crm_outbox", "crm_recordings", "deals",
     "def_codes", "messages", "outbound_phone_attempts", "outbound_queue_jobs",
     "outbound_queue_runtime", "outbound_reconciliation_audit", "outbound_session",
     "recording_health", "voice_budget_call", "voice_budget_period",
     "voice_cost_session", "voice_tariff",
 })
+READY_EXTRA_TABLES = frozenset({"outbound_circuit"})
+REQUIRED_TABLES = BASE_TABLES | READY_EXTRA_TABLES
+
+REQUIRED_COLUMNS = {
+    "calls": ("call_id", "phone", "status", "outcome", "recording_path",
+              "recording_error", "ttfa_ms", "turns"),
+    "outbound_session": ("slot", "session_uuid", "phase", "phone", "scenario",
+                         "budget_period", "tariff_revision", "reserved_micro"),
+    "outbound_queue_jobs": ("job_id", "phone", "phone_key", "attempt", "status",
+                            "session_uuid"),
+    "outbound_circuit": ("id", "failures", "paused_reason"),
+    "recording_health": ("id", "failures", "consecutive"),
+    "crm_outbox": ("id", "session_uuid", "operation", "state", "remote_id"),
+    "deals": ("bitrix_deal_id", "phone", "status", "callback_at"),
+    "messages": ("deal_id", "phone", "text"),
+    "def_codes": ("def_code", "route"),
+    "voice_budget_period": ("period", "limit_micro"),
+    "voice_budget_call": ("session_id", "period", "reserved_micro", "settled_micro"),
+}
+REQUIRED_INDEXES = frozenset({
+    "idx_calls_deal_id", "idx_calls_phone", "idx_calls_status",
+    "idx_crm_outbox_state", "idx_deals_bitrix_id", "idx_deals_callback",
+    "idx_deals_phone", "idx_deals_status", "idx_def_codes_code",
+    "idx_messages_deal_id", "outbound_queue_open_phone",
+    "outbound_queue_single_claim",
+})
+REQUIRED_TRIGGERS = frozenset({"recording_health_after_call"})
+REQUIRED_ROWS = {"recording_health": "id=1", "outbound_circuit": "id=1"}
+
+
+def schema_problems(conn, *, ready=False):
+    """Return missing schema elements for the pre-start or ready contract."""
+    problems = []
+    tables = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    expected = (BASE_TABLES | READY_EXTRA_TABLES) if ready else BASE_TABLES
+    for table in sorted(expected - tables):
+        problems.append(f"missing table {table}")
+    for table, columns in REQUIRED_COLUMNS.items():
+        if table not in (BASE_TABLES | READY_EXTRA_TABLES) or table not in tables:
+            continue
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for column in columns:
+            if column not in have:
+                problems.append(f"missing column {table}.{column}")
+    indexes = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='index'")}
+    for index in sorted(REQUIRED_INDEXES - indexes):
+        problems.append(f"missing index {index}")
+    triggers = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='trigger'")}
+    for trigger in sorted(REQUIRED_TRIGGERS - triggers):
+        problems.append(f"missing trigger {trigger}")
+    if ready:
+        for table, condition in REQUIRED_ROWS.items():
+            if table in tables and conn.execute(
+                    f"SELECT 1 FROM {table} WHERE {condition}").fetchone() is None:
+                problems.append(f"missing state row {table}")
+    return problems
 
 
 def _check(checks, name, ok, detail):
@@ -50,26 +114,31 @@ def _database_check(path):
         row = conn.execute("PRAGMA integrity_check").fetchone()
         if not row or row[0] != "ok":
             return False, f"integrity_check failed: {row[0] if row else None}"
-        tables = {r[0] for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")}
+        problems = schema_problems(conn, ready=False)
     finally:
         conn.close()
-    missing = sorted(REQUIRED_TABLES - tables)
-    if missing:
-        return False, "missing tables: " + ",".join(missing)
-    return True, "integrity ok, required schema present"
+    if problems:
+        return False, "; ".join(problems[:12])
+    return True, "integrity ok, base schema present (17 tables, indexes, trigger)"
 
 
 def _record_dir_check(path):
+    if os.name == "posix":
+        from .recording_validation import require_private_directory
+        try:
+            require_private_directory(path)
+        except (PermissionError, ValueError, RuntimeError, OSError) as exc:
+            return False, f"record directory rejected: {type(exc).__name__}"
+        return True, "private 0700"
+    try:
+        checked_path(path)
+    except PermissionError:
+        return False, "record directory path contains symlinks or traversal"
     if not path.is_dir():
         return False, "record directory does not exist"
-    if os.name == "posix":
-        info = path.stat()
-        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
-            return False, "record directory must be owned and mode 0700"
     if not os.access(path, os.W_OK):
         return False, "record directory is not writable"
-    return True, "writable" + (", mode 0700" if os.name == "posix" else "")
+    return True, "writable"
 
 
 def preflight(environ=None, *, state_db, record_dir, min_disk_mb=DEFAULT_MIN_DISK_MB):
@@ -110,13 +179,12 @@ def preflight(environ=None, *, state_db, record_dir, min_disk_mb=DEFAULT_MIN_DIS
                f"{free_mb} MiB free, need {min_disk_mb} MiB")
     except OSError as exc:
         _check(checks, "disk_free", False, type(exc).__name__)
-    report = {
+    return {
         "ok": all(c["ok"] for c in checks),
         "version": APP_VERSION,
         "checked_at": datetime.now(timezone.utc).isoformat(),
         "checks": checks,
     }
-    return report
 
 
 def main(argv=None):

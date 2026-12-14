@@ -199,17 +199,17 @@ async def health_check():
 
 
 def _readiness_probe():
-    """Lightweight readiness probe: state reachable and required schema present.
+    """Lightweight readiness probe: state reachable and the ready schema present.
 
     The expensive PRAGMA integrity_check belongs to preflight/diagnostics, not
-    to a health endpoint polled under load.
+    to a health endpoint polled under load. The ready contract additionally
+    requires runtime state created by the middleware startup (outbound circuit).
     """
-    from core.deploy_checks import REQUIRED_TABLES
+    from core.deploy_checks import schema_problems
     with get_connection() as conn:
         conn.execute("SELECT 1").fetchone()
-        tables = {r[0] for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")}
-    return sorted(REQUIRED_TABLES - tables)
+        problems = schema_problems(conn, ready=True)
+    return problems
 
 
 @router.get("/api/ready")
@@ -219,10 +219,10 @@ async def readiness_check():
     detail = {}
     try:
         # SQLite I/O runs in a worker thread; the event loop is never blocked.
-        missing = await asyncio.to_thread(_readiness_probe)
-        checks = {"database": True, "schema": not missing}
+        problems = await asyncio.to_thread(_readiness_probe)
+        checks = {"database": True, "schema": not problems}
         detail["database"] = "ok"
-        detail["schema"] = "ok" if not missing else "missing=" + ",".join(missing)
+        detail["schema"] = "ok" if not problems else "; ".join(problems[:8])
     except Exception as exc:
         detail["database"] = type(exc).__name__
     ready = all(checks.values())
