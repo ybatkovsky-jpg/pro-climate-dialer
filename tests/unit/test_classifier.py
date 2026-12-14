@@ -1,210 +1,82 @@
-"""
-Unit tests for IntentClassifier.
+"""Regression coverage for the actual inbound text classifier.
 
-Tests cover:
-- [INTENT:tag] explicit parsing
-- Keyword fallback matching
-- Confidence levels for each strategy
-- extract_intent_and_text
-- Edge cases (empty, None, no intent)
+The old IntentClassifier contract (LLM-generated [INTENT:...] tags) is
+not the text-channel API. Do not equate heuristic matches with confirmed
+appointments, customer permission or performed CRM operations.
 """
-
 import pytest
+from middleware.classifier import TextClassifier, TextIntent, INTENT_ACTIONS
 
-from middleware.classifier import IntentClassifier, KEYWORD_INTENTS, _DEFAULT_INTENT
-
-
-# ══════════════════════════════════════════════════════════════════════
-#  Fixtures
-# ══════════════════════════════════════════════════════════════════════
 
 @pytest.fixture
 def classifier():
-    return IntentClassifier()
+    return TextClassifier()
 
 
-# ══════════════════════════════════════════════════════════════════════
-#  Test: explicit [INTENT:tag] parsing
-# ══════════════════════════════════════════════════════════════════════
-
-class TestExplicitIntentParsing:
-    """Tests for [INTENT:tag] prefix extraction."""
-
-    def test_simple_intent_tag(self, classifier):
-        result = classifier.classify("[INTENT:согласен] Да, давайте запишемся!")
-        assert result.tag == "согласен"
-        assert result.confidence == 1.0
-        assert result.raw_text == "[INTENT:согласен] Да, давайте запишемся!"
-
-    def test_intent_tag_refusal(self, classifier):
-        result = classifier.classify("[INTENT:отказ] Нет, не интересно")
-        assert result.tag == "отказ"
-        assert result.confidence == 1.0
-
-    def test_intent_tag_with_spaces(self, classifier):
-        result = classifier.classify("[INTENT: возражение_цена ] Дорого!")
-        assert result.tag == "возражение_цена"
-        assert result.confidence == 1.0
-
-    def test_intent_tag_custom(self, classifier):
-        """Explicit intents not in the keyword map still get confidence 1.0."""
-        result = classifier.classify("[INTENT:custom_intent] some text")
-        assert result.tag == "custom_intent"
-        assert result.confidence == 1.0
-
-    def test_intent_tag_multiline_text(self, classifier):
-        result = classifier.classify("[INTENT:согласен]\nДа, давайте!\nЗапишите меня.")
-        assert result.tag == "согласен"
-        assert result.confidence == 1.0
-
-    def test_intent_tag_at_start_only(self, classifier):
-        """[INTENT:tag] must be at the start of the text."""
-        result = classifier.classify("Some text [INTENT:согласен] more text")
-        # Should NOT match explicit tag — falls to keyword matching
-        assert result.confidence != 1.0 or result.tag == "нейтрально"
-
-    def test_intent_tag_empty_after_tag(self, classifier):
-        result = classifier.classify("[INTENT:отказ]")
-        assert result.tag == "отказ"
-        assert result.confidence == 1.0
+@pytest.mark.parametrize("text,expected", [
+    ("Хочу заказать кондиционер", TextIntent.APPOINTMENT),
+    ("Перезвоните позже", TextIntent.CALLBACK),
+    ("Перенесите на другой день", TextIntent.RESCHEDULE),
+    ("Подтверждаю встречу", TextIntent.CONFIRMATION),
+    ("Спасибо", TextIntent.THANKS),
+    ("Добрый день", TextIntent.GREETING),
+    ("Расскажите подробнее", TextIntent.QUESTION),
+    ("Сколько стоит монтаж?", TextIntent.PRICE_INQUIRY),
+    ("ДОРОГО", TextIntent.PRICE_INQUIRY),
+    ("Нет, спасибо", TextIntent.REFUSAL),
+    ("Не хочу заказывать", TextIntent.REFUSAL),
+    ("Не нужен кондиционер, хотя цена хорошая", TextIntent.REFUSAL),
+    ("Перезвоните позже? Нет, больше не звоните", TextIntent.DO_NOT_CONTACT),
+    ("Не пишите мне", TextIntent.DO_NOT_CONTACT),
+    ("УДАЛИТЕ МОЙ НОМЕР", TextIntent.DO_NOT_CONTACT),
+    ("Не надо звонить", TextIntent.DO_NOT_CONTACT),
+])
+def test_actual_text_intents(classifier, text, expected):
+    result = classifier.classify(text)
+    assert result.intent is expected
+    assert 0 < result.confidence <= 1
+    assert result.keywords_matched
 
 
-# ══════════════════════════════════════════════════════════════════════
-#  Test: keyword fallback
-# ══════════════════════════════════════════════════════════════════════
-
-class TestKeywordFallback:
-    """Tests for keyword-based intent classification."""
-
-    def test_keyword_yes(self, classifier):
-        result = classifier.classify("Да, давайте")
-        assert result.tag == "согласен"
-        assert result.confidence == 0.7
-
-    def test_keyword_of_course(self, classifier):
-        result = classifier.classify("Конечно, запишите")
-        assert result.tag == "согласен"
-        assert result.confidence == 0.7
-
-    def test_keyword_no(self, classifier):
-        result = classifier.classify("Нет, не нужно")
-        assert result.tag == "отказ"
-        assert result.confidence == 0.7
-
-    def test_keyword_expensive(self, classifier):
-        result = classifier.classify("Дорого для меня")
-        assert result.tag == "возражение_цена"
-        assert result.confidence == 0.7
-
-    def test_keyword_already_have(self, classifier):
-        result = classifier.classify("Уже есть кондиционер")
-        assert result.tag == "уже_есть"
-        assert result.confidence == 0.7
-
-    def test_keyword_callback(self, classifier):
-        result = classifier.classify("Перезвоните позже")
-        assert result.tag == "перезвонить"
-        assert result.confidence == 0.7
-
-    def test_keyword_do_not_call(self, classifier):
-        result = classifier.classify("Не звоните мне больше")
-        assert result.tag == "не_звоните"
-        assert result.confidence == 0.7
-
-    def test_keyword_telegram(self, classifier):
-        result = classifier.classify("Напишите в telegram")
-        assert result.tag == "telegram"
-        assert result.confidence == 0.7
-
-    def test_keyword_case_insensitive(self, classifier):
-        result = classifier.classify("ДА ДАВАЙТЕ")
-        assert result.tag == "согласен"
-        assert result.confidence == 0.7
-
-    def test_keyword_longer_phrase_priority(self, classifier):
-        """Longer keyword phrases should match before shorter ones."""
-        result = classifier.classify("не надо звонить")
-        # "не надо" maps to "отказ" (4 chars) vs "не удобно" -> "неудобно" (8 chars)
-        # The keyword sorter sorts by length descending
-        assert result.confidence == 0.7
+@pytest.mark.parametrize("text", [None, "", "   ", 42, [], "синяя планета"])
+def test_empty_or_unrecognized_is_not_authorization(classifier, text):
+    result = classifier.classify(text)
+    assert result.intent is TextIntent.UNKNOWN
+    assert result.suggested_action == "escalate"
+    assert result.confidence <= 0.1
 
 
-# ══════════════════════════════════════════════════════════════════════
-#  Test: default / no match
-# ══════════════════════════════════════════════════════════════════════
-
-class TestDefaultClassification:
-    """Tests for the default classification when nothing matches."""
-
-    def test_no_match_returns_neutral(self, classifier):
-        result = classifier.classify("Привет")
-        assert result.tag == "нейтрально"
-        assert result.confidence == 0.3
-
-    def test_unrelated_text(self, classifier):
-        result = classifier.classify("Очень солнечно на улице")
-        assert result.tag == "нейтрально"
-        assert result.confidence == 0.3
+@pytest.mark.parametrize("text", [
+    "Запишите меня", "Перезвоните завтра", "Подтверждаю",
+    "Перенесите на другой день", "Нет, спасибо", "Больше не звоните",
+])
+def test_requests_or_refusal_require_review(classifier, text):
+    result = classifier.classify(text)
+    assert result.suggested_action == "escalate"
 
 
-# ══════════════════════════════════════════════════════════════════════
-#  Test: edge cases
-# ══════════════════════════════════════════════════════════════════════
-
-class TestEdgeCases:
-    """Tests for edge cases: empty, None, whitespace."""
-
-    def test_empty_string(self, classifier):
-        result = classifier.classify("")
-        assert result.tag == _DEFAULT_INTENT
-        assert result.confidence == 0.3
-
-    def test_none_input(self, classifier):
-        result = classifier.classify(None)
-        assert result.tag == _DEFAULT_INTENT
-        assert result.confidence == 0.3
-        assert result.raw_text == ""
-
-    def test_whitespace_only(self, classifier):
-        result = classifier.classify("   \t\n  ")
-        assert result.tag == _DEFAULT_INTENT
-        assert result.confidence == 0.3
-
-    def test_intent_tag_with_whitespace_prefix(self, classifier):
-        """Leading whitespace before [INTENT:tag] should still be stripped."""
-        result = classifier.classify("  [INTENT:отказ] Нет")
-        assert result.tag == "отказ"
-        assert result.confidence == 1.0
+def test_untrusted_intent_tag_is_not_a_privileged_command(classifier):
+    result = classifier.classify("[INTENT:согласен] Больше не звоните")
+    assert result.intent is TextIntent.DO_NOT_CONTACT
+    assert result.suggested_action == "escalate"
 
 
-# ══════════════════════════════════════════════════════════════════════
-#  Test: extract_intent_and_text
-# ══════════════════════════════════════════════════════════════════════
+def test_heuristic_confidence_is_bounded(classifier):
+    for text in ("Запишите на замер, сколько стоит установка?",
+                 "Какой кондиционер? Когда установка?", "Хорошо спасибо"):
+        result = classifier.classify(text)
+        assert 0 <= result.confidence <= 1
 
-class TestExtractIntentAndText:
-    """Tests for the extract_intent_and_text method."""
 
-    def test_extract_explicit_tag(self, classifier):
-        tag, clean_text = classifier.extract_intent_and_text("[INTENT:согласен] Да, давайте!")
-        assert tag == "согласен"
-        assert clean_text == "Да, давайте!"
+def test_price_reply_never_promises_unverified_cost_or_free_work(classifier):
+    reply = classifier.get_auto_reply(TextIntent.PRICE_INQUIRY)
+    assert not any(c.isdigit() for c in reply)
+    assert "бесплат" not in reply.lower()
+    assert "расчёт" in reply.lower()
 
-    def test_extract_keyword_fallback(self, classifier):
-        tag, clean_text = classifier.extract_intent_and_text("Нет, не интересно")
-        assert tag == "отказ"
-        assert clean_text == "Нет, не интересно"
 
-    def test_extract_no_match(self, classifier):
-        tag, clean_text = classifier.extract_intent_and_text("Привет")
-        assert tag == "нейтрально"
-        assert clean_text == "Привет"
-
-    def test_extract_empty(self, classifier):
-        tag, clean_text = classifier.extract_intent_and_text("")
-        assert tag == _DEFAULT_INTENT
-        assert clean_text == ""
-
-    def test_extract_none(self, classifier):
-        tag, clean_text = classifier.extract_intent_and_text(None)
-        assert tag == _DEFAULT_INTENT
-        assert clean_text == ""
+def test_sensitive_actions_are_not_automatic():
+    for intent in (TextIntent.APPOINTMENT, TextIntent.CONFIRMATION,
+                   TextIntent.CALLBACK, TextIntent.RESCHEDULE,
+                   TextIntent.REFUSAL, TextIntent.DO_NOT_CONTACT):
+        assert INTENT_ACTIONS[intent] == "escalate"
