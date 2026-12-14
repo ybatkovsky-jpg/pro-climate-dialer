@@ -10,7 +10,7 @@ import json
 import re
 import os
 import time
-from uuid import UUID
+from uuid import UUID, uuid4
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -91,6 +91,18 @@ class ProviderStateStore:
                     session_id TEXT PRIMARY KEY
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS staging_call_queue (
+                    job_id TEXT PRIMARY KEY, phone TEXT NOT NULL,
+                    profile_id TEXT NOT NULL, period TEXT NOT NULL,
+                    tariff_revision TEXT NOT NULL, reserve_micro INTEGER NOT NULL,
+                    not_before INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('pending','claimed','terminal','cancelled')),
+                    session_uuid TEXT UNIQUE, updated_at INTEGER NOT NULL
+                )
+            """)
+            db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS staging_queue_one_open_phone
+                ON staging_call_queue(phone) WHERE status IN ('pending','claimed')""")
         VoiceBudget(self.path).initialize()
 
     @staticmethod
@@ -248,8 +260,72 @@ class ProviderStateStore:
             if cursor.rowcount != 1:
                 raise RuntimeError("no matching unresolved delivery")
 
+    def enqueue_test_call(self, phone, profile_id, budget_hold, not_before, expires_at):
+        """One explicitly authorized internal test call, never a retry."""
+        phone = self.normalize_phone(phone)
+        period, revision, ceiling = budget_hold
+        now = int(time.time())
+        if (profile_id not in ("duplex_probe", "duplex_local", "duplex_yandex")
+                or type(not_before) is not int or type(expires_at) is not int
+                or not now - 60 <= not_before < expires_at
+                or expires_at - not_before > 86400 or expires_at > now + 604800
+                or not isinstance(period, str) or not period
+                or not isinstance(revision, str) or not revision
+                or amount(ceiling) <= 0):
+            raise ValueError("invalid authorized queue job")
+        job = str(uuid4())
+        with self._db() as db:
+            if db.execute("SELECT 1 FROM staging_do_not_contact WHERE phone=?", (phone,)).fetchone():
+                raise RuntimeError("contact suppressed")
+            if not db.execute("SELECT 1 FROM voice_budget_period WHERE period=?", (period,)).fetchone():
+                raise RuntimeError("budget not configured")
+            db.execute("""INSERT INTO staging_call_queue
+                VALUES (?,?,?,?,?,?,?,?,'pending',NULL,?)""",
+                (job, phone, profile_id, period, revision, ceiling, not_before, expires_at, now))
+        return job
+
+    def next_test_call(self, profile_id):
+        """Read only: claim is revalidated atomically when run_one_call starts."""
+        now = int(time.time())
+        with self._db() as db:
+            row = db.execute("""SELECT job_id,phone,period,tariff_revision,reserve_micro
+                FROM staging_call_queue q WHERE profile_id=? AND status='pending'
+                AND not_before<=? AND expires_at>?
+                AND NOT EXISTS (SELECT 1 FROM staging_do_not_contact d WHERE d.phone=q.phone)
+                ORDER BY not_before,job_id LIMIT 1""", (profile_id, now, now)).fetchone()
+        if row is None:
+            return None
+        return {"job_id": row[0], "phone": row[1], "budget_hold": tuple(row[2:])}
+
+    def queue_status(self):
+        now = int(time.time())
+        with self._db() as db:
+            rows = db.execute("""SELECT job_id,profile_id,status,not_before,expires_at,session_uuid
+                FROM staging_call_queue ORDER BY not_before,job_id LIMIT 100""").fetchall()
+            counts = dict(db.execute("SELECT status,count(*) FROM staging_call_queue GROUP BY status"))
+            expired = db.execute("SELECT count(*) FROM staging_call_queue WHERE status='pending' AND expires_at<=?", (now,)).fetchone()[0]
+        return {"counts": counts, "expired_pending": expired,
+                "jobs": [dict(zip(("job_id","profile_id","status","not_before","expires_at","session_uuid"), row)) for row in rows]}
+
+    def cancel_test_call(self, job_id):
+        with self._db() as db:
+            cursor = db.execute("UPDATE staging_call_queue SET status='cancelled',updated_at=? WHERE job_id=? AND status='pending'",
+                                (int(time.time()), str(UUID(job_id))))
+            if cursor.rowcount != 1:
+                raise RuntimeError("only a pending job may be cancelled")
+
+    def verify_queued_originate(self, job_id, session_uuid):
+        with self._db() as db:
+            row = db.execute("""SELECT phone,expires_at FROM staging_call_queue
+                WHERE job_id=? AND session_uuid=? AND status='claimed'""",
+                (str(UUID(job_id)), str(UUID(session_uuid)))).fetchone()
+            if row is None or row[1] <= int(time.time()):
+                raise RuntimeError("queued authorization expired or missing")
+            if db.execute("SELECT 1 FROM staging_do_not_contact WHERE phone=?", (row[0],)).fetchone():
+                raise RuntimeError("contact suppressed")
+
     @contextmanager
-    def transaction(self, *, contact_phone=None, budget_hold=None, terminal_confirmed=False):
+    def transaction(self, *, contact_phone=None, budget_hold=None, terminal_confirmed=False, queue_job=None):
         uri = self.path.as_uri() + "?mode=rw"
         with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db, db:
             db.execute("PRAGMA synchronous=FULL")
@@ -271,6 +347,20 @@ class ProviderStateStore:
                 if amount(ceiling) <= 0:
                     raise ValueError("positive approved call estimate required")
                 VoiceBudget.reserve_in_transaction(db, state.active[0], period, tariff_revision, ceiling)
+            if queue_job is not None:
+                if budget_hold is None or active is not None or state.active is None or contact_phone is None:
+                    raise RuntimeError("queued job requires atomic call and budget reservation")
+                now = int(time.time())
+                row = db.execute("""SELECT phone,profile_id,period,tariff_revision,reserve_micro,not_before,expires_at,status
+                    FROM staging_call_queue WHERE job_id=?""", (str(UUID(queue_job)),)).fetchone()
+                if (row is None or row[:5] != (phone,state.active[1],*budget_hold)
+                        or not row[5] <= now < row[6] or row[7] != "pending"):
+                    raise RuntimeError("queued job unavailable or changed")
+                last = db.execute("SELECT max(updated_at) FROM staging_call_queue WHERE status='terminal'").fetchone()[0]
+                if last is not None and now - last < 30:
+                    raise RuntimeError("queued call interval not elapsed")
+                db.execute("UPDATE staging_call_queue SET status='claimed',session_uuid=?,updated_at=? WHERE job_id=?",
+                           (state.active[0],now,str(UUID(queue_job))))
             if state.active != active:
                 if active is not None and db.execute(
                         "SELECT 1 FROM voice_budget_call WHERE session_id=?", (active[0],)).fetchone():
@@ -279,6 +369,7 @@ class ProviderStateStore:
                 if active is not None and state.active is None:
                     if terminal_confirmed:
                         db.execute("INSERT OR IGNORE INTO staging_budget_terminal SELECT session_id FROM voice_budget_call WHERE session_id=?", (active[0],))
+                        db.execute("UPDATE staging_call_queue SET status='terminal',updated_at=? WHERE session_uuid=? AND status='claimed'", (int(time.time()),active[0]))
                     db.execute("UPDATE staging_sales_result SET terminal_confirmed=1 WHERE session_uuid=?", (active[0],))
                 db.execute("DELETE FROM voice_reservation WHERE id=1")
                 if state.active is not None:
