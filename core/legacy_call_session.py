@@ -28,7 +28,7 @@ async def run_one_call(esl, store, phone, caller_id, gateway, handler_factory,
     # Reserve durably before any originate command. Keep database operations
     # outside the event loop; no concurrent call can claim this slot.
     def reserve():
-        with store.transaction() as state:
+        with store.transaction(contact_phone=phone) as state:
             if state.active is not None:
                 raise RuntimeError("unreconciled call reservation")
             if profile_id in state.blocked:
