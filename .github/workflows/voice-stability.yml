@@ -60,6 +60,10 @@ jobs:
         run: python -m pytest --collect-only -q tests/unit tests/integration tests/e2e
       - name: Run integration and end-to-end tests offline
         run: python -m pytest -q tests/integration tests/e2e
+      - name: C01 standalone binding regression
+        run: python -m pytest -q tests/integration/test_c01_outbox.py::test_api_foreign_local_deal_rejected_before_originate
+      - name: C01 reverse collection order
+        run: python -m scripts.test_c01_reverse
 
   windows-smoke:
     runs-on: windows-latest
@@ -82,3 +86,7 @@ jobs:
       - run: pip install -r requirements.txt pytest pytest-asyncio python-dotenv numpy httpx soxr
       - name: Run full B06 pipeline and 100-cycle invariants on Windows
         run: python -m pytest -q tests/integration/test_b06_pipeline.py tests/integration/test_b07_providers.py tests/integration/test_b08_dialogue.py tests/integration/test_b09_context.py tests/integration/test_c01_outbox.py
+      - name: C01 standalone binding regression
+        run: python -m pytest -q tests/integration/test_c01_outbox.py::test_api_foreign_local_deal_rejected_before_originate
+      - name: C01 reverse collection order
+        run: python -m scripts.test_c01_reverse

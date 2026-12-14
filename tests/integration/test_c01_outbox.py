@@ -195,8 +195,23 @@ async def test_concurrent_dispatch_claims_only_once(isolated_repos,crm_transport
     assert writes==["crm.timeline.comment.add","crm.deal.update"]
 
 
+@pytest.fixture
+def isolated_call_admission(isolated_repos, monkeypatch):
+    from middleware import api
+    from middleware.queue import CallQueue
+    from middleware.circuit_store import CircuitStore
+    from core import call_handler
+    # Use the real persisted circuit, not the uninitialized singleton.
+    queue = CallQueue(CircuitStore(isolated_repos.path))
+    queue.restore_circuit()
+    assert not queue.paused, queue.stats
+    monkeypatch.setattr(api, "call_queue", queue)
+    monkeypatch.setattr(call_handler, "_active_handler", None)
+    return queue
+
+
 @pytest.mark.asyncio
-async def test_api_foreign_local_deal_rejected_before_originate(isolated_repos,api_client,monkeypatch):
+async def test_api_foreign_local_deal_rejected_before_originate(isolated_repos,api_client,monkeypatch,isolated_call_admission):
     from middleware import api,auth
     from core.esl_client import esl_client
     deal=isolated_repos.deals.create(Deal(phone="79001234567",bitrix_deal_id="42"))
@@ -204,8 +219,42 @@ async def test_api_foreign_local_deal_rejected_before_originate(isolated_repos,a
     monkeypatch.setattr(api,"require_verified_media_route",lambda:None)
     originate=AsyncMock()
     monkeypatch.setattr(esl_client,"originate",originate)
-    response=await api_client.post("/api/call/start",headers={"X-API-Key":"offline-test-key"},
-        json={"phone":"79001234568","deal_id":deal})
-    assert response.status_code==409
+    from unittest.mock import patch
+    from middleware import outbound_session
+    assert not isolated_call_admission.paused
+    assert outbound_session.current() is None
+    with patch.object(outbox, "binding", wraps=outbox.binding) as binding:
+        response=await api_client.post("/api/call/start",headers={"X-API-Key":"offline-test-key"},
+            json={"phone":"79001234568","deal_id":deal})
+        assert response.status_code==409, response.text
+        assert response.json()=={"detail":"deal binding mismatch"}
+        binding.assert_called_once()
+        assert binding.call_args.args[1:]==(deal,"79001234568","42")
     originate.assert_not_awaited()
+    assert outbound_session.current() is None
+    assert outbox.rows()==[]
+    assert isolated_repos.calls.get_by_phone("79001234568")==[]
+
+
+@pytest.mark.asyncio
+async def test_api_paused_circuit_still_blocks_before_binding(isolated_repos,api_client,monkeypatch,isolated_call_admission):
+    from middleware import api, auth, outbound_session
+    from core.esl_client import esl_client
+    from unittest.mock import patch
+    deal=isolated_repos.deals.create(Deal(phone="79001234567",bitrix_deal_id="42"))
+    monkeypatch.setattr(auth,"API_KEY","offline-test-key")
+    monkeypatch.setattr(api,"require_verified_media_route",lambda:None)
+    originate=AsyncMock()
+    monkeypatch.setattr(esl_client,"originate",originate)
+    for _ in range(3):
+        isolated_call_admission.record_technical_failure()
+    assert isolated_call_admission.paused
+    with patch.object(outbox,"binding",wraps=outbox.binding) as binding:
+        response=await api_client.post("/api/call/start",headers={"X-API-Key":"offline-test-key"},
+            json={"phone":"79001234568","deal_id":deal})
+        assert response.status_code==503
+        assert response.json()=={"detail":"Outbound calls paused: operator check required"}
+        binding.assert_not_called()
+    originate.assert_not_awaited()
+    assert outbound_session.current() is None
     assert outbox.rows()==[]
