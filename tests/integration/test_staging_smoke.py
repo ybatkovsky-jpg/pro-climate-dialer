@@ -1,5 +1,6 @@
 """Smoke uses the actual staging entry point once, with external call mocked."""
 import wave
+import os
 import json
 import sqlite3
 import sys
@@ -50,6 +51,8 @@ async def test_smoke_one_call_exact_report(tmp_path, monkeypatch, environment):
             w.setsampwidth(2)
             w.setframerate(8000)
             w.writeframes(b"\x00\x00" * 8000 * 4)
+        if os.name == "posix":
+            path.chmod(0o600)
         observation.update(ttfa_samples_ms=[120, 450, 300], turns=3, barge_in=1,
                            termination_cause="NORMAL_CLEARING", answered_monotonic=10,
                            ended_monotonic=14, recording_candidate=str(path))

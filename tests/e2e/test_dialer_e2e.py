@@ -252,6 +252,12 @@ async def test_recording_failure_preserves_commercial_result(
     assert queue.stats["recording_failures"] == 1
     assert queue.paused is False
     assert queue.stats["paused_reason"] is None
+    original = isolated_repos.calls.get_by_call_id(handler.call_id)
+    await handler._cleanup()
+    stop.assert_awaited_once_with("recording-test")
+    assert isolated_repos.calls.get_by_call_id(handler.call_id) == original
+    assert queue.stats["recording_failures"] == 1
+    assert queue.size == 0
 
 
 def test_recording_alert_does_not_pause_or_change_circuit(caplog):
@@ -493,3 +499,86 @@ async def test_a03_budget_snapshot_survives_restart_and_rejects_replacement(isol
     harness[1].assert_awaited_once()
     with get_connection() as db:
         assert db.execute("SELECT COUNT(*) FROM voice_budget_call").fetchone()[0] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["ENOSPC", "start_not_acknowledged"])
+async def test_a05_start_record_failure_is_not_failed_call_or_retry(
+    isolated_repos, api_client, harness, crm_transport, monkeypatch, failure,
+):
+    import asyncio
+    import errno
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    queue, originate = harness
+    phone = "79000000041"
+    handler, item, deal_id = await start_simulated_call(
+        api_client, harness, isolated_repos, monkeypatch, phone=phone, bitrix_id="100"
+    )
+    start = (AsyncMock(side_effect=OSError(errno.ENOSPC, "disk full"))
+             if failure == "ENOSPC" else AsyncMock(return_value=False))
+    esl = SimpleNamespace(is_connected=True, start_record=start,
+                          stop_record=AsyncMock(), hangup=AsyncMock(return_value=True))
+    rt = MagicMock()
+    rt.is_connected = True
+    rt.connect = AsyncMock(return_value=True)
+    rt.disconnect = AsyncMock()
+    monkeypatch.setattr(call_module, "esl_client", esl)
+    monkeypatch.setattr(call_module, "create_realtime_client", lambda: rt)
+    task = asyncio.create_task(handler.start(handler.call_id))
+    try:
+        async with asyncio.timeout(2):
+            while not handler.metrics.recording_error:
+                await asyncio.sleep(.001)
+        assert handler.state == CallState.ACTIVE
+        assert handler.metrics.outcome != "technical_failure"
+        handler.metrics.outcome = "appointment"
+        handler.metrics.turns = 2
+        await handler.handle_hangup_event("NORMAL_CLEARING")
+        await asyncio.wait_for(task, 2)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    saved = isolated_repos.calls.get_by_call_id(handler.call_id)
+    assert saved.status == "completed"
+    assert saved.outcome == "appointment"
+    assert saved.recording_error == ("start:ENOSPC" if failure == "ENOSPC" else "start:RuntimeError")
+    assert saved.recording_path == ""
+    start.assert_awaited_once()
+    esl.stop_record.assert_not_awaited()
+    originate.assert_awaited_once()
+    assert item.status == QueueItemStatus.COMPLETED
+    assert queue.size == 0
+    assert queue.current_item is None
+    assert queue.stats["recording_failures"] == 1
+    assert queue.stats["consecutive_technical_failures"] == 0
+    assert not queue.paused
+    calls = assert_crm_comment(crm_transport, bitrix_id="100", outcome="appointment")
+    assert len(calls) == 2
+    assert "аудиофайл не доставлен" in calls[0].kwargs["json"]["fields"]["COMMENT"]
+    await handler._cleanup()
+    assert isolated_repos.calls.get_by_call_id(handler.call_id) == saved
+    assert queue.stats["recording_failures"] == 1
+    originate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a05_recording_path_is_not_crm_file_delivery(
+    isolated_repos, api_client, harness, crm_transport, monkeypatch,
+):
+    phone = "79000000042"
+    handler, _, _ = await start_simulated_call(
+        api_client, harness, isolated_repos, monkeypatch, phone=phone, bitrix_id="100"
+    )
+    # A validated local path alone must not trigger upload success claims.
+    handler.metrics.recording_path = "/private/recording.wav"
+    handler.metrics.outcome = "appointment"
+    await handler.handle_hangup_event("NORMAL_CLEARING")
+    await handler._cleanup()
+    saved = isolated_repos.calls.get_by_call_id(handler.call_id)
+    assert saved.recording_path == "/private/recording.wav"
+    calls = assert_crm_comment(crm_transport, bitrix_id="100", outcome="appointment")
+    assert len(calls) == 2
+    assert "/private/recording.wav" not in repr(calls)
+    assert "disk.storage.uploadfile" not in repr(calls)

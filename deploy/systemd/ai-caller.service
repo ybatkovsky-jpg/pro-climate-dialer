@@ -5,6 +5,7 @@ Wants=freeswitch.service
 Conflicts=fs-ai-dialer.service fs-ai-middleware.service ari-agent.service ari-agent-v5.service
 
 [Service]
+UMask=0077
 Type=simple
 User=root
 WorkingDirectory=/opt/ai-caller

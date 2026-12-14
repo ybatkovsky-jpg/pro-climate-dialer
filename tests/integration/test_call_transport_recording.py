@@ -1,5 +1,6 @@
 """Real CallHandler lifecycle with mocked external transports only."""
 import asyncio
+import os
 import time
 import wave
 from types import SimpleNamespace
@@ -85,11 +86,17 @@ async def test_active_transport_loss_terminates_once(transports, transport, reas
 @pytest.mark.asyncio
 async def test_recording_lifecycle_valid_wav_persisted(transports, tmp_path, monkeypatch, isolated_repos):
     esl, rt = transports
+    # The mock emulates FreeSWITCH writing to a reserved private POSIX file.
     monkeypatch.setattr(esl_module, "RECORD_DIR", str(tmp_path))
+    if os.name == "posix":
+        tmp_path.chmod(0o700)
     uuid = str(uuid4())
     handler = CallHandler(CallConfig(phone="79000000001", record=True))
     async def start_record(session, path):
         assert session == uuid
+        if os.name == "posix":
+            from core.recording_validation import prepare_recording
+            assert str(prepare_recording(tmp_path, session)) == path
         with wave.open(path, "wb") as wav:
             wav.setnchannels(1)
             wav.setsampwidth(2)
@@ -104,6 +111,9 @@ async def test_recording_lifecycle_valid_wav_persisted(transports, tmp_path, mon
             duration_s=metrics.duration_s, recording_path=metrics.recording_path,
         ))
     handler.on_complete(save)
+    if os.name != "posix":
+        # Emulated transport only: the actual live recording validator refuses non-POSIX.
+        monkeypatch.setattr("core.recording_validation.validate_private_recording", wav_duration)
     task = asyncio.create_task(handler.start(uuid))
     try:
         await wait_active(handler)
@@ -122,3 +132,39 @@ async def test_recording_lifecycle_valid_wav_persisted(transports, tmp_path, mon
     assert wav_duration(saved.recording_path) == 1.0
     assert handler.metrics.diagnostics["recording_duration_s"] == 1.0
     assert abs(saved.duration_s - wav_duration(saved.recording_path)) < .35
+
+
+@pytest.mark.asyncio
+async def test_transport_disconnect_while_recording_does_not_repeat_stop(transports, isolated_repos):
+    esl, _ = transports
+    handler = CallHandler(CallConfig(phone="79000000001", record=True))
+    uid = str(uuid4())
+    esl.stop_record.side_effect = ConnectionError("lost transport")
+    async def save(metrics):
+        isolated_repos.calls.create(CallRecord(call_id=metrics.call_id, phone=metrics.phone,
+            outcome=metrics.outcome, recording_path=metrics.recording_path,
+            recording_error=metrics.recording_error, status=metrics.state.value))
+    callback = AsyncMock(side_effect=save)
+    handler.on_complete(callback)
+    task = asyncio.create_task(handler.start(uid))
+    try:
+        async with asyncio.timeout(2):
+            while not handler._recording_started:
+                await asyncio.sleep(.001)
+        esl.is_connected = False
+        await asyncio.wait_for(task, 2)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert handler.metrics.outcome == "technical_failure"
+    assert handler.metrics.hangup_cause == "esl_disconnected"
+    assert handler.metrics.recording_error == "stop:ConnectionError"
+    assert handler.metrics.recording_path == ""
+    esl.stop_record.assert_awaited_once_with(uid)
+    callback.assert_awaited_once()
+    saved = isolated_repos.calls.get_by_call_id(handler.call_id)
+    await handler._cleanup()
+    esl.stop_record.assert_awaited_once_with(uid)
+    callback.assert_awaited_once()
+    assert isolated_repos.calls.get_by_call_id(handler.call_id) == saved

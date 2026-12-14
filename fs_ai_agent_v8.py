@@ -88,7 +88,7 @@ CALLER_ID = "74212929876"
 
 # Directories
 SOUNDS_DIR = Path("/opt/freeswitch/sounds/custom")
-RECORDINGS_DIR = Path("/opt/freeswitch/recordings")
+RECORDINGS_DIR = Path(os.getenv("STAGING_RECORD_DIR", "/opt/freeswitch/recordings/proclimate-private"))
 # v8.3: RAM-backed tmpfs for in-memory WAV playback (eliminates disk I/O, -10-30ms)
 RAMDISK_DIR = Path("/dev/shm/ai-tts")
 
@@ -123,7 +123,6 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 SOUNDS_DIR.mkdir(parents=True, exist_ok=True)
-RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
 RAMDISK_DIR.mkdir(parents=True, exist_ok=True)  # v8.3: /dev/shm/ai-tts
 
 
@@ -841,8 +840,11 @@ class CallHandler:
             log.info(f"[{self.uuid[:8]}] Realtime API connected in {rt_elapsed:.2f}s")
 
             # 2. Start recording the call (FreeSWITCH writes PCM to file, read direction = caller's voice)
-            self._rec_path = str(RECORDINGS_DIR / f"call_{self.uuid}.wav")
-            await self.esl.api(f"uuid_record {self.uuid} start {self._rec_path} read {MAX_CALL_DURATION}")
+            from core.recording_validation import prepare_recording, recording_ack
+            self._rec_path = str(prepare_recording(RECORDINGS_DIR, self.uuid, prefix="call_"))
+            reply = await self.esl.api(f"uuid_record {self.uuid} start {self._rec_path} read {MAX_CALL_DURATION}")
+            if not recording_ack(reply):
+                raise ConnectionError("input recording start not acknowledged")
 
             # 3. Start audio forwarding task (FreeSWITCH → Realtime API)
             self._audio_read_task = asyncio.create_task(self._read_call_audio())
@@ -1084,6 +1086,8 @@ class CallHandler:
 # Explicit isolated staging session (not an unattended dialer)
 # ============================================================
 async def run_agent(phone, state_path, budget_hold):
+    from core.recording_validation import require_private_directory
+    require_private_directory(RECORDINGS_DIR, create=True)
     store = ProviderStateStore(state_path)
     esl = ESLClient(ESL_HOST, ESL_PORT, ESL_PASSWORD, timeout=35)
     try:

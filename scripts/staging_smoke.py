@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -14,7 +15,7 @@ from contextlib import closing
 
 from core.provider_state_store import ProviderStateStore
 from core.latency_metrics import LatencySamples
-from core.recording_validation import wav_duration
+from core.recording_validation import wav_duration, require_private_directory, validate_private_recording
 from core.staging_budget_args import add_budget_arguments, budget_from_args
 from core.telephony_contract import validate_staging_config
 from scripts.staging_duplex_call import run as run_duplex
@@ -42,14 +43,13 @@ def preflight(args, env):
         raise ValueError("number is not the operator-configured internal test number")
     validate_staging_config(env, caller_id=args.caller_id, gateway=args.gateway, esl_port=args.esl_port)
     budget_from_args(args)
-    directory = Path(args.record_dir).resolve(strict=True)
-    if not directory.is_dir():
-        raise ValueError("record directory must exist")
+    directory = Path(args.record_dir).absolute()
     if os.name == "posix":
-        if directory.stat().st_mode & 0o077:
-            raise ValueError("record directory must be private (0700)")
-        if not re.fullmatch(r"/[A-Za-z0-9_./-]+", str(directory)):
-            raise ValueError("record directory incompatible with FreeSWITCH command")
+        directory = require_private_directory(directory, create=True)
+    else:
+        logging.warning("POSIX recording permissions not applicable; non-POSIX smoke is offline/mock-only")
+        if not directory.is_dir():
+            raise ValueError("record directory must exist")
     args.record_dir = directory
     args.mode = "local"
     args.scenario = "free"
@@ -68,7 +68,8 @@ def report(state, session, observed, *, failed=False):
     candidate = observed.get("recording_candidate")
     if candidate and not observed.get("recording_error") and duration is not None:
         try:
-            if abs(wav_duration(candidate) - duration) <= max(2, duration * .05):
+            validate = validate_private_recording if os.name == 'posix' else wav_duration
+            if abs(validate(candidate) - duration) <= max(2, duration * .05):
                 recording = candidate
         except (OSError, EOFError, ValueError):
             pass

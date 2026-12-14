@@ -5,6 +5,7 @@ Wants=freeswitch.service
 Conflicts=ai-caller.service fs-ai-dialer.service ari-agent.service ari-agent-v5.service
 
 [Service]
+UMask=0077
 Type=simple
 User=root
 WorkingDirectory=/opt/ai-caller
@@ -26,7 +27,7 @@ SyslogIdentifier=ai-middleware
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/opt/ai-caller/db /opt/ai-caller/logs
+ReadWritePaths=/opt/ai-caller/db /opt/ai-caller/logs /var/records/ai_caller
 
 [Install]
 WantedBy=multi-user.target

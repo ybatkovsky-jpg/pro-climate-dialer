@@ -69,6 +69,9 @@ def create_app() -> FastAPI:
     async def startup():
         from core.secret_config import validate_middleware_startup
         validate_middleware_startup()
+        from core.recording_validation import require_private_directory
+        from core.esl_client import RECORD_DIR
+        require_private_directory(RECORD_DIR, create=True)
         logger.info("Pro Climate Dialer v8 starting up...")
 
         # Initialize database

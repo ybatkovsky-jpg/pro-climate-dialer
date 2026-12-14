@@ -207,6 +207,11 @@ async def start_call(req: StartCallRequest, request: Request):
             applied = bool(call_repo.create(record, once=True))
             if not applied:
                 return
+            # The call insert and recording counters commit together in SQLite.
+            if metrics.recording_error:
+                call_queue.record_recording_failure(persisted=True)
+            elif metrics.recording_path:
+                call_queue.record_healthy_recording(persisted=True)
             outbound_session.release_completed(metrics.call_id)
             deal.last_call_id = metrics.call_id
             deal.last_call_outcome = outcome
@@ -225,10 +230,6 @@ async def start_call(req: StartCallRequest, request: Request):
                     call_queue.record_technical_failure()
                     call_queue.mark_failed(metrics.phone, reason=metrics.hangup_cause, retry=False)
                 else:
-                    if metrics.recording_error:
-                        call_queue.record_recording_failure()
-                    elif metrics.recording_path:
-                        call_queue.record_healthy_recording()
                     if metrics.turns > 0:
                         call_queue.record_healthy_call()
                     call_queue.mark_completed(metrics.phone, outcome)

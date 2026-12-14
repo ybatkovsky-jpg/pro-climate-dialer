@@ -275,9 +275,17 @@ class CallHandler:
                 from core.esl_client import RECORD_DIR
                 from pathlib import Path
                 self._recording_path = str(Path(RECORD_DIR) / f"{self._session_uuid}.wav")
-                self._recording_started = await esl_client.start_record(self._session_uuid, self._recording_path)
-                if not self._recording_started:
-                    raise RuntimeError("recording start not acknowledged")
+                try:
+                    self._recording_started = await esl_client.start_record(self._session_uuid, self._recording_path)
+                    if not self._recording_started:
+                        raise RuntimeError("recording start not acknowledged")
+                except asyncio.CancelledError:
+                    self._recording_failed("recording_start_cancelled")
+                    raise
+                except Exception as exc:
+                    from core.recording_validation import recording_failure_reason
+                    self._recording_failed(recording_failure_reason(exc, "start"))
+                    logger.exception("Recording start failed; conversation continues")
 
             # 4. Start audio relay tasks
             #    - Read from FIFO (caller audio) → Yandex
@@ -534,6 +542,12 @@ class CallHandler:
     # ------------------------------------------------------------------
     # Cleanup
     # ------------------------------------------------------------------
+    def _recording_failed(self, reason):
+        self._metrics.recording_path = ""
+        if not self._metrics.recording_error:
+            self._metrics.recording_error = reason
+        self._metrics.diagnostics["recording_error"] = self._metrics.recording_error
+
     async def _cleanup(self):
         """Clean up all resources for this call."""
         if self._cleanup_started:
@@ -560,7 +574,7 @@ class CallHandler:
             try:
                 await self._realtime.disconnect()
                 if isinstance(self._realtime, YandexRealtimeClient):
-                    self._metrics.diagnostics = self._realtime.metrics_summary()
+                    self._metrics.diagnostics.update(self._realtime.metrics_summary())
                     self._metrics.ttfa_ms = self._realtime.state.ttfa_ms
             except Exception:
                 logger.exception("Realtime cleanup failed")
@@ -576,17 +590,17 @@ class CallHandler:
 
         # Stop recording
         if self._recording_started and self._session_uuid:
+            self._recording_started = False  # consume the stop attempt before awaiting it
             try:
                 if not await esl_client.stop_record(self._session_uuid):
                     raise RuntimeError("recording stop not acknowledged")
-                from core.recording_validation import wav_duration
-                duration = await asyncio.to_thread(wav_duration, self._recording_path)
+                from core.recording_validation import validate_private_recording
+                duration = await asyncio.to_thread(validate_private_recording, self._recording_path)
                 self._metrics.recording_path = self._recording_path
                 self._metrics.diagnostics["recording_duration_s"] = duration
             except Exception as exc:
-                self._metrics.recording_path = ""
-                self._metrics.recording_error = type(exc).__name__
-                self._metrics.diagnostics["recording_error"] = self._metrics.recording_error
+                from core.recording_validation import recording_failure_reason
+                self._recording_failed(recording_failure_reason(exc, "stop"))
                 logger.exception("Recording cleanup failed")
 
         # Clean up FIFO

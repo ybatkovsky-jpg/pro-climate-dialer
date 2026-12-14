@@ -19,6 +19,7 @@ from core.legacy_call_session import run_one_call
 from core.legacy_esl import LegacyESLClient
 from core.provider_state_store import ProviderStateStore
 from core.telephony_contract import validate_staging_config
+from core.recording_validation import require_private_directory, prepare_recording, recording_ack
 from core.staging_budget_args import add_budget_arguments, budget_from_args
 
 
@@ -39,6 +40,8 @@ async def run(args, *, observation=None):
     budget_hold = budget_from_args(args)
     password = validate_staging_config(os.environ, caller_id=args.caller_id,
                                        gateway=args.gateway, esl_port=args.esl_port)
+    if observation is not None:
+        require_private_directory(args.record_dir, create=True)
     store = ProviderStateStore(args.state)
     # Preflight before dialing. Missing database is an explicit error.
     with store.transaction() as state:
@@ -100,13 +103,19 @@ async def run(args, *, observation=None):
             try:
                 if observation is not None:
                     # FreeSWITCH records both legs, not a synthetic PCM file.
-                    self.recording_path = str(args.record_dir / (self.uuid + ".wav"))
-                    reply = await esl.api(f"uuid_record {self.uuid} start {self.recording_path}")
-                    if not reply.strip().startswith("+OK"):
-                        self.recording_path = None
-                        observation["recording_error"] = "start_not_acknowledged"
-                    else:
-                        observation["recording_candidate"] = self.recording_path
+                    try:
+                        path = str(prepare_recording(args.record_dir, self.uuid))
+                        reply = await esl.api(f"uuid_record {self.uuid} start {path}")
+                        if recording_ack(reply):
+                            self.recording_path = path
+                            observation["recording_candidate"] = path
+                        else:
+                            observation["recording_error"] = "start_not_acknowledged"
+                    except asyncio.CancelledError:
+                        observation["recording_error"] = "recording_start_cancelled"
+                        raise
+                    except Exception as exc:
+                        observation["recording_error"] = type(exc).__name__
                 if yandex is not None:
                     # Cloud session is already configured before originate.
                     if yandex_ws is None or yandex_ws.closed:
@@ -138,11 +147,19 @@ async def run(args, *, observation=None):
                         print(json.dumps(result, ensure_ascii=False), flush=True)
             finally:
                 try:
-                    if self.recording_path and not self.terminal:
-                        reply = await esl.api(f"uuid_record {self.uuid} stop {self.recording_path}")
-                        if not reply.strip().startswith("+OK"):
-                            observation["recording_error"] = "stop_not_acknowledged"
-                    await self.media.close(terminal_confirmed=self.terminal)
+                    try:
+                        if self.recording_path and not self.terminal:
+                            path, self.recording_path = self.recording_path, None
+                            reply = await esl.api(f"uuid_record {self.uuid} stop {path}")
+                            if not recording_ack(reply):
+                                observation["recording_error"] = "stop_not_acknowledged"
+                    except asyncio.CancelledError:
+                        observation["recording_error"] = "recording_stop_cancelled"
+                        raise
+                    except Exception as exc:
+                        observation["recording_error"] = type(exc).__name__
+                    finally:
+                        await self.media.close(terminal_confirmed=self.terminal)
                 finally:
                     if not self.terminal:
                         response = await esl.api(f"uuid_kill {self.uuid}")

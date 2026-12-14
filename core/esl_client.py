@@ -598,16 +598,23 @@ class ESLClient:
 
     async def start_record(self, uuid: str, record_path: Optional[str] = None) -> bool:
         """Start recording a session."""
-        os.makedirs(RECORD_DIR, exist_ok=True)
-        path = record_path or os.path.join(RECORD_DIR, f"{uuid}.wav")
+        from .recording_validation import prepare_recording, recording_ack
+        from pathlib import Path
+        from uuid import UUID
+        expected = Path(RECORD_DIR) / (str(UUID(uuid)) + ".wav")
+        if record_path is not None and Path(record_path) != expected:
+            raise ValueError("recording path must match reserved session UUID")
+        path = prepare_recording(RECORD_DIR, uuid)
         result = await self._send_api(f"uuid_record {uuid} start {path}")
-        return result is not None and result.body.strip().startswith("+OK")
+        return result is not None and recording_ack(result.body)
 
     async def stop_record(self, uuid: str) -> bool:
         """Stop recording a session."""
-        path = os.path.join(RECORD_DIR, f"{uuid}.wav")
+        from .recording_validation import require_private_directory, recording_ack
+        from uuid import UUID
+        path = require_private_directory(RECORD_DIR) / (str(UUID(uuid)) + ".wav")
         result = await self._send_api(f"uuid_record {uuid} stop {path}")
-        return result is not None and result.body.strip().startswith("+OK")
+        return result is not None and recording_ack(result.body)
 
     async def hangup(self, uuid: str, cause: str = "NORMAL_CLEARING") -> bool:
         """Hang up a session."""

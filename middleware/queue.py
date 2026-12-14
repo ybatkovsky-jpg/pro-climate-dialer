@@ -84,6 +84,7 @@ class CallQueue:
         self._recording_failures = 0
         self._consecutive_recording_failures = 0
         self._recording_failure_threshold = 3
+        self._recording_storage_error = False
         self._circuit_store = circuit_store
         if circuit_store is not None:
             self._paused_reason = "circuit_not_initialized"
@@ -103,6 +104,7 @@ class CallQueue:
         except Exception:
             self._paused_reason = "circuit_storage_unavailable"
             logger.exception("Unable to restore outbound circuit")
+        self.restore_recording_health()
 
     def _persist_circuit(self):
         if self._circuit_store is None:
@@ -122,16 +124,42 @@ class CallQueue:
             logger.error("Outbound calling paused: consecutive technical failures")
         self._persist_circuit()
 
-    def record_recording_failure(self):
-        """Independent recording alert; never changes the outbound circuit."""
-        self._recording_failures += 1
-        self._consecutive_recording_failures += 1
-        if self._consecutive_recording_failures == self._recording_failure_threshold:
+    def restore_recording_health(self):
+        if self._circuit_store is None:
+            return
+        try:
+            self._recording_failures, self._consecutive_recording_failures = self._circuit_store.load_recording()
+            self._recording_storage_error = False
+        except Exception:
+            self._recording_storage_error = True
+            logger.exception("Unable to restore recording counters; recording alert degraded")
+
+    def _record_recording_result(self, failed, *, persisted=False):
+        previous = self._consecutive_recording_failures
+        if failed:
+            self._recording_failures += 1
+            self._consecutive_recording_failures += 1
+        else:
+            self._consecutive_recording_failures = 0
+        if self._circuit_store is not None:
+            try:
+                counts = (self._circuit_store.load_recording() if persisted
+                          else self._circuit_store.record_recording(failed))
+                self._recording_failures, self._consecutive_recording_failures = counts
+                self._recording_storage_error = False
+            except Exception:
+                self._recording_storage_error = True
+                logger.exception("Recording counter storage unavailable; outbound circuit unchanged")
+        if previous < self._recording_failure_threshold <= self._consecutive_recording_failures:
             logger.error("recording_failure_threshold_reached: consecutive=%d",
                          self._consecutive_recording_failures)
 
-    def record_healthy_recording(self):
-        self._consecutive_recording_failures = 0
+    def record_recording_failure(self, *, persisted=False):
+        """Independent recording alert; never changes the outbound circuit."""
+        self._record_recording_result(True, persisted=persisted)
+
+    def record_healthy_recording(self, *, persisted=False):
+        self._record_recording_result(False, persisted=persisted)
 
     def record_healthy_call(self):
         if not self.paused and self._technical_failures:
@@ -358,6 +386,7 @@ class CallQueue:
             "recording_failures": self._recording_failures,
             "consecutive_recording_failures": self._consecutive_recording_failures,
             "recording_alert": self._consecutive_recording_failures >= self._recording_failure_threshold,
+            "recording_storage_error": self._recording_storage_error,
             "pending": pending,
             "scheduled": scheduled,
             "completed": self._completed_count,

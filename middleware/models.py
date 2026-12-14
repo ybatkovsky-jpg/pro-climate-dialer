@@ -261,6 +261,24 @@ def init_db(db_path: Optional[str] = None):
         ):
             if name not in slot_columns:
                 conn.execute(f"ALTER TABLE outbound_session ADD COLUMN {name} {definition}")
+        # Migrate only after recording columns exist; historical rows are never rewritten.
+        from .circuit_store import RECORDING_HEALTH_SCHEMA
+        conn.execute(RECORDING_HEALTH_SCHEMA)
+        conn.execute("""INSERT OR IGNORE INTO recording_health(id,failures,consecutive)
+            SELECT 1,
+                (SELECT COUNT(*) FROM calls WHERE recording_error<>''),
+                (SELECT COUNT(*) FROM calls WHERE recording_error<>'' AND id >
+                    COALESCE((SELECT MAX(id) FROM calls WHERE recording_error='' AND recording_path<>''),0))
+            """)
+        conn.execute("""CREATE TRIGGER IF NOT EXISTS recording_health_after_call
+            AFTER INSERT ON calls
+            WHEN NEW.recording_error<>'' OR NEW.recording_path<>''
+            BEGIN
+                UPDATE recording_health SET
+                    failures=failures+CASE WHEN NEW.recording_error<>'' THEN 1 ELSE 0 END,
+                    consecutive=CASE WHEN NEW.recording_error<>'' THEN consecutive+1 ELSE 0 END
+                WHERE id=1;
+            END""")
         conn.commit()
     except BaseException:
         conn.rollback()

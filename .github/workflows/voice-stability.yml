@@ -69,4 +69,4 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt pytest pytest-asyncio python-dotenv numpy httpx
-      - run: python -m pytest -q tests/integration/test_staging_smoke.py
+      - run: python -m pytest -q tests/integration/test_staging_smoke.py tests/integration/test_a05_recording.py
