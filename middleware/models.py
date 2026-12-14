@@ -281,6 +281,8 @@ def init_db(db_path: Optional[str] = None):
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA_SQL)
+        from core.voice_accounting import initialize as initialize_accounting
+        initialize_accounting(conn)
         columns = {row[1] for row in conn.execute("PRAGMA table_info(calls)")}
         for name in ("recording_path", "recording_error"):
             if name not in columns:

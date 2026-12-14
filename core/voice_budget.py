@@ -28,6 +28,8 @@ class VoiceBudget:
         with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
+            from . import voice_accounting
+            voice_accounting.initialize(db)
             db.execute("""
                 CREATE TABLE IF NOT EXISTS voice_budget_period (
                     period TEXT PRIMARY KEY, limit_micro INTEGER NOT NULL CHECK(limit_micro>=0)
@@ -57,7 +59,7 @@ class VoiceBudget:
             db.execute("INSERT INTO voice_budget_period VALUES (?,?)", (period, limit_micro))
 
     @staticmethod
-    def reserve_in_transaction(db, session_id, period, tariff_revision, ceiling_micro):
+    def reserve_in_transaction(db, session_id, period, tariff_revision, ceiling_micro, *, effective_at=None):
         """Reuse the accounting invariant inside the caller's SQLite transaction."""
         if any(not isinstance(v, str) or not v for v in (session_id, period, tariff_revision)):
             raise ValueError("session, period and tariff revision required")
@@ -72,6 +74,9 @@ class VoiceBudget:
             raise BudgetExceeded("insufficient estimated budget")
         db.execute("INSERT INTO voice_budget_call VALUES (?,?,?,?,NULL)",
                    (session_id, period, tariff_revision, ceiling_micro))
+        if effective_at is not None:
+            from .voice_accounting import admit
+            admit(db, session_id, tariff_revision, effective_at)
 
     def reserve(self, session_id, period, tariff_revision, ceiling_micro):
         with self._transaction() as db:
@@ -87,6 +92,8 @@ class VoiceBudget:
             if require_terminal and not db.execute(
                     "SELECT 1 FROM staging_budget_terminal WHERE session_id=?", (session_id,)).fetchone():
                 raise RuntimeError("confirmed terminal session required for settlement")
+            if db.execute("SELECT 1 FROM voice_cost_session WHERE session_id=?",(session_id,)).fetchone():
+                raise ValueError("versioned session requires evidence reconciliation")
             row = db.execute("SELECT tariff_revision,settled_micro FROM voice_budget_call WHERE session_id=?",
                              (session_id,)).fetchone()
             if row is None or row[0] != tariff_revision:

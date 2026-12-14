@@ -39,6 +39,8 @@ async def audio_probe(media):
 
 async def run(args, *, observation=None):
     budget_hold = budget_from_args(args)
+    # CLI live calls require a dated tariff; low-level offline mocks retain legacy admission.
+    versioned = getattr(args, 'confirm_internal_test', False) or os.getenv('DIALER_REQUIRE_VERSIONED_TARIFF')=='1'
     mode = args.mode  # immutable selection for the entire call
     if mode not in ('local', 'yandex', 'probe'):
         raise ValueError('unknown provider profile')
@@ -221,7 +223,13 @@ async def run(args, *, observation=None):
                 esl, store, args.call, args.caller_id, args.gateway, Handler,
                 timeout_s=180, profile_id="duplex_" + mode, revision="mod-audio-stream-1.1.0-staging",
                 budget_hold=budget_hold, prepare=prepare, queue_job=args.queue_job, observation=observation,
+                effective_at=int(__import__('time').time()) if versioned else None,
             )
+            if versioned:
+                from core.voice_accounting import observe
+                from core.voice_budget import VoiceBudget
+                with VoiceBudget(args.state)._transaction() as db:
+                    observe(db,session,None,usage.snapshot() if providers is not None else None)
             if observation is None:
                 print("confirmed_terminal_session=" + session)
             return session

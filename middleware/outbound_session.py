@@ -53,7 +53,8 @@ def claim(session_uuid, *, phone="", scenario="", budget_hold=None):
                 raise ValueError("invalid scenario")
         period, revision, ceiling = budget_hold if budget_hold is not None else (None, None, None)
         if budget_hold is not None:
-            VoiceBudget.reserve_in_transaction(db, session_uuid, period, revision, ceiling)
+            VoiceBudget.reserve_in_transaction(db, session_uuid, period, revision, ceiling,
+                effective_at=int(time.time()) if os.getenv('DIALER_REQUIRE_VERSIONED_TARIFF')=='1' else None)
         db.execute("""INSERT INTO outbound_session
             (slot,session_uuid,phase,terminal_cause,updated_at,phone,scenario,budget_period,tariff_revision,reserved_micro)
             VALUES(1,?,'originating',NULL,?,?,?,?,?,?)""",
@@ -84,6 +85,9 @@ def release_completed(session_uuid):
     """Release only after remote terminal evidence AND local result persistence."""
     with get_connection() as db, db:
         db.execute("BEGIN IMMEDIATE")
+        from core.voice_accounting import terminal
+        if db.execute("SELECT 1 FROM outbound_session WHERE session_uuid=? AND phase='terminal' AND EXISTS(SELECT 1 FROM calls WHERE call_id=?)",(session_uuid,session_uuid)).fetchone():
+            terminal(db,session_uuid)
         return db.execute("""DELETE FROM outbound_session WHERE session_uuid=? AND phase='terminal'
             AND EXISTS (SELECT 1 FROM calls WHERE call_id=?)""", (session_uuid, session_uuid)).rowcount == 1
 
@@ -115,6 +119,8 @@ def _apply_reconciliation(session_uuid, observed, snapshot):
                 FROM outbound_session WHERE session_uuid=? AND NOT EXISTS
                 (SELECT 1 FROM calls WHERE call_id=?)""",
                 (time.time(), session_uuid, session_uuid))
+            from core.voice_accounting import terminal
+            terminal(db,session_uuid)
             db.execute("DELETE FROM outbound_session WHERE session_uuid=? AND phase='terminal'", (session_uuid,))
             result = _record_reconciliation(db, session_uuid, "released", "confirmed_absent: uuid_exists=false")
         elif observed == "true":

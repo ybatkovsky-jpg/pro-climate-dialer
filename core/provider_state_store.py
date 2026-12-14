@@ -326,7 +326,7 @@ class ProviderStateStore:
                 raise RuntimeError("contact suppressed")
 
     @contextmanager
-    def transaction(self, *, contact_phone=None, budget_hold=None, terminal_confirmed=False, queue_job=None):
+    def transaction(self, *, contact_phone=None, budget_hold=None, terminal_confirmed=False, queue_job=None, effective_at=None):
         uri = self.path.as_uri() + "?mode=rw"
         with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db, db:
             db.execute("PRAGMA synchronous=FULL")
@@ -347,7 +347,7 @@ class ProviderStateStore:
                 period, tariff_revision, ceiling = budget_hold
                 if amount(ceiling) <= 0:
                     raise ValueError("positive approved call estimate required")
-                VoiceBudget.reserve_in_transaction(db, state.active[0], period, tariff_revision, ceiling)
+                VoiceBudget.reserve_in_transaction(db, state.active[0], period, tariff_revision, ceiling, effective_at=effective_at)
             if queue_job is not None:
                 if budget_hold is None or active is not None or state.active is None or contact_phone is None:
                     raise RuntimeError("queued job requires atomic call and budget reservation")
@@ -369,6 +369,8 @@ class ProviderStateStore:
                         raise RuntimeError("budgeted call requires confirmed terminal release")
                 if active is not None and state.active is None:
                     if terminal_confirmed:
+                        from .voice_accounting import terminal
+                        terminal(db,active[0])
                         db.execute("INSERT OR IGNORE INTO staging_budget_terminal SELECT session_id FROM voice_budget_call WHERE session_id=?", (active[0],))
                         db.execute("UPDATE staging_call_queue SET status='terminal',updated_at=? WHERE session_uuid=? AND status='claimed'", (int(time.time()),active[0]))
                     db.execute("UPDATE staging_sales_result SET terminal_confirmed=1 WHERE session_uuid=?", (active[0],))

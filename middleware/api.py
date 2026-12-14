@@ -236,6 +236,9 @@ async def start_call(req: StartCallRequest, request: Request):
                 call_queue.record_recording_failure(persisted=True)
             elif metrics.recording_path:
                 call_queue.record_healthy_recording(persisted=True)
+            from core.voice_accounting import observe
+            with get_connection() as db, db:
+                observe(db,metrics.call_id,None,None)
             outbound_session.release_completed(metrics.call_id)
             if crm_binding[0]:
                 try:

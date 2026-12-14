@@ -26,6 +26,13 @@ def main():
     settle.add_argument("--tariff-revision", required=True)
     settle.add_argument("--final-rub", required=True)
     settle.add_argument("--confirm-reconciled-usage", action="store_true")
+    register = actions.add_parser("register-tariff")
+    register.add_argument("--file", required=True)
+    reconcile = actions.add_parser("reconcile")
+    reconcile.add_argument("--session", required=True)
+    reconcile.add_argument("--file", required=True)
+    inspect = actions.add_parser("inspect")
+    inspect.add_argument("--session", required=True)
     args = parser.parse_args()
     budget = VoiceBudget(args.state)
     try:
@@ -34,6 +41,23 @@ def main():
             print(json.dumps(budget.summary(args.period)))
         elif args.action == "summary":
             print(json.dumps(budget.summary(args.period)))
+        elif args.action in ("register-tariff","reconcile","inspect"):
+            from core import voice_accounting as accounting
+            from core.voice_cost import Rate
+            from pathlib import Path
+            budget.initialize()
+            with budget._transaction() as db:
+                if args.action=="register-tariff":
+                    data=json.loads(Path(args.file).read_text(encoding="utf-8"))
+                    accounting.register(db,data["revision"],data["effective_from"],data["effective_until"],
+                                        {k:Rate(**v) for k,v in data["rates"].items()})
+                    result={"revision":data["revision"]}
+                elif args.action=="reconcile":
+                    data=json.loads(Path(args.file).read_text(encoding="utf-8"))
+                    result=accounting.reconcile(db,str(UUID(args.session)),data["duration_ms"],data["meters"],data["evidence"])
+                else:
+                    result=accounting.status(db,str(UUID(args.session)))
+            print(json.dumps(result,ensure_ascii=False))
         else:
             if not args.confirm_reconciled_usage:
                 parser.error("independent terminal usage reconciliation required")
