@@ -37,6 +37,13 @@ async def stream_turn(llm, tts, sink, transcript):
                         await asyncio.wait_for(sink.write(data[offset:min(offset+320, even)]), 2)
         if tail:
             raise ValueError("truncated PCM sample")
-    except (Exception, asyncio.CancelledError):
+    except asyncio.CancelledError:
+        # A barge-in may proceed only after a confirmed flush.
         await asyncio.wait_for(sink.flush(), 2)
+        raise
+    except Exception as primary:
+        try:
+            await asyncio.wait_for(sink.flush(), 2)
+        except Exception as cleanup:
+            primary.add_note("Secondary playback flush failure: " + type(cleanup).__name__)
         raise

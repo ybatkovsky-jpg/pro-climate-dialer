@@ -100,6 +100,7 @@ async def run(args, *, observation=None):
             self.media.mark_terminal()
 
         async def run(self):
+            primary = None
             try:
                 if observation is not None:
                     # FreeSWITCH records both legs, not a synthetic PCM file.
@@ -145,26 +146,39 @@ async def run(args, *, observation=None):
                         result["usage"] = usage.snapshot()
                     if observation is None:
                         print(json.dumps(result, ensure_ascii=False), flush=True)
+            except BaseException as exc:
+                primary = exc
+                raise
             finally:
                 try:
-                    try:
-                        if self.recording_path and not self.terminal:
-                            path, self.recording_path = self.recording_path, None
-                            reply = await esl.api(f"uuid_record {self.uuid} stop {path}")
-                            if not recording_ack(reply):
-                                observation["recording_error"] = "stop_not_acknowledged"
-                    except asyncio.CancelledError:
-                        observation["recording_error"] = "recording_stop_cancelled"
+                    await self._finish()
+                except Exception as cleanup:
+                    if observation is not None:
+                        observation.setdefault("cleanup_errors", []).append(type(cleanup).__name__)
+                    if primary is None:
                         raise
-                    except Exception as exc:
-                        observation["recording_error"] = type(exc).__name__
-                    finally:
-                        await self.media.close(terminal_confirmed=self.terminal)
+                    primary.add_note("Secondary staging teardown failure: " + type(cleanup).__name__)
+
+        async def _finish(self):
+            try:
+                try:
+                    if self.recording_path and not self.terminal:
+                        path, self.recording_path = self.recording_path, None
+                        reply = await esl.api(f"uuid_record {self.uuid} stop {path}")
+                        if not recording_ack(reply):
+                            observation["recording_error"] = "stop_not_acknowledged"
+                except asyncio.CancelledError:
+                    observation["recording_error"] = "recording_stop_cancelled"
+                    raise
+                except Exception as exc:
+                    observation["recording_error"] = type(exc).__name__
                 finally:
-                    if not self.terminal:
-                        response = await esl.api(f"uuid_kill {self.uuid}")
-                        if not response.strip().startswith("+OK"):
-                            raise ConnectionError("hangup not acknowledged")
+                    await self.media.close(terminal_confirmed=self.terminal)
+            finally:
+                if not self.terminal:
+                    response = await esl.api(f"uuid_kill {self.uuid}")
+                    if not response.strip().startswith("+OK"):
+                        raise ConnectionError("hangup not acknowledged")
 
     try:
         await esl.connect()

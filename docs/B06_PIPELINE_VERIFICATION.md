@@ -1,6 +1,20 @@
 # B06 — офлайн-проверка голосового конвейера
 
-## Что именно проверено
+## Предыдущая проверка и исправление
+SHA 6d23ed7, CI 49241751359: Linux legacy-collection и offline зелёные;
+windows-smoke (21 тест) **не включал B06**. Технадзор воспроизвёл на Windows
+4 failed / 8 passed для test_b06_pipeline.py. B06 не принят.
+
+Причина гонки в тестах: пачки PCM подавались по sleep(.01) вместо подтверждения
+потребления; при медленном планировании могли переполнить транспорт до лимита
+реплики. В исправлении подача в тестах STT overflow / utterance_limit синхронизирована
+с обработанными кадрами и отдельно проверяется отсутствие media overflow.
+Установленная первичная причина неизменна, ошибки teardown — вторичная диагностика.
+Истечение deadline сохраняет TimeoutError даже если финализатор возвращает ConnectionError.
+Если транспорт действительно оборвался раньше любого лимита, причина media_closed
+или media_input_overflow; не подменять её ещё не достигнутым лимитом.
+
+## Проверяемый путь
 Единственный существующий staging path:
 MediaBridge (реальный loopback WebSocket mod_audio_stream contract) →
 duplex_conversation → ToneStreamingSTT (мок только native inference) →
@@ -10,7 +24,13 @@ TelephoneTTS/PCM24To8 → stream_turn → MediaBridge.
 В эмуляторе внешнего FreeSWITCH выход записывается существующим
 PersistentFifoWriter в настоящий POSIX FIFO, читается побайтно и сравнивается
 с ожидаемым PCM. FIFO — проверка границы, не новый production route.
-На Windows проверяются WS и те же байты, POSIX FIFO не доступен.
+На Windows POSIX FIFO недоступен: реальный WS, те же адаптеры и побайтовые
+проверки через буфер эмулятора FreeSWITCH. Новый обязательный job windows-b06
+запускает весь tests/integration/test_b06_pipeline.py (без skip/xfail).
+Доказательство: результаты job legacy-collection (POSIX) и windows-b06
+на том же SHA исправления: [Voice stability offline — runs](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/workflows/voice-stability.yml?query=branch%3Adev%2Fvoice-stability).
+Статус проверяется в Actions, B06 остаётся OPEN
+до зелёного CI и приёмки технадзором.
  
 - 100 полных новых сессий с измерением общего числа входных/выходных samples,
   сравнением байтов FIFO, PCM16 и амплитуды, сверкой задач asyncio.
@@ -28,6 +48,11 @@ PersistentFifoWriter в настоящий POSIX FIFO, читается поба
   future observed, adapter quarantined, no reuse. Cooperative async tasks
   are joined. Uncooperative external code remains a process-level failure.
  
+- Отдельные регрессии: потеря транспорта при cleanup для utterance_limit,
+  stt_turn_timeout, media_input_timeout; раннее фактическое закрытие без лимита
+  сохраняет собственную причину. 100 сессий и 100 отмен сохраняют точные
+  проверки байтов, счётчиков и набора живых задач, теперь после каждой сессии.
+
 ## Ограничения
 ACK break + simulated FIFO drain proves local ordering at the emulated peer,
 not actual FreeSWITCH cross-channel ordering, remote sound buffer or audible

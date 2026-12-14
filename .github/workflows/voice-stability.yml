@@ -70,3 +70,15 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements.txt pytest pytest-asyncio python-dotenv numpy httpx
       - run: python -m pytest -q tests/integration/test_staging_smoke.py tests/integration/test_a05_recording.py
+
+
+  windows-b06:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt pytest pytest-asyncio python-dotenv numpy httpx soxr
+      - name: Run full B06 pipeline and 100-cycle invariants on Windows
+        run: python -m pytest -q tests/integration/test_b06_pipeline.py

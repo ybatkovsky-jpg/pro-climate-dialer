@@ -15,6 +15,12 @@ from aiohttp import web, WSMsgType
 from .streaming_contracts import TELEPHONY_PCM
 
 
+class MediaTransportError(ConnectionError):
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.media_reason = reason
+
+
 class MediaBridge:
     input_format = TELEPHONY_PCM
 
@@ -118,23 +124,32 @@ class MediaBridge:
             if pending:
                 raise ValueError("incomplete terminal PCM frame")
         except Exception as exc:
-            self._failure = type(exc).__name__
+            self._failure = ("media_input_overflow" if isinstance(exc, BufferError)
+                             else "media_protocol_error" if isinstance(exc, ValueError)
+                             else "media_transport_error")
         finally:
             self.closed.set()
             await ws.close()
         return ws
 
+    def _closed_error(self):
+        return MediaTransportError(self._failure or "media_closed")
+
     async def receive(self):
         # Never pass stale audio to the model after a transport failure.
         if self.closed.is_set():
-            raise ConnectionError("media closed")
+            raise self._closed_error()
         get = asyncio.create_task(self._queue.get())
         stop = asyncio.create_task(self.closed.wait())
         try:
             done, _ = await asyncio.wait((get, stop), timeout=self.timeout_s,
                                          return_when=asyncio.FIRST_COMPLETED)
+            # An elapsed wait is a deadline decision, even if close() runs
+            # immediately after the wait timer fires.
+            if not done:
+                raise TimeoutError("media input stalled")
             if stop in done or self.closed.is_set():
-                raise ConnectionError("media closed")
+                raise self._closed_error()
             if get not in done:
                 raise TimeoutError("media input stalled")
             return get.result()
