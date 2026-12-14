@@ -34,8 +34,10 @@ def normalized(text):
 class QualificationDialogue:
     """One per call. No tool writes. Explicit yes only to a completed question."""
 
-    def __init__(self, persist=None):
+    def __init__(self, persist=None, catalog=None):
         self.persist = persist
+        self.catalog = catalog
+        self.catalog_observation = None
         self.stage = "permission"
         self.question_delivered = False
         self.pending_question = None
@@ -121,7 +123,8 @@ class QualificationDialogue:
 
     def snapshot(self):
         return {**self.summary(), "stage": self.stage,
-                "dialogue_terminal": self.terminal, "answers": dict(self.answers)}
+                "dialogue_terminal": self.terminal, "answers": dict(self.answers),
+                "catalog_observation": self.catalog_observation}
 
     async def save(self):
         if self.persist is None:
@@ -137,6 +140,29 @@ class QualificationDialogue:
 
     async def generate(self, transcript):
         phrase = self.decide(transcript)
+        # Only the existing price branch may invoke a read-only source. An
+        # exact spoken model code is required; do not send whole transcripts.
+        if (self.catalog is not None and not self.terminal and self.stage != "permission"
+                and phrase.startswith("Точная цена зависит")):
+            from .commercial_sources import CommercialUnavailable, valid_sku
+            match = re.fullmatch(
+                r"\s*(?:цена|стоимость|сколько стоит)\s+(?:модели|модель|артикул|артикула)\s+([A-Za-z0-9._/-]+)\s*[?!.]?\s*",
+                transcript, re.IGNORECASE)
+            if match and valid_sku(match.group(1).rstrip(".")):
+                try:
+                    observation = await self.catalog.price_by_sku(match.group(1).rstrip("."))
+                except CommercialUnavailable:
+                    phrase = self.question("Не удалось подтвердить цену этого артикула. Не буду называть приблизительную сумму.")
+                else:
+                    self.catalog_observation = observation
+                    from decimal import Decimal
+                    amount = Decimal(observation["price"])
+                    whole, kopecks = divmod(int(amount * 100), 100)
+                    spoken_price = f"{whole} рублей"
+                    if kopecks:
+                        spoken_price += f" {kopecks} копеек"
+                    phrase = self.question("По текущему каталогу оборудование стоит " + spoken_price +
+                                           ". Монтаж рассчитывается отдельно. Это не окончательное предложение.")
         await self.save()
         yield SpokenDelta(phrase)
 
@@ -147,4 +173,5 @@ class QualificationDialogue:
                 "contact_consent_observed": self.contact_consent,
                 "opt_out_requested": self.opt_out,
                 "crm_written": False, "appointment_booked": False,
-                "price_confirmed": False}
+                "price_confirmed": False,
+                "catalog_price_observed": self.catalog_observation is not None}
