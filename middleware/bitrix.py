@@ -120,6 +120,31 @@ class Bitrix24Client:
             logger.exception("B24 API call failed: %s", method)
             return None
 
+    def outbox_portal(self):
+        tokens = b24_token_manager.load_tokens()
+        return tokens.domain if tokens else ""
+
+    async def outbox_call(self, expected_domain, method, params):
+        allowed = {"crm.deal.get","crm.deal.contact.items.get","crm.contact.get",
+                   "crm.timeline.comment.add","crm.timeline.comment.get","crm.deal.update"}
+        if method not in allowed:
+            raise ValueError("unsupported outbox method")
+        if not isinstance(expected_domain,str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*\.bitrix24\.(?:ru|com|de|eu|kz|by)",expected_domain):
+            raise ValueError("explicit CRM portal required")
+        tokens=b24_token_manager.load_tokens()
+        if not tokens or not tokens.access_token or tokens.is_expired or tokens.domain!=expected_domain:
+            raise RuntimeError("CRM authorization unavailable")
+        await self._ensure_session()
+        async with self._session.post(f"https://{expected_domain}/rest/{method}",
+                json={**params,"auth":tokens.access_token},allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=5,connect=2)) as response:
+            if response.status!=200:
+                raise RuntimeError("CRM response not confirmed")
+            data=await response.json()
+            if not isinstance(data,dict) or "error" in data or "result" not in data:
+                raise RuntimeError("CRM operation not confirmed")
+            return data["result"]
+
     async def staging_call(self, expected_domain, method, params):
         """Strict path for explicit staging delivery; reuse existing OAuth storage.
 
@@ -314,66 +339,10 @@ class Bitrix24Client:
     # Call result sync
     # ------------------------------------------------------------------
     async def sync_call_result(self, call_metrics) -> bool:
-        """
-        Sync call results back to Bitrix24.
-
-        Adds a timeline comment and updates the deal stage when appropriate.
-        Recording delivery to Bitrix24 Disk is NOT IMPLEMENTED and is not
-        connected to this production result path.
-        """
-        if not call_metrics.deal_id:
-            return False
-
-        # Find the B24 deal
-        local_deal = deal_repo.get_by_id(call_metrics.deal_id)
-        if not local_deal or not local_deal.bitrix_deal_id:
-            return False
-
-        b24_deal_id = local_deal.bitrix_deal_id
-
-        # Technical failures must not advance or close the sales pipeline.
-        technical_failure = (getattr(getattr(call_metrics, "state", None), "value", None) == "failed"
-                             or call_metrics.outcome in ("technical_failure", "error"))
-        ttfa = "н/д" if call_metrics.ttfa_ms is None else f"{call_metrics.ttfa_ms:.0f}ms"
-        heading = "AI Звонок: технический сбой" if technical_failure else "AI Звонок завершён"
-        # Build comment
-        comment = (
-            f"{heading}\n"
-            f"Телефон: {call_metrics.phone}\n"
-            f"Сценарий: {call_metrics.scenario}\n"
-            f"Длительность: {call_metrics.duration_s:.0f} сек\n"
-            f"Ходов: {call_metrics.turns}\n"
-            f"Результат: {call_metrics.outcome}\n"
-            f"TTFA: {ttfa}\n"
-            f"Push-попыток: {call_metrics.push_attempts}\n"
-            f"Barge-in: {call_metrics.barge_ins}\n"
-        )
-        if call_metrics.hangup_cause:
-            comment += f"Причина завершения: {call_metrics.hangup_cause}\n"
-
-        if getattr(call_metrics, "recording_error", ""):
-            comment += "Запись: технический сбой, аудиофайл не доставлен.\n"
-
-        # Add timeline comment
-        if not await self.add_deal_comment(b24_deal_id, comment):
-            return False
-        if technical_failure:
-            return True
-
-        # Update deal stage based on outcome
-        stage_map = {
-            "appointment": "PREPAYMENT_INVOICE",
-            "callback": "NEW",
-            "refusal": "LOSE",
-            "transfer": "EXECUTING",
-        }
-        new_stage = stage_map.get(call_metrics.outcome)
-        if new_stage and not await self.update_deal_stage(b24_deal_id, new_stage):
-            return False
-
-        logger.info("Synced call result to B24 deal %s: %s",
-                     b24_deal_id, call_metrics.outcome)
-        return True
+        """Compatibility path; never create a mutation outside the durable outbox."""
+        from . import crm_outbox
+        items = await crm_outbox.dispatch(self, call_metrics.call_id)
+        return bool(items) and all(item["state"] == "confirmed" for item in items)
 
     # ------------------------------------------------------------------
     # Disk operations (for call recordings)

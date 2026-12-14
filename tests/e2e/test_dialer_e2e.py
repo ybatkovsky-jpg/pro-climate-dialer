@@ -17,6 +17,31 @@ from middleware.queue import CallQueue, QueueItem, QueueItemStatus
 
 @pytest.fixture
 def harness(monkeypatch, isolated_repos, crm_transport):
+    from unittest.mock import MagicMock
+    from middleware.database import get_connection
+    # HTTP mock now handles the mandatory identity preflight and stage readback.
+    stages = {}
+    def post(url, **kwargs):
+        method = url.rsplit('/',1)[-1]
+        payload = kwargs['json']
+        if method == 'crm.deal.get':
+            remote = payload['id']
+            with get_connection() as db:
+                row = db.execute('SELECT phone FROM deals WHERE bitrix_deal_id=?',(remote,)).fetchone()
+            result = {'ID': remote, 'PHONE': [{'VALUE': row[0]}], 'STAGE_ID': stages.get(remote,'NEW')}
+        elif method == 'crm.timeline.comment.add':
+            result = 123
+        elif method == 'crm.deal.update':
+            stages[payload['id']] = payload['fields']['STAGE_ID']
+            result = True
+        else:
+            raise AssertionError(method)
+        ctx = MagicMock()
+        response = MagicMock(status=200)
+        response.json = AsyncMock(return_value={'result': result})
+        ctx.__aenter__.return_value = response
+        return ctx
+    crm_transport.session.post.side_effect = post
     queue = CallQueue()
     monkeypatch.setattr(queue, "_is_calling_hours", lambda: True)
     monkeypatch.setattr(queue_module, "CALL_INTERVAL_S", 0)
@@ -69,8 +94,10 @@ async def deliver_voice(handler, tag, text):
 
 
 def assert_crm_comment(transport, *, bitrix_id, outcome):
-    calls = transport.session.post.call_args_list
+    all_calls = transport.session.post.call_args_list
+    calls = [c for c in all_calls if c.args[0].endswith(('crm.timeline.comment.add','crm.deal.update'))]
     assert calls
+    assert all_calls[0].args[0].endswith('crm.deal.get')
     assert calls[0].args[0] == "https://test.bitrix24.ru/rest/crm.timeline.comment.add"
     payload = calls[0].kwargs["json"]
     assert payload["auth"] == "offline-access"
@@ -122,7 +149,7 @@ class TestCompleteSuccessfulFlow:
         # Cleanup is idempotent and must not deliver the CRM result twice.
         await handler._cleanup()
         assert len(isolated_repos.calls.get_by_phone(phone)) == 1
-        assert crm_transport.session.post.call_count == 1
+        assert len(assert_crm_comment(crm_transport, bitrix_id='100', outcome=record.outcome)) == 1
 
 
 class TestCompleteFailedFlow:

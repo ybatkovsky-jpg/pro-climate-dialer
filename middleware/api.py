@@ -30,12 +30,13 @@ from pydantic import BaseModel, Field, ConfigDict
 
 from .auth import verify_api_key
 from . import outbound_session, contact_consent
-from .database import deal_repo, call_repo, message_repo, def_code_repo
+from .database import deal_repo, call_repo, message_repo, def_code_repo, get_connection
 from .models import Deal, CallRecord, MessageRecord, DealStatus
 from .queue import call_queue, QueueItem
 from .classifier import text_classifier
 from .whatcrm import whatcrm_client, determine_channel, WhatCRMMessage
 from .bitrix import bitrix_client
+from . import crm_outbox
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +161,14 @@ async def start_call(req: StartCallRequest, request: Request):
     elif req.phone:
         deal = deal_repo.get_by_phone(req.phone)
 
+    if req.deal_id and not deal:
+        raise HTTPException(status_code=404, detail='local deal not found')
+    if deal:
+        try:
+            with get_connection() as db:
+                crm_outbox.binding(db, deal.id, req.phone, deal.bitrix_deal_id)
+        except (crm_outbox.BindingError, ValueError):
+            raise HTTPException(status_code=409, detail='deal binding mismatch') from None
     if not deal:
         deal = Deal(
             phone=req.phone,
@@ -169,6 +178,7 @@ async def start_call(req: StartCallRequest, request: Request):
         )
         deal.id = deal_repo.create(deal)
 
+    crm_binding = (deal.bitrix_deal_id, bitrix_client.outbox_portal() if deal.bitrix_deal_id else '')
     # Create call handler
     config = CallConfig(
         phone=req.phone,
@@ -218,7 +228,7 @@ async def start_call(req: StartCallRequest, request: Request):
                 answered_at=metrics.answered_at,
                 ended_at=metrics.ended_at,
             )
-            applied = bool(call_repo.create(record, once=True))
+            applied = bool(call_repo.create(record, once=True, crm_binding=crm_binding))
             if not applied:
                 return
             # The call insert and recording counters commit together in SQLite.
@@ -227,26 +237,21 @@ async def start_call(req: StartCallRequest, request: Request):
             elif metrics.recording_path:
                 call_queue.record_healthy_recording(persisted=True)
             outbound_session.release_completed(metrics.call_id)
-            deal.last_call_id = metrics.call_id
-            deal.last_call_outcome = outcome
-            deal_repo.update(deal)
-            if deal.bitrix_deal_id:
+            if crm_binding[0]:
                 try:
-                    if not await bitrix_client.sync_call_result(metrics):
-                        logger.warning("CRM sync failed for call %s", metrics.call_id)
+                    await crm_outbox.dispatch(bitrix_client, metrics.call_id)
                 except Exception:
-                    logger.exception("CRM sync failed for call %s", metrics.call_id)
+                    logger.exception("CRM outbox dispatch failed for call %s", metrics.call_id)
         finally:
             try:
-                if not applied:
-                    return
-                if technical_failure:
-                    call_queue.record_technical_failure()
-                    call_queue.mark_failed(metrics.phone, reason=metrics.hangup_cause, retry=False)
-                else:
-                    if metrics.turns > 0:
-                        call_queue.record_healthy_call()
-                    call_queue.mark_completed(metrics.phone, outcome)
+                if applied:
+                    if technical_failure:
+                        call_queue.record_technical_failure()
+                        call_queue.mark_failed(metrics.phone, reason=metrics.hangup_cause, retry=False)
+                    else:
+                        if metrics.turns > 0:
+                            call_queue.record_healthy_call()
+                        call_queue.mark_completed(metrics.phone, outcome)
             finally:
                 if get_active_handler() is handler:
                     set_active_handler(None)
@@ -288,6 +293,32 @@ async def start_call(req: StartCallRequest, request: Request):
 
     outbound_session.transition(handler.call_id, "acknowledged")
     return {"status": "calling", "call_id": handler.call_id, "job_id": job_id}
+
+
+@router.get("/api/crm/outbox")
+async def crm_outbox_status(request: Request):
+    check_api_key(request)
+    return crm_outbox.rows()
+
+
+@router.post("/api/crm/outbox/dispatch")
+async def crm_outbox_dispatch(request: Request):
+    check_api_key(request)
+    return await crm_outbox.dispatch(bitrix_client)
+
+
+class CRMReconcileRequest(BaseModel):
+    operation: str
+    remote_id: str | None = None
+
+
+@router.post("/api/crm/outbox/{session_uuid}/reconcile")
+async def crm_outbox_reconcile(session_uuid: str, req: CRMReconcileRequest, request: Request):
+    check_api_key(request)
+    try:
+        return await crm_outbox.reconcile(bitrix_client, session_uuid, req.operation, req.remote_id)
+    except (RuntimeError, ValueError):
+        raise HTTPException(status_code=409, detail="CRM reconciliation not confirmed") from None
 
 
 @router.post("/api/call/stop")

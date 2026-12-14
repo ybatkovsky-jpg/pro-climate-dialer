@@ -208,6 +208,23 @@ CREATE TABLE IF NOT EXISTS deals (
     updated_at REAL NOT NULL DEFAULT (strftime('%s','now'))
 );
 
+CREATE TABLE IF NOT EXISTS crm_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_uuid TEXT NOT NULL REFERENCES calls(call_id),
+    operation TEXT NOT NULL CHECK(operation IN ('comment','stage')),
+    local_deal_id INTEGER NOT NULL REFERENCES deals(id),
+    bitrix_deal_id TEXT NOT NULL,
+    portal TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending','sending','confirmed','unknown')),
+    remote_id TEXT,
+    reason TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL,
+    UNIQUE(session_uuid,operation)
+);
+CREATE INDEX IF NOT EXISTS idx_crm_outbox_state ON crm_outbox(state,id);
+
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     deal_id INTEGER,

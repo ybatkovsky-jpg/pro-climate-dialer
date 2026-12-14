@@ -47,7 +47,7 @@ def get_connection(db_path: Optional[str] = None):
 class CallRepository:
     """Repository for CallRecord CRUD operations."""
 
-    def create(self, record: CallRecord, *, once=False) -> int:
+    def create(self, record: CallRecord, *, once=False, crm_binding=None) -> int:
         """Insert a new call record. Returns the auto-generated ID."""
         with get_connection() as conn:
             cursor = conn.execute("""
@@ -66,6 +66,9 @@ class CallRepository:
                 record.recording_path, record.recording_error, record.started_at,
                 record.answered_at, record.ended_at,
             ))
+            if cursor.rowcount and crm_binding is not None:
+                from .crm_outbox import enqueue
+                enqueue(conn, record, *crm_binding)
             conn.commit()
             return cursor.lastrowid if cursor.rowcount else 0
 
