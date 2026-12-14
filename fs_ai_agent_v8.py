@@ -48,6 +48,7 @@ from core.legacy_media import PCMFrameBuffer, ResponseMailbox
 from core.legacy_esl import LegacyESLClient
 from core.legacy_call_session import run_one_call
 from core.provider_state_store import ProviderStateStore
+from core.staging_budget_args import add_budget_arguments, budget_from_args
 from scenarios.engine import ScenarioEngine
 from scenarios.base import Scenario, ScenarioConfig, ScenarioAction, ObjectionHandler
 from scenarios.poap import POAPScenario
@@ -1082,7 +1083,7 @@ class CallHandler:
 # ============================================================
 # Explicit isolated staging session (not an unattended dialer)
 # ============================================================
-async def run_agent(phone, state_path):
+async def run_agent(phone, state_path, budget_hold):
     store = ProviderStateStore(state_path)
     esl = ESLClient(ESL_HOST, ESL_PORT, ESL_PASSWORD, timeout=35)
     try:
@@ -1092,7 +1093,7 @@ async def run_agent(phone, state_path):
         session_uuid = await run_one_call(
             esl, store, phone, CALLER_ID, SIP_PROFILE,
             lambda uuid: CallHandler(esl, uuid, caller_number=phone),
-            timeout_s=180,
+            timeout_s=180, budget_hold=budget_hold,
         )
         log.info("[STAGING] Confirmed terminal session %s", session_uuid[:8])
     finally:
@@ -1108,6 +1109,7 @@ def main():
     actions.add_argument("--call", metavar="PHONE", help="explicit authorized internal test number")
     parser.add_argument("--state", required=True, help="dedicated local SQLite file")
     parser.add_argument("--confirm-internal-test", action="store_true")
+    add_budget_arguments(parser)
     args = parser.parse_args()
     store = ProviderStateStore(args.state)
     if args.init_state:
@@ -1120,7 +1122,11 @@ def main():
     if not args.confirm_internal_test:
         parser.error("--call requires --confirm-internal-test")
     try:
-        asyncio.run(run_agent(args.call, args.state))
+        budget_hold = budget_from_args(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+    try:
+        asyncio.run(run_agent(args.call, args.state, budget_hold))
     except KeyboardInterrupt:
         log.warning("Interrupted; reconcile the durable reservation before any new call")
         raise SystemExit(2) from None
