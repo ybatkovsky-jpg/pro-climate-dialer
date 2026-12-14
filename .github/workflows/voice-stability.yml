@@ -54,5 +54,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt pytest pytest-asyncio python-dotenv numpy
+      - name: Run restored audio and channel routing tests
+        run: python -m pytest -q tests/unit/test_audio_utils.py tests/unit/test_channel_router.py
       - name: Collect existing unit, integration and e2e tests without running calls
         run: python -m pytest --collect-only -q tests/unit tests/integration tests/e2e
