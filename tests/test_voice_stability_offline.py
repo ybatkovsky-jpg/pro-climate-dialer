@@ -2314,5 +2314,105 @@ class DuplexConversationTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(task, return_exceptions=True)
 
 
+class YandexDuplexTests(unittest.IsolatedAsyncioTestCase):
+    def make_provider(self):
+        from core.yandex_duplex import YandexDuplex
+        return YandexDuplex("folder", "dummy-key", "speech-realtime-max-tts-live/latest", "test_voice")
+
+    def ws(self):
+        import aiohttp
+        from types import SimpleNamespace
+        class WS:
+            def __init__(self):
+                self.incoming = asyncio.Queue()
+                self.sent = []
+                self.sent_event = asyncio.Event()
+            async def receive(self):
+                event = await self.incoming.get()
+                return SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps(event))
+            async def send_json(self, event):
+                self.sent.append(event)
+                self.sent_event.set()
+        return WS()
+
+    async def test_exact_session_confirmation_required(self):
+        provider = self.make_provider()
+        ws = self.ws()
+        settings = provider.config()["session"]
+        await ws.incoming.put({"type": "session.created"})
+        await ws.incoming.put({"type": "session.updated", "session": settings})
+        await provider.configure(ws)
+        self.assertEqual(ws.sent[0]["session"]["output_modalities"], ["audio"])
+        self.assertEqual(ws.sent[0]["session"]["audio"]["input"]["format"]["rate"], 8000)
+        self.assertEqual(ws.sent[0]["session"]["reasoning"], {"effort": "none"})
+        self.assertEqual(ws.sent[0]["session"]["tools"], [])
+        wrong = provider.config()["session"]
+        wrong["audio"]["output"]["format"]["rate"] = 24000
+        await ws.incoming.put({"type": "session.updated", "session": wrong})
+        with self.assertRaisesRegex(ValueError, "PCM format"):
+            await provider.configure(ws)
+
+    async def test_provider_error_is_not_silently_ignored(self):
+        provider = self.make_provider()
+        ws = self.ws()
+        await ws.incoming.put({"type": "error", "error": {"message": "secret provider detail"}})
+        with self.assertRaisesRegex(ConnectionError, "^Yandex realtime error$"):
+            await provider.configure(ws)
+
+    async def test_incoming_audio_continues_and_stale_response_is_discarded(self):
+        import base64
+        provider = self.make_provider()
+        ws = self.ws()
+        started = asyncio.Event()
+        flushed = asyncio.Event()
+        delivered = asyncio.Event()
+        input_audio = asyncio.Queue()
+        old = bytes((7, 0)) * 160
+        new = bytes((8, 0)) * 160
+        class Media:
+            def __init__(self):
+                self.writes = []
+            async def receive(self):
+                return await input_audio.get()
+            async def write(self, data):
+                if data == old:
+                    started.set()
+                    await asyncio.Event().wait()
+                self.writes.append(data)
+                delivered.set()
+            async def flush(self):
+                flushed.set()
+        media = Media()
+        task = asyncio.create_task(provider.converse(ws, media))
+        def delta(response, data):
+            return {"type": "response.output_audio.delta", "response_id": response,
+                    "delta": base64.b64encode(data).decode("ascii")}
+        try:
+            await ws.incoming.put({"type": "response.created", "response": {"id": "old"}})
+            await ws.incoming.put(delta("old", old))
+            await asyncio.wait_for(started.wait(), 1)
+            await input_audio.put(bytes(320))
+            async def wait_input():
+                while not any(e["type"] == "input_audio_buffer.append" for e in ws.sent):
+                    await asyncio.sleep(.005)
+            await asyncio.wait_for(wait_input(), 1)
+            await ws.incoming.put({"type": "input_audio_buffer.speech_started"})
+            await asyncio.wait_for(flushed.wait(), 1)
+            await ws.incoming.put(delta("old", old))
+            await ws.incoming.put({"type": "response.done", "response": {"id": "old", "status": "cancelled"}})
+            await ws.incoming.put({"type": "response.created", "response": {"id": "new"}})
+            await ws.incoming.put(delta("new", new[:81]))
+            await ws.incoming.put(delta("new", new[81:]))
+            await ws.incoming.put({"type": "response.done", "response": {"id": "new", "status": "completed"}})
+            await asyncio.wait_for(delivered.wait(), 1)
+            self.assertEqual(media.writes, [new])
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(provider.last_metrics["input_pcm_bytes"], 320)
+        self.assertEqual(provider.last_metrics["discarded_provider_bytes"], 320)
+        self.assertEqual(provider.last_metrics["interruptions"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
