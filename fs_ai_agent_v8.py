@@ -46,6 +46,8 @@ import aiohttp
 sys.path.insert(0, '/opt/ai-caller')
 from core.legacy_media import PCMFrameBuffer, ResponseMailbox
 from core.legacy_esl import LegacyESLClient
+from core.legacy_call_session import run_one_call
+from core.provider_state_store import ProviderStateStore
 from scenarios.engine import ScenarioEngine
 from scenarios.base import Scenario, ScenarioConfig, ScenarioAction, ObjectionHandler
 from scenarios.poap import POAPScenario
@@ -81,7 +83,7 @@ REALTIME_VAD_SILENCE_MS = 700  # v8.2: Reduced from 1200ms to 700ms for faster r
 # SIP settings
 SIP_PROFILE = "telphin"
 CALLER_ID = "74212929876"
-TARGET_PHONE = os.getenv("TARGET_PHONE", "+79141539616")
+# No default destination: staging calls require an explicit internal test number.
 
 # Directories
 SOUNDS_DIR = Path("/opt/freeswitch/sounds/custom")
@@ -1078,112 +1080,54 @@ class CallHandler:
 
 
 # ============================================================
-# Originate call
+# Explicit isolated staging session (not an unattended dialer)
 # ============================================================
-async def originate_call(esl, phone_number):
-    cmd = (f"originate "
-           f"{{origination_caller_id_number={CALLER_ID},"
-           f"origination_caller_id_name=ProKlimat,"
-           f"return_ring_ready=true}}"
-           f"sofia/gateway/{SIP_PROFILE}/{phone_number} "
-           f"&park()")
-    log.info(f"[ORIGINATE] Calling {phone_number}...")
-    result = await esl.api(cmd)
-    log.info(f"[ORIGINATE] Result: {result[:300]}")
-    if "+OK" in result:
-        match = re.search(r'[\w]{8}-[\w]{4}-[\w]{4}-[\w]{4}-[\w]{12}', result)
-        if match:
-            return match.group(0)
-    return ""
+async def run_agent(phone, state_path):
+    store = ProviderStateStore(state_path)
+    esl = ESLClient(ESL_HOST, ESL_PORT, ESL_PASSWORD, timeout=35)
+    try:
+        # Subscribe before originate. Only the reserved UUID is processed.
+        await esl.connect()
+        await esl.subscribe_events()
+        session_uuid = await run_one_call(
+            esl, store, phone, CALLER_ID, SIP_PROFILE,
+            lambda uuid: CallHandler(esl, uuid, caller_number=phone),
+            timeout_s=180,
+        )
+        log.info("[STAGING] Confirmed terminal session %s", session_uuid[:8])
+    finally:
+        esl.close()
 
 
-# ============================================================
-# Main Agent
-# ============================================================
-active_calls = {}
-
-
-async def run_agent():
-    log.info("=" * 60)
-    log.info("FreeSWITCH AI Sales Agent v8 — Yandex Realtime API + Scenarios + Humanizer")
-    log.info(f"Voice: {REALTIME_VOICE}")
-    log.info(f"Persona: Евгения/Женя (ПОАП methodology)")
-    log.info(f"Audio: {REALTIME_RATE}Hz PCM 16-bit mono")
-    log.info(f"Server VAD: threshold={REALTIME_VAD_THRESHOLD}, silence={REALTIME_VAD_SILENCE_MS}ms")
-    log.info(f"Model: {REALTIME_MODEL}")
-    log.info(f"Echo prevention: input_buffer.clear + 0.8s silence + echo rejection")
-    log.info("=" * 60)
-
-    # v8: Initialize scenario engine
-    scenario_engine = ScenarioEngine()
-    available_scenarios = scenario_engine.list_scenarios()
-    log.info(f"Available scenarios: {available_scenarios}")
-
-    esl = ESLClient(ESL_HOST, ESL_PORT, ESL_PASSWORD)
-    await esl.connect()
-    await esl.subscribe_events()
-
-    log.info("Agent ready. Listening for events...")
-
-    while True:
-        try:
-            event = await esl.read_event(timeout=1.0)
-            if not event:
-                await asyncio.sleep(0.1)
-                continue
-
-            event_name = event.get("Event-Name", "")
-            uuid = event.get("Unique-ID", "")
-
-            if not event_name or not uuid:
-                continue
-
-            if event_name == "CHANNEL_ANSWER":
-                direction = event.get("Call-Direction", "")
-                caller = event.get("Caller-Caller-ID-Number", "")
-                log.info(f"[EVENT] ANSWERED: {uuid[:8]} dir={direction} caller={caller}")
-
-                if uuid not in active_calls and direction == "outbound":
-                    handler = CallHandler(esl, uuid, caller_number=caller)
-                    active_calls[uuid] = handler
-                    asyncio.create_task(handler.run())
-
-            elif event_name in ("CHANNEL_HANGUP", "CHANNEL_DESTROY"):
-                log.info(f"[EVENT] ENDED: {uuid[:8]}")
-                handler = active_calls.pop(uuid, None)
-                if handler:
-                    handler.mark_ended()
-
-        except ConnectionError:
-            # A missing event may hide a still-active SIP leg. Do not resume
-            # unattended calls on a newly connected socket.
-            log.error("[ESL] Connection lost; stop agent, reconcile SIP channels before restart")
-            for handler in active_calls.values():
-                handler.mark_ended()
-            esl.close()
-            raise
-        except Exception as e:
-            log.error(f"[EVENT] Error: {e}")
-            await asyncio.sleep(1)
-
-
-async def make_test_call():
-    esl = ESLClient(ESL_HOST, ESL_PORT, ESL_PASSWORD)
-    await esl.connect()
-    phone = TARGET_PHONE
-    uuid = await originate_call(esl, phone)
-    if uuid:
-        log.info(f"[TEST] Call originated, UUID={uuid}")
-    else:
-        log.error("[TEST] Failed to originate call")
-    esl.close()
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description="Isolated v8 staging agent; no unattended outbound mode")
+    actions = parser.add_mutually_exclusive_group(required=True)
+    actions.add_argument("--init-state", action="store_true", help="initialize dedicated staging state once")
+    actions.add_argument("--status", action="store_true", help="read reservation status, no call")
+    actions.add_argument("--call", metavar="PHONE", help="explicit authorized internal test number")
+    parser.add_argument("--state", required=True, help="dedicated local SQLite file")
+    parser.add_argument("--confirm-internal-test", action="store_true")
+    args = parser.parse_args()
+    store = ProviderStateStore(args.state)
+    if args.init_state:
+        store.initialize()
+        return
+    if args.status:
+        with store.transaction() as state:
+            print("reserved_session=" + (state.active[0] if state.active else "none"))
+        return
+    if not args.confirm_internal_test:
+        parser.error("--call requires --confirm-internal-test")
+    try:
+        asyncio.run(run_agent(args.call, args.state))
+    except KeyboardInterrupt:
+        log.warning("Interrupted; reconcile the durable reservation before any new call")
+        raise SystemExit(2) from None
+    except Exception as exc:
+        log.error("Staging session stopped: %s; verify reservation and SIP channel", type(exc).__name__)
+        raise SystemExit(2) from None
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "--call":
-        asyncio.run(make_test_call())
-    else:
-        try:
-            asyncio.run(run_agent())
-        except KeyboardInterrupt:
-            log.info("Agent stopped by user")
+    main()
