@@ -67,7 +67,7 @@ class ProviderStateStore:
 
     @staticmethod
     def normalize_phone(phone):
-        if not isinstance(phone, str) or not re.fullmatch(r"\\+?[0-9]{10,15}", phone):
+        if not isinstance(phone, str) or not re.fullmatch(r"\+?[0-9]{10,15}", phone):
             raise ValueError("invalid phone")
         digits = phone.lstrip("+")
         if len(digits) == 10:
@@ -127,11 +127,15 @@ class ProviderStateStore:
 
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, *, contact_phone=None):
         uri = self.path.as_uri() + "?mode=rw"
         with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db, db:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
+            if contact_phone is not None:
+                phone = self.normalize_phone(contact_phone)
+                if db.execute("SELECT 1 FROM staging_do_not_contact WHERE phone=?", (phone,)).fetchone():
+                    raise RuntimeError("contact suppressed")
             active = db.execute(
                 "SELECT session_id,profile_id,revision FROM voice_reservation WHERE id=1"
             ).fetchone()
