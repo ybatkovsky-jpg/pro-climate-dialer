@@ -308,46 +308,53 @@ class CallHandler:
 
     async def _handle_intent(self, intent: IntentResult):
         """Handle parsed intent from LLM response."""
-        logger.info("Call %s: Intent=%s, Text=%s",
-                    self._call_id[:8], intent.intent, intent.text[:100])
+        logger.info("Call %s: Intent=%s", self._call_id[:8], intent.intent)
 
         self._metrics.intents.append(intent.intent)
 
-        # Route through scenario engine
+        # Route through the configured scenario. Actions are enums, not strings.
+        from scenarios.base import ScenarioAction
         engine = _get_scenario_engine()
-        action = engine.evaluate(intent, self._metrics.turns, self._metrics.push_attempts)
+        action = engine.evaluate(intent, self._metrics.turns, self._metrics.push_attempts,
+                                 scenario_name=self._config.scenario)
 
-        if action == "hangup":
-            self._metrics.outcome = intent.intent
-            await self._initiate_hangup(f"intent:{intent.intent}")
-
-        elif action == "transfer":
-            await self._initiate_transfer()
-
-        elif action == "push":
-            # ПОАП: ONE push attempt allowed
-            if self._metrics.push_attempts < MAX_PUSH_ATTEMPTS:
-                self._metrics.push_attempts += 1
-                # Let the LLM continue with push argument
+        if action is ScenarioAction.HANGUP:
+            if intent.intent in ("do_not_contact", "do_not_call"):
+                self._metrics.outcome = "do_not_contact_requested"
+            elif intent.intent in ("refusal", "not_interested", "cancel"):
+                self._metrics.outcome = "refusal"
+            elif intent.intent in ("callback", "call_later"):
+                self._metrics.outcome = "callback_requested_unconfirmed"
+            elif intent.intent in ("busy", "no_time"):
+                self._metrics.outcome = "unavailable"
+            elif self._metrics.turns >= engine.load(self._config.scenario).config.max_turns:
+                self._metrics.outcome = "turn_limit"
             else:
-                logger.info("Call %s: Max push attempts reached", self._call_id[:8])
+                self._metrics.outcome = "needs_review"
+            await self._initiate_hangup(f"intent:{intent.intent}")
+            return
+
+        if action is ScenarioAction.TRANSFER:
+            await self._initiate_transfer()
+            return
+
+        if action is ScenarioAction.PUSH:
+            if self._metrics.push_attempts < min(MAX_PUSH_ATTEMPTS, 1):
+                self._metrics.push_attempts += 1
+            else:
                 await self._initiate_hangup("max_push_attempts")
+            return
 
-        elif action == "reprompt":
+        if action is ScenarioAction.REPROMPT:
             await self._send_reprompt()
+            return
 
-        elif action == "continue":
-            pass  # Normal conversation flow
-
-        # Check for appointment intent
-        if intent.intent in ("appointment", "book", "schedule"):
-            self._metrics.outcome = "appointment"
-
-        elif intent.intent in ("refusal", "not_interested", "busy"):
-            self._metrics.outcome = "refusal"
-
-        elif intent.intent in ("callback", "call_later"):
-            self._metrics.outcome = "callback"
+        # No tool result or scheduling acknowledgement exists in this legacy
+        # handler. Record only an unconfirmed request, never a booked meeting.
+        if intent.intent in ("appointment", "book", "schedule", "agree", "confirm"):
+            self._metrics.outcome = "appointment_requested_unconfirmed"
+        elif intent.intent in ("callback", "call_later", "reschedule"):
+            self._metrics.outcome = "callback_requested_unconfirmed"
 
     async def _handle_tts_audio(self, pcm_data: bytes):
         """
