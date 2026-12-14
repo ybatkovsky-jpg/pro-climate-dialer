@@ -44,6 +44,7 @@ import aiohttp
 
 # v8: Add scenario engine and humanizer to path
 sys.path.insert(0, '/opt/ai-caller')
+from core.legacy_media import PCMFrameBuffer, ResponseMailbox
 from scenarios.engine import ScenarioEngine
 from scenarios.base import Scenario, ScenarioConfig, ScenarioAction, ObjectionHandler
 from scenarios.poap import POAPScenario
@@ -244,7 +245,7 @@ class RealtimeClient:
 
         # Response state
         self.response_active = False
-        self.response_done_event = asyncio.Event()
+        self._responses = ResponseMailbox()
         self.current_response_text = ""
 
         # Barge-in flag
@@ -371,7 +372,7 @@ class RealtimeClient:
         finally:
             self.connected = False
             self.audio_event.set()  # Wake up any waiting coroutines
-            self.response_done_event.set()
+            self._responses.fail("realtime_disconnected")
 
     async def _handle_event(self, data):
         """Handle a single Realtime API event."""
@@ -405,7 +406,6 @@ class RealtimeClient:
             self.current_response_text = ""
             self.audio_buffer.clear()
             self.audio_event.clear()
-            self.response_done_event.clear()
             log.info("[Realtime] Response creation started")
 
         elif event_type == "response.output_text.delta":
@@ -429,29 +429,20 @@ class RealtimeClient:
 
         elif event_type == "response.done":
             self.response_active = False
-            self.response_done_event.set()
-            log.info(f"[Realtime] Response done, text: '{self.current_response_text}'")
+            self._responses.publish(self.current_response_text)
+            log.info("[Realtime] Response completed")
 
         elif event_type == "error":
             self.last_error = data
             log.error(f"[Realtime] Server error: {json.dumps(data, ensure_ascii=False)[:500]}")
-            self.response_done_event.set()
+            self._responses.fail("realtime_provider_error")
 
         else:
             log.debug(f"[Realtime] Event: {event_type}")
 
     async def wait_for_response(self, timeout=30.0):
         """Wait for the current response to complete. Returns the full text."""
-        # Reset event before waiting
-        self.response_done_event.clear()
-        # Only wait if a response is actually active
-        if not self.response_active and not self.response_done_event.is_set():
-            return self.current_response_text
-        try:
-            await asyncio.wait_for(self.response_done_event.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
-            log.warning("[Realtime] Response timeout")
-        return self.current_response_text
+        return await self._responses.take(timeout)
 
     async def get_audio_and_clear(self):
         """Get accumulated audio buffer and clear it."""
@@ -795,7 +786,8 @@ class CallHandler:
         """Read audio from FreeSWITCH recording and send to Realtime API.
         Pauses sending while bot audio is being played to avoid echo."""
         frame_size = int(REALTIME_RATE * 0.02) * 2  # 20ms frames = 320 bytes at 8kHz
-        last_offset = 44  # Skip WAV header
+        last_offset = 44  # Existing FreeSWITCH WAV layout; verify on staging
+        frames = PCMFrameBuffer(frame_size)
         read_interval = 0.02  # 20ms
 
         while self.active and self.realtime and self.realtime.connected:
@@ -804,8 +796,10 @@ class CallHandler:
             # Don't send audio to Realtime API while we're playing (prevents echo/barge-in)
             if self.is_playing:
                 # Skip to current file position to avoid sending stale/echo audio
+                frames.reset()
                 if self._rec_path and os.path.exists(self._rec_path):
-                    last_offset = os.path.getsize(self._rec_path)
+                    size = max(44, os.path.getsize(self._rec_path))
+                    last_offset = 44 + (size - 44 + 1) // 2 * 2
                 continue
 
             if not self._rec_path or not os.path.exists(self._rec_path):
@@ -818,24 +812,11 @@ class CallHandler:
 
                 with open(self._rec_path, 'rb') as f:
                     f.seek(last_offset)
-                    new_data = f.read(current_size - last_offset)
+                    new_data = f.read(min(current_size - last_offset, frame_size * 25))
 
-                if last_offset < 44 and len(new_data) > 44:
-                    new_data = new_data[44 - last_offset:]
-
-                last_offset = current_size
-
-                # Send audio chunks to Realtime API
-                if len(new_data) >= frame_size:
-                    offset = 0
-                    while offset + frame_size <= len(new_data):
-                        chunk = new_data[offset:offset + frame_size]
-                        await self.realtime.send_audio(chunk)
-                        offset += frame_size
-
-                    # Send any remaining partial frame
-                    if offset < len(new_data) and len(new_data) - offset >= 160:  # min 10ms
-                        await self.realtime.send_audio(new_data[offset:])
+                last_offset += len(new_data)
+                for chunk in frames.feed(new_data):
+                    await self.realtime.send_audio(chunk)
 
             except Exception as e:
                 log.debug(f"[{self.uuid[:8]}] Audio read error: {e}")
@@ -975,11 +956,9 @@ class CallHandler:
                 except:
                     break
 
-                # Wait for the next response to complete
-                self.realtime.response_done_event.clear()
-                
+                # Consume the completed response even if it arrived before waiting.
                 try:
-                    await asyncio.wait_for(self.realtime.response_done_event.wait(), timeout=20.0)
+                    response_text = await self.realtime.wait_for_response(timeout=20.0)
                 except asyncio.TimeoutError:
                     no_response_count += 1
                     log.info(f"[{self.uuid[:8]}] No response for 20s (count={no_response_count})")
@@ -989,7 +968,6 @@ class CallHandler:
                     continue
 
                 no_response_count = 0
-                response_text = self.realtime.current_response_text
 
                 # v8: Check for echo — compare transcript to last agent text
                 # Get latest user transcript for echo check
@@ -998,8 +976,6 @@ class CallHandler:
                     for t in latest_transcripts:
                         if self._is_echo(t):
                             log.info(f"[{self.uuid[:8]}] TURN SKIP: STT heard echo of agent's own speech")
-                            self.realtime.current_response_text = ""
-                            self.realtime.audio_buffer.clear()
                             self.realtime.user_speech_detected = False
                             # Skip this response entirely — it was triggered by echo
                             response_text = ""
@@ -1011,8 +987,6 @@ class CallHandler:
 
                 if is_echo_response:
                     log.info(f"[{self.uuid[:8]}] TURN SKIP: Echo response (no user speech detected): '{response_text[:40]}'")
-                    self.realtime.current_response_text = ""
-                    self.realtime.audio_buffer.clear()
                     continue
 
                 # v8: Parse intent tag from LLM response
@@ -1140,11 +1114,6 @@ class CallHandler:
                 if self.silence_turns >= MAX_SILENCE_TURNS:
                     log.info(f"[{self.uuid[:8]}] {MAX_SILENCE_TURNS} silent turns, ending call")
                     break
-
-                # Reset for next response
-                self.realtime.current_response_text = ""
-                self.realtime.audio_buffer.clear()
-                self.realtime.audio_event.clear()
 
                 # The server VAD will detect the next user speech and auto-generate a response.
                 # We just loop back and wait for response.done again.
