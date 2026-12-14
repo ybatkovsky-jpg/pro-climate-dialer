@@ -15,7 +15,29 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install -r requirements.txt "numpy>=1.26,<3"
+      - run: pip install -r requirements-voice-lab.txt
+      - name: Compile application and check local lab entry points
+        run: |
+          python -m compileall -q core middleware scripts fs_ai_agent_v8.py
+          python -m scripts.local_voice_chat --help
+          python -m scripts.local_voice_preflight --help
+          python -m scripts.benchmark_local_voice --help
+          python -m pip check
+      - name: Exercise actual device resampling library (no sound hardware)
+        run: |
+          python - <<'PY'
+          import numpy as np
+          from scripts.local_voice_chat import device_resampler, convert_pcm
+          raw = (10000*np.sin(2*np.pi*1000*np.arange(48000)/48000)).astype("<i2").tobytes()
+          converter = device_resampler(48000, 8000)
+          out = b"".join(convert_pcm(converter, raw[i:i+1920], last=i+1920>=len(raw)) for i in range(0,len(raw),1920))
+          assert len(out) == 16000, len(out)
+          assert np.max(np.abs(np.frombuffer(out,dtype="<i2"))) > 9000
+          converter = device_resampler(8000, 48000)
+          restored = convert_pcm(converter, out, last=True)
+          assert len(restored) == 96000, len(restored)
+          print("Actual SoXR 48 kHz -> 8 kHz -> 48 kHz passed")
+          PY
       - name: Check host diagnostic syntax and run without production services
         run: |
           bash -n scripts/diagnose_voice_host.sh
@@ -24,3 +46,13 @@ jobs:
           grep -q '^=== Service status ===' /tmp/voice-host-report.txt
           grep -q '^=== Limitations ===' /tmp/voice-host-report.txt
       - run: python -m unittest tests.test_voice_stability_offline -v
+  legacy-collection:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt pytest pytest-asyncio python-dotenv numpy
+      - name: Collect existing unit, integration and e2e tests without running calls
+        run: python -m pytest --collect-only -q tests/unit tests/integration tests/e2e
