@@ -1,0 +1,75 @@
+# D04 — развёртывание, диагностика и rollback (офлайн-процедура)
+
+Процедура описывает проверяемый деплой и откат **в изолированной среде/на
+стенде**. Production-состояние, боевые БД и реальные аккаунты она не меняет.
+Реальный пилот и акустика — этап E (только оператор).
+
+## Компоненты
+
+| Что | Где |
+| --- | --- |
+| Preflight (read-only) | `python -m core.deploy_checks --state <db> --record-dir <dir>` |
+| Диагностика (read-only) | `python -m scripts.deploy_diagnostics --state <db> --record-dir <dir>` |
+| Бэкап SQLite + манифест | `python -m scripts.db_backup backup --state <db> --out <backup.sqlite>` |
+| Проверка бэкапа | `python -m scripts.db_backup verify --backup <backup.sqlite>` |
+| Репетиция восстановления | `python -m scripts.db_backup restore-verify --backup <backup.sqlite>` |
+| Health / readiness | `GET /api/health`, `GET /api/ready` |
+
+Все команды печатают JSON и возвращают ненулевой код при провале проверки.
+Значения секретов, токенов, телефонов и транскриптов в отчёты не попадают:
+в диагностике секреты представлены булевыми флагами присутствия.
+
+## Процедура деплоя (изолированная среда)
+
+1. **Preflight.** Остановить сервис и выполнить:
+   `python -m core.deploy_checks --state <db> --record-dir <dir>`
+   Проверки: Python >= 3.12; секреты `ESL_PASSWORD`, `API_KEY`, `YANDEX_API_KEY`
+   заданы и не дефолтные; `ESL_HOST` — числовой loopback; БД существует,
+   `PRAGMA integrity_check == ok`, таблицы `calls/deals/messages/def_codes` на
+   месте; каталог записей существует, записываем и (POSIX) имеет режим 0700;
+   свободно >= 256 МиБ. Ожидаемый результат — `"ok": true`, код 0.
+2. **Бэкап перед изменениями.** Каталог бэкапа должен быть приватным (0700):
+   `python -m scripts.db_backup backup --state <db> --out <backup.sqlite>`.
+   Скрипт использует SQLite backup API, проверяет `integrity_check`, пишет
+   манифест `<backup>.json` с sha256, размером и числом строк по таблицам.
+   Сохранить sha256 в журнал релиза.
+3. **Проверка бэкапа.** `python -m scripts.db_backup verify --backup <backup.sqlite>`
+   — `"ok": true` (sha256, integrity, counts). Тампер с файлом или манифестом
+   обязан давать `"ok": false` и код 1.
+4. **Репетиция восстановления.** `python -m scripts.db_backup restore-verify --backup <backup.sqlite>`
+   — копия бэкапа восстанавливается в изолированный временный каталог, сверяются
+   integrity_check и число строк. Живая БД и исходный бэкап не изменяются.
+5. **Версии и готовность.** После запуска приложения:
+   - `GET /api/health` → `{"status": "ok", "service": "pro-climate-dialer", "version": "8.0", "outbound_ready": false, "outbound_blocker": "media_route_not_verified"}`;
+   - `GET /api/ready` → 200 `{"status": "ready", "version": "8.0.0", "checks": {"database": true, "schema": true}, "outbound_ready": false, "outbound_blocker": "media_route_not_verified"}`; при недоступной БД/схеме — 503 `not_ready`.
+   `outbound_ready=false` — намеренный гейт D01: звонки не идут до проверки
+   медиа-маршрута на стенде. Это не ошибка развёртывания middleware.
+6. **Диагностика.** `python -m scripts.deploy_diagnostics --state <db> --record-dir <dir>`
+   — версия, Python, платформа, булевы флаги секретов, путь/размер БД,
+   integrity_check и счётчики таблиц. Приложить JSON к журналу релиза.
+
+## Rollback
+
+Rollback выполняется в той же изолированной среде, production не затрагивается.
+
+1. Остановить middleware; убедиться, что активного звонка нет
+   (`GET /api/health`, при необходимости `GET /api/call/status`).
+2. Вернуть предыдущую версию кода: `git checkout <previous_sha>` (или
+   `git revert <deploy_commit>`), при необходимости
+   `pip install -r requirements-test.txt`.
+3. Восстановить БД из бэкапа шага 2: при остановленном процессе удалить
+   `<db>-wal` и `<db>-shm`, скопировать `backup.sqlite` на место БД, для POSIX
+   выставить владельца и режим 0600. Исходный бэкап не перезаписывать.
+4. Проверить восстановленную БД: `python -m scripts.db_backup verify --backup <backup.sqlite>`
+   (или `integrity_check`) и повторить preflight шага 1.
+5. Запустить приложение, проверить `GET /api/health` и `GET /api/ready`.
+6. Записать в журнал: SHA до/после, sha256 бэкапа, время, результат проверок.
+
+## Границы
+
+- Процедура проверена офлайн-тестами (`tests/integration/test_d04_deploy.py`):
+  preflight, backup/verify/restore-verify, readiness, отсутствие секретов в
+  диагностике. FreeSWITCH, реальные провайдеры и сеть не проверяются.
+- Windows-проверки носят функциональный характер; требования 0600/0700 —
+  только POSIX (как и в D02).
+- Production-изменения, реальный деплой и пилот — вне D04 (этап E, оператор).

@@ -29,6 +29,7 @@ import re
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, ConfigDict
 
@@ -195,6 +196,33 @@ def require_verified_media_route():
 async def health_check():
     return {"status": "ok", "service": "pro-climate-dialer", "version": "8.0",
             "outbound_ready": False, "outbound_blocker": "media_route_not_verified"}
+
+
+@router.get("/api/ready")
+async def readiness_check():
+    """D04 readiness: local state and schema usable; outbound stays gated."""
+    checks = {"database": False, "schema": False}
+    detail = {}
+    try:
+        with get_connection() as conn:
+            row = conn.execute("PRAGMA integrity_check").fetchone()
+            integrity = row[0] if row else None
+            checks["database"] = integrity == "ok"
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            missing = sorted({"calls", "deals", "messages", "def_codes"} - tables)
+            checks["schema"] = not missing
+            detail["database"] = "ok" if checks["database"] else f"integrity={integrity}"
+            detail["schema"] = "ok" if checks["schema"] else "missing=" + ",".join(missing)
+    except Exception as exc:
+        detail["database"] = type(exc).__name__
+    ready = all(checks.values())
+    return JSONResponse(status_code=200 if ready else 503, content={
+        "status": "ready" if ready else "not_ready",
+        "service": "pro-climate-dialer", "version": "8.0.0",
+        "checks": checks, "detail": detail,
+        "outbound_ready": False, "outbound_blocker": "media_route_not_verified",
+    })
 
 
 @router.post("/api/call/start")

@@ -1,0 +1,153 @@
+"""D04: deployment preflight, readiness, diagnostics and SQLite backup/restore.
+
+Only disposable SQLite files and synthetic values are used; no production state,
+network or providers are touched.
+"""
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from core import deploy_checks
+from middleware import database
+from middleware.models import init_db
+from scripts import db_backup, deploy_diagnostics
+
+SECRETS = {
+    "ESL_PASSWORD": "offline-esl-9f1c",
+    "API_KEY": "offline-api-9f1c",
+    "YANDEX_API_KEY": "offline-yandex-9f1c",
+}
+
+
+@pytest.fixture
+def deploy_env(tmp_path, monkeypatch):
+    for name, value in SECRETS.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("ESL_HOST", "127.0.0.1")
+    state = tmp_path / "state.sqlite"
+    init_db(str(state))
+    records = tmp_path / "records"
+    records.mkdir(mode=0o700)
+    return state, records
+
+
+def _seed(state):
+    conn = sqlite3.connect(str(state))
+    try:
+        conn.execute("INSERT INTO calls (call_id, phone) VALUES (?, ?)",
+                     ("d04-call-1", "79000000001"))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_d04_preflight_passes_and_never_echoes_secret_values(deploy_env):
+    state, records = deploy_env
+    report = deploy_checks.preflight(state_db=str(state), record_dir=str(records))
+    assert report["ok"] is True, report
+    assert report["version"] == "8.0.0"
+    names = {c["name"] for c in report["checks"]}
+    assert {"python_version", "secrets", "esl_loopback", "state_db",
+            "record_dir", "disk_free"} <= names
+    text = json.dumps(report)
+    for value in SECRETS.values():
+        assert value not in text
+
+
+@pytest.mark.parametrize("name,value", [
+    ("API_KEY", "pro-climate-dialer-api-key-change-me"),
+    ("ESL_PASSWORD", "ClueCon"),
+    ("YANDEX_API_KEY", ""),
+])
+def test_d04_preflight_rejects_default_or_empty_secret(deploy_env, monkeypatch, name, value):
+    state, records = deploy_env
+    monkeypatch.setenv(name, value)
+    report = deploy_checks.preflight(state_db=str(state), record_dir=str(records))
+    assert report["ok"] is False
+    check = next(c for c in report["checks"] if c["name"] == "secrets")
+    assert check["ok"] is False and name in check["detail"]
+    assert value not in json.dumps(report) or value == ""
+
+
+def test_d04_preflight_rejects_missing_db_and_non_loopback(deploy_env, monkeypatch, tmp_path):
+    state, records = deploy_env
+    monkeypatch.setenv("ESL_HOST", "10.0.0.5")
+    report = deploy_checks.preflight(state_db=str(tmp_path / "absent.sqlite"),
+                                      record_dir=str(records))
+    assert report["ok"] is False
+    by_name = {c["name"]: c for c in report["checks"]}
+    assert by_name["state_db"]["ok"] is False
+    assert by_name["esl_loopback"]["ok"] is False
+
+
+def test_d04_backup_verify_restore_roundtrip(deploy_env, tmp_path):
+    state, _ = deploy_env
+    _seed(state)
+    backup_file = tmp_path / "backup.sqlite"
+    manifest = db_backup.backup(str(state), str(backup_file))
+    assert manifest["integrity"] == "ok"
+    assert manifest["sha256"] == db_backup.sha256_file(backup_file)
+    assert manifest["tables"]["calls"] == 1
+    assert (tmp_path / "backup.sqlite.json").is_file()
+    verified = db_backup.verify(str(backup_file))
+    assert verified["ok"] is True, verified
+    assert verified["tables"]["calls"] == 1
+    restored = db_backup.restore_verify(str(backup_file))
+    assert restored["ok"] is True, restored
+    assert restored["isolated"] is True and restored["tables"]["calls"] == 1
+
+
+def test_d04_backup_tamper_detected_and_restore_refused(deploy_env, tmp_path):
+    state, _ = deploy_env
+    _seed(state)
+    backup_file = tmp_path / "backup.sqlite"
+    db_backup.backup(str(state), str(backup_file))
+    data = bytearray(backup_file.read_bytes())
+    data[-1] ^= 0xFF
+    backup_file.write_bytes(bytes(data))
+    verified = db_backup.verify(str(backup_file))
+    assert verified["ok"] is False
+    assert any("sha256" in p for p in verified["problems"])
+    restored = db_backup.restore_verify(str(backup_file))
+    assert restored["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_d04_readiness_endpoint(api_client, isolated_repos, monkeypatch, tmp_path):
+    response = await api_client.get("/api/ready")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "ready"
+    assert body["checks"] == {"database": True, "schema": True}
+    assert body["outbound_ready"] is False
+    assert body["outbound_blocker"] == "media_route_not_verified"
+    health = await api_client.get("/api/health")
+    assert health.status_code == 200 and health.json()["version"] == "8.0"
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "absent.sqlite"))
+    not_ready = await api_client.get("/api/ready")
+    assert not_ready.status_code == 503
+    assert not_ready.json()["status"] == "not_ready"
+
+
+def test_d04_diagnostics_is_sanitized(deploy_env):
+    state, records = deploy_env
+    _seed(state)
+    report = deploy_diagnostics.collect(str(state), str(records))
+    assert report["tables"]["calls"] == 1
+    assert report["integrity"] == "ok"
+    assert report["secrets_present"] == {
+        "ESL_PASSWORD": True, "API_KEY": True, "YANDEX_API_KEY": True}
+    text = json.dumps(report)
+    for value in SECRETS.values():
+        assert value not in text
+    assert "79000000001" not in text
+
+
+def test_d04_rollback_is_documented():
+    doc = Path(__file__).resolve().parents[2] / "docs" / "D04_DEPLOY.md"
+    text = doc.read_text(encoding="utf-8").lower()
+    for phrase in ("preflight", "health", "ready", "rollback", "git checkout",
+                   "integrity_check", "backup", "restore-verify", "production"):
+        assert phrase in text, phrase
