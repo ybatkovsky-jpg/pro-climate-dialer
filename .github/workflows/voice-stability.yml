@@ -58,7 +58,10 @@ jobs:
         run: python -m pytest -q tests/unit/test_audio_utils.py tests/unit/test_channel_router.py tests/unit/test_classifier.py tests/unit/test_database.py tests/unit/test_scenario_engine.py tests/unit/test_humanizer.py
       - name: Collect existing unit, integration and e2e tests without running calls
         run: python -m pytest --collect-only -q tests/unit tests/integration tests/e2e
-      - name: Run integration and end-to-end tests offline
+      - name: Run integration and end-to-end tests offline (includes D03 load gate)
+        env:
+          D03_SESSIONS: '8'
+          D03_FAULT_ROUNDS: '2'
         run: python -m pytest -q tests/integration tests/e2e
       - name: C01 standalone binding regression
         run: python -m pytest -q tests/integration/test_c01_outbox.py::test_api_foreign_local_deal_rejected_before_originate
@@ -86,6 +89,11 @@ jobs:
       - run: pip install -r requirements-test.txt
       - name: Run full B06 pipeline and 100-cycle invariants on Windows
         run: python -m pytest -q tests/integration/test_b06_pipeline.py tests/integration/test_b07_providers.py tests/integration/test_b08_dialogue.py tests/integration/test_b09_context.py tests/integration/test_c01_outbox.py tests/integration/test_c02_recording.py tests/integration/test_c03_accounting.py tests/integration/test_c04_queue.py tests/integration/test_d02_security.py
+      - name: D03 measured offline load gate on Windows
+        env:
+          D03_SESSIONS: '8'
+          D03_FAULT_ROUNDS: '2'
+        run: python -m pytest -q -s tests/integration/test_d03_load.py
       - name: C01 standalone binding regression
         run: python -m pytest -q tests/integration/test_c01_outbox.py::test_api_foreign_local_deal_rejected_before_originate
       - name: C01 reverse collection order
