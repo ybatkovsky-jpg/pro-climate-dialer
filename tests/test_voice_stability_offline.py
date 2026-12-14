@@ -2414,5 +2414,62 @@ class YandexDuplexTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider.last_metrics["interruptions"], 1)
 
 
+class QualificationDialogueTests(unittest.TestCase):
+    def make_dialogue(self):
+        from core.sales_dialogue import QualificationDialogue
+        return QualificationDialogue()
+
+    def deliver(self, dialogue, text):
+        result = dialogue.decide(text)
+        dialogue.on_response_played()
+        return result
+
+    def test_complete_sales_intake_no_unconfirmed_booking(self):
+        d = self.make_dialogue()
+        d.greeting_played()
+        for text in ("Да", "Кондиционер", "25 квадратных метров", "Хабаровск", "В январе", "Да, разрешаю"):
+            self.deliver(d, text)
+        self.assertTrue(d.terminal)
+        result = d.summary()
+        self.assertEqual(result["outcome"], "qualified_draft")
+        self.assertEqual(result["captured_fields"], ["area", "city", "need", "timing"])
+        self.assertTrue(result["contact_consent_observed"])
+        self.assertFalse(result["crm_written"])
+        self.assertFalse(result["appointment_booked"])
+        self.assertFalse(result["price_confirmed"])
+
+    def test_interrupted_question_cannot_grant_contact_consent(self):
+        d = self.make_dialogue()
+        d.greeting_played()
+        d.decide("Хочу поговорить со специалистом")
+        d.on_response_interrupted()
+        d.decide("Да")
+        self.assertFalse(d.contact_consent)
+        self.assertFalse(d.terminal)
+        d.on_response_played()
+        d.decide("Да")
+        self.assertTrue(d.contact_consent)
+
+    def test_refusal_precedes_commercial_intent(self):
+        d = self.make_dialogue()
+        d.greeting_played()
+        d.decide("Сколько стоит? Больше не звоните.")
+        self.assertTrue(d.terminal)
+        self.assertTrue(d.opt_out)
+        self.assertFalse(d.contact_consent)
+
+    def test_price_never_guessed_and_busy_is_not_callback_consent(self):
+        d = self.make_dialogue()
+        d.greeting_played()
+        self.deliver(d, "Да")
+        answer = self.deliver(d, "Сколько стоит монтаж?")
+        self.assertNotRegex(answer, r"\d")
+        self.assertEqual(d.stage, "need")
+        self.assertFalse(d.terminal)
+        d.decide("Я занят")
+        self.assertEqual(d.outcome, "unavailable")
+        self.assertFalse(d.contact_consent)
+
+
 if __name__ == "__main__":
     unittest.main()
