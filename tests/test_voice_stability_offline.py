@@ -587,5 +587,90 @@ class AudioStressTests(unittest.IsolatedAsyncioTestCase):
             await player.close()
 
 
+class TransportFailureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_server_close_notifies_once(self):
+        import aiohttp
+        from unittest.mock import MagicMock
+        client = YandexRealtimeClient()
+        client._ws = MagicMock(closed=False)
+        client._ws.receive = AsyncMock(return_value=MagicMock(type=aiohttp.WSMsgType.CLOSED))
+        client._running = True
+        client.state.is_connected = True
+        callback = AsyncMock()
+        client.on_error(callback)
+        await asyncio.wait_for(client._recv_loop(), 1)
+        callback.assert_awaited_once_with("websocket_disconnected")
+        self.assertFalse(client.is_connected)
+
+    async def test_receive_exception_does_not_loop(self):
+        from unittest.mock import MagicMock
+        client = YandexRealtimeClient()
+        client._ws = MagicMock(closed=False)
+        client._ws.receive = AsyncMock(side_effect=ConnectionError("test"))
+        client._running = True
+        callback = AsyncMock()
+        client.on_error(callback)
+        await asyncio.wait_for(client._recv_loop(), 1)
+        client._ws.receive.assert_awaited_once()
+        callback.assert_awaited_once_with("websocket_disconnected")
+
+    async def test_closed_socket_rejects_configuration(self):
+        client = YandexRealtimeClient()
+        with self.assertRaises(ConnectionError):
+            await client._send_config()
+        self.assertFalse(client.is_connected)
+
+    async def test_transport_failure_never_reconnects(self):
+        call = CallHandler(CallConfig(record=False))
+        call._realtime = AsyncMock()
+        call._session_uuid = "test-call"
+        call._running = True
+        with patch("core.call_handler.esl_client.hangup", new=AsyncMock(return_value=True)) as hangup:
+            await call._handle_yandex_error("websocket_disconnected")
+            await call._handle_yandex_error("websocket_disconnected")
+            hangup.assert_awaited_once_with("test-call")
+        call._realtime.reconnect.assert_not_awaited()
+        self.assertFalse(call._running)
+        self.assertEqual(call.metrics.outcome, "technical_failure")
+
+    async def test_transfer_ack_does_not_hangup(self):
+        call = CallHandler(CallConfig(record=False, transfer_target="100"))
+        call._session_uuid = "test-call"
+        call._running = True
+        with patch("core.call_handler.esl_client.transfer", new=AsyncMock(return_value=True)) as transfer, patch("core.call_handler.esl_client.hangup", new=AsyncMock()) as hangup:
+            await call._initiate_transfer()
+            transfer.assert_awaited_once_with("test-call", "100")
+            hangup.assert_not_awaited()
+        self.assertEqual(call.metrics.outcome, "transfer")
+        self.assertFalse(call._running)
+
+    async def test_transfer_rejected_is_technical_failure(self):
+        call = CallHandler(CallConfig(record=False, transfer_target="100"))
+        call._session_uuid = "test-call"
+        with patch("core.call_handler.esl_client.transfer", new=AsyncMock(return_value=False)), patch("core.call_handler.esl_client.hangup", new=AsyncMock(return_value=True)) as hangup:
+            await call._initiate_transfer()
+            hangup.assert_awaited_once_with("test-call")
+        self.assertEqual(call.metrics.outcome, "technical_failure")
+        self.assertEqual(call.metrics.hangup_cause, "transfer_failed")
+
+    async def test_hangup_rejection_is_not_success(self):
+        call = CallHandler(CallConfig(record=False))
+        call._session_uuid = "test-call"
+        with patch("core.call_handler.esl_client.hangup", new=AsyncMock(return_value=False)):
+            await call._initiate_hangup()
+        await call._cleanup()
+        self.assertEqual(call.state, CallState.FAILED)
+        self.assertEqual(call.metrics.outcome, "technical_failure")
+
+    async def test_esl_commands_require_positive_ack(self):
+        client = ESLClient()
+        for body, accepted in [("-ERR no such channel", False), ("", False), ("+OK", True)]:
+            reply = ESLMessage()
+            reply.body = body
+            client._send_api = AsyncMock(return_value=reply)
+            self.assertEqual(await client.hangup("test-call"), accepted)
+            self.assertEqual(await client.transfer("test-call", "100"), accepted)
+
+
 if __name__ == "__main__":
     unittest.main()
