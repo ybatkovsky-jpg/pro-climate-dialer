@@ -175,6 +175,10 @@ class TextClassifier:
         if price:
             return ClassificationResult(TextIntent.PRICE_INQUIRY, 1.0, [price.group()], "auto_reply")
 
+        confirmation = re.search(r"\bподтверждаю\b", text_lower)
+        if confirmation:
+            return ClassificationResult(TextIntent.CONFIRMATION, 1.0, [confirmation.group()], "escalate")
+
         # Score each intent by number of pattern matches
         scores: dict[TextIntent, float] = {}
         matched_keywords: dict[TextIntent, list[str]] = {}
