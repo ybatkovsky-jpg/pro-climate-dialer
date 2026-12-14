@@ -4,13 +4,14 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
 import sys
 from uuid import UUID
 from pathlib import Path
-from decimal import Decimal
+from decimal import Decimal, DecimalException, ROUND_HALF_UP, localcontext
 from contextlib import closing
 
 from core.provider_state_store import ProviderStateStore
@@ -19,6 +20,7 @@ from core.recording_validation import wav_duration, require_private_directory, v
 from core.staging_budget_args import add_budget_arguments, budget_from_args
 from core.telephony_contract import validate_staging_config
 from scripts.staging_duplex_call import run as run_duplex
+from core import smoke_crm
 
 
 def parser():
@@ -31,6 +33,9 @@ def parser():
     p.add_argument("--confirm-internal-test", action="store_true")
     p.add_argument("--confirm-commercial-module", action="store_true")
     p.add_argument("--confirm-recording", action="store_true")
+    p.add_argument("--crm-portal")
+    p.add_argument("--crm-deal-id")
+    p.add_argument("--confirm-test-crm", action="store_true")
     add_budget_arguments(p)
     return p
 
@@ -43,6 +48,7 @@ def preflight(args, env):
         raise ValueError("number is not the operator-configured internal test number")
     validate_staging_config(env, caller_id=args.caller_id, gateway=args.gateway, esl_port=args.esl_port)
     budget_from_args(args)
+    smoke_crm.approved_target(args, env)
     directory = Path(args.record_dir).absolute()
     if os.name == "posix":
         directory = require_private_directory(directory, create=True)
@@ -60,17 +66,23 @@ def preflight(args, env):
 def report(state, session, observed, *, failed=False):
     latency = LatencySamples()
     for sample in observed.get("ttfa_samples_ms", []):
-        latency.add(sample)
+        try:
+            if type(sample) in (int, float):
+                latency.add(sample)
+        except (ValueError, OverflowError):
+            continue
     summary = latency.summary()
     start, end = observed.get("answered_monotonic"), observed.get("ended_monotonic")
-    duration = max(0, end - start) if start is not None and end is not None else None
+    duration = (end - start if type(start) in (int, float) and type(end) in (int, float)
+                and math.isfinite(start) and math.isfinite(end) and 0 <= start <= end else None)
     recording = None
     candidate = observed.get("recording_candidate")
-    if candidate and not observed.get("recording_error") and duration is not None:
+    if (candidate and session and Path(candidate).name == str(session) + ".wav"
+            and not observed.get("recording_error") and duration is not None):
         try:
             validate = validate_private_recording if os.name == 'posix' else wav_duration
             if abs(validate(candidate) - duration) <= max(2, duration * .05):
-                recording = candidate
+                recording = str(candidate)
         except (OSError, EOFError, ValueError):
             pass
         except Exception:
@@ -80,26 +92,45 @@ def report(state, session, observed, *, failed=False):
     if session:
         try:
             with closing(sqlite3.connect(Path(state).resolve().as_uri() + "?mode=ro", uri=True)) as db:
-                row = db.execute("SELECT settled_micro FROM voice_budget_call WHERE session_id=?", (session,)).fetchone()
-                # Zero settlement is not evidence of actual zero billing; no CDR provenance yet.
-                if row and row[0] is not None and row[0] > 0 and duration and duration > 0:
-                    cost = round(float(Decimal(row[0]) * 60 / Decimal(1000000) / Decimal(str(duration))), 6)
-        except (sqlite3.Error, OSError):
+                row = db.execute("""SELECT c.confirmed_micro,c.duration_ms,c.evidence_json
+                    FROM voice_cost_session c JOIN voice_budget_call b ON b.session_id=c.session_id
+                    WHERE c.session_id=? AND c.terminal=1 AND c.status='confirmed'
+                      AND c.confirmed_micro=b.settled_micro""",
+                    (session,)).fetchone()
+                if row and row[0] is not None and row[1] and row[1] > 0 and row[2]:
+                    evidence = json.loads(row[2])
+                    # No estimate, legacy settlement, or monotonic duration substitutes for CDR.
+                    cdr = next((m for m in evidence["meters"] if m["meter"] == "telephony"
+                                and m["unit"] == "ms" and m["count"] == row[1]
+                                and m["charged_micro"] is not None and m["source_id"]), None)
+                    if cdr:
+                        with localcontext() as ctx:
+                            ctx.prec = 48
+                            rate = Decimal(row[0]) * 60 / Decimal(1000) / Decimal(row[1])
+                            # Numeric JSON presentation only; settlement remains integer micro-RUB.
+                            cost = float(rate.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP))
+        except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, DecimalException):
             cost = None
         try:
-            delivery = ProviderStateStore(state).crm_delivery(session)
+            delivery = smoke_crm.state(ProviderStateStore(state), session)
             if delivery:
-                crm = delivery["status"]
+                crm = "confirmed" if delivery == "confirmed" else "unconfirmed"
             else:
-                crm = "not_sent"
-        except (sqlite3.Error, OSError):
+                crm = "unconfirmed" if observed.get("crm_requested") else "not_sent"
+        except (sqlite3.Error, OSError, ValueError):
             crm = "unconfirmed"
+    def counter(key):
+        value = observed.get(key)
+        return value if type(value) is int and value >= 0 else None
+    cause = observed.get("termination_cause")
+    if not isinstance(cause, str) or not re.fullmatch(r"[A-Z_]{1,64}", cause):
+        cause = "unconfirmed"
     return {
         "ttfa_p50_ms": summary["p50_ms"],
         "ttfa_max_ms": summary["max_ms"],
-        "turns": observed.get("turns"),
-        "barge_in": observed.get("barge_in"),
-        "termination_cause": observed.get("termination_cause", "unconfirmed"),
+        "turns": counter("turns"),
+        "barge_in": counter("barge_in"),
+        "termination_cause": cause,
         "duration_s": round(duration, 3) if duration is not None else None,
         "cost_per_minute_rub": cost,
         "recording_path": recording,
@@ -134,17 +165,25 @@ class SmokeFailure(RuntimeError):
 async def run(args):
     # Preflight rejects unauthorized requests before any network call.
     preflight(args, os.environ)
-    observed = {}
+    observed = {"crm_requested": smoke_crm.approved_target(args, os.environ) is not None}
     artifact = getattr(args, "session_artifact", None)
     def remember(session):
         observed["session_uuid"] = str(UUID(session))
         destination = Path(artifact) if artifact else Path(args.state).resolve().parent / (
             "smoke-" + observed["session_uuid"] + ".json")
         persist_session(destination, observed["session_uuid"])
+        smoke_crm.authorize_session(ProviderStateStore(args.state), session, args, os.environ)
         print("Session artifact: " + str(destination), file=sys.stderr)
     observed["on_session"] = remember
     try:
         session = await run_duplex(args, observation=observed)
+        if observed["crm_requested"]:
+            from middleware.bitrix import Bitrix24Client
+            client = Bitrix24Client()
+            try:
+                await smoke_crm.deliver(ProviderStateStore(args.state), client, session, args, os.environ)
+            finally:
+                await client.close()
         return report(args.state, session, observed)
     except (Exception, KeyboardInterrupt, asyncio.CancelledError) as exc:
         raise SmokeFailure(report(args.state, observed.get("session_uuid"), observed, failed=True), exc) from exc
@@ -152,7 +191,12 @@ async def run(args):
 
 def main():
     p = parser()
-    args = p.parse_args()
+    try:
+        args = p.parse_args()
+    except SystemExit as exc:
+        if exc.code:
+            print(json.dumps(report(None, None, {}, failed=True), ensure_ascii=False, allow_nan=False))
+        raise
     status = 0
     try:
         require_supported_live_host()

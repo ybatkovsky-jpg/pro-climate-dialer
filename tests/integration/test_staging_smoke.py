@@ -109,8 +109,8 @@ async def test_failure_after_session_keeps_partial_report_and_uuid(tmp_path, mon
     }
 
 
-@pytest.mark.parametrize("settled,expected", [(None, None), (0, None), (2000000, 30.0)])
-def test_cost_requires_nonzero_reconciled_amount(tmp_path, settled, expected):
+@pytest.mark.parametrize("settled,expected", [(None, None), (0, None), (2000000, None)])
+def test_legacy_settlement_without_cdr_never_reports_cost(tmp_path, settled, expected):
     args = arguments(tmp_path)
     session = str(uuid4())
     VoiceBudget(args.state).reserve(session, "test", "test", 5000000)

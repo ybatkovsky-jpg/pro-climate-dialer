@@ -73,11 +73,14 @@ def comment_text(session_uuid, material):
     return "\n".join(lines)
 
 
-async def verify_deal(client, portal, deal_id, phone):
+async def verify_deal(client, portal, deal_id, phone, *, title_prefix=None):
     deal_id = positive_id(deal_id)
     deal = await client.staging_call(portal, "crm.deal.get", {"id": deal_id})
     if not isinstance(deal, dict) or positive_id(deal.get("ID")) != deal_id or deal.get("CLOSED") != "N":
         raise RuntimeError("open deal not verified")
+    if title_prefix is not None and (not isinstance(deal.get("TITLE"), str)
+                                     or not deal["TITLE"].startswith(title_prefix)):
+        raise RuntimeError("marked test deal required")
     bindings = await client.staging_call(portal, "crm.deal.contact.items.get", {"id": deal_id})
     # Conservative staging rule: only a deal with exactly one linked contact.
     if not isinstance(bindings, list) or len(bindings) != 1 or not isinstance(bindings[0], dict):
