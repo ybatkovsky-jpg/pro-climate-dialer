@@ -15,9 +15,9 @@ Categories:
 Target: ~20% of responses should have some humanization applied.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
-import random
+import math
 
 # ---------------------------------------------------------------------------
 # Filler words — inserted randomly in sentences
@@ -122,8 +122,16 @@ class HumanizerConfig:
     seed: Optional[int] = None            # For reproducible results (testing)
 
     def __post_init__(self):
-        if self.seed is not None:
-            random.seed(self.seed)
+        for name in ("filler_probability", "hesitation_probability", "emotional_probability",
+                     "pause_probability", "starter_probability", "affirmation_probability",
+                     "thinking_probability"):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1:
+                raise ValueError(f"invalid {name}")
+        for name, maximum in (("max_fillers_per_response", 2), ("max_pauses_per_response", 1)):
+            value = getattr(self, name)
+            if type(value) is not int or not 0 <= value <= maximum:
+                raise ValueError(f"invalid {name}")
 
 
 # Default config
