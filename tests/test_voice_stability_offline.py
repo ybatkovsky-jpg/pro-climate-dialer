@@ -324,5 +324,78 @@ class CallLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call.metrics.outcome, "technical_failure")
 
 
+class CircuitProtectionTests(unittest.TestCase):
+    def test_pause_survives_restart_and_manual_reset(self):
+        from middleware.queue import CallQueue, QueueItem
+        from middleware.circuit_store import CircuitStore
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "circuit.db")
+            queue = CallQueue(CircuitStore(path))
+            self.assertTrue(queue.paused)
+            queue.restore_circuit()
+            self.assertFalse(queue.paused)
+            for _ in range(3):
+                queue.record_technical_failure()
+            self.assertTrue(queue.paused)
+            restored = CallQueue(CircuitStore(path))
+            restored.restore_circuit()
+            self.assertTrue(restored.paused)
+            self.assertEqual(restored.stats["consecutive_technical_failures"], 3)
+            restored.add(QueueItem(phone="test"))
+            self.assertIsNone(restored.get_next())
+            restored.record_healthy_call()
+            self.assertTrue(restored.paused)
+            restored.resume_after_operator_check()
+            again = CallQueue(CircuitStore(path))
+            again.restore_circuit()
+            self.assertFalse(again.paused)
+            self.assertEqual(again.stats["consecutive_technical_failures"], 0)
+
+    def test_healthy_call_resets_untripped_counter(self):
+        from middleware.queue import CallQueue
+        queue = CallQueue()
+        queue.record_technical_failure()
+        queue.record_technical_failure()
+        queue.record_healthy_call()
+        queue.record_technical_failure()
+        self.assertFalse(queue.paused)
+        self.assertEqual(queue.stats["consecutive_technical_failures"], 1)
+
+    def test_restore_failure_blocks_outbound(self):
+        from middleware.queue import CallQueue
+        from unittest.mock import Mock
+        store = Mock()
+        store.load.side_effect = OSError("database unavailable")
+        queue = CallQueue(store)
+        queue.restore_circuit()
+        self.assertTrue(queue.paused)
+        self.assertEqual(queue.stats["paused_reason"], "circuit_storage_unavailable")
+        self.assertIsNone(queue.get_next())
+
+    def test_failed_write_blocks_and_prevents_resume(self):
+        from middleware.queue import CallQueue
+        from unittest.mock import Mock
+        store = Mock()
+        store.load.return_value = (0, None)
+        store.save.side_effect = OSError("disk unavailable")
+        queue = CallQueue(store)
+        queue.restore_circuit()
+        queue.record_technical_failure()
+        self.assertTrue(queue.paused)
+        with self.assertRaises(RuntimeError):
+            queue.resume_after_operator_check()
+        self.assertTrue(queue.paused)
+
+    def test_no_retry_after_technical_failure(self):
+        from middleware.queue import CallQueue, QueueItem, QueueItemStatus
+        queue = CallQueue()
+        item = QueueItem(phone="test", attempt=1, status=QueueItemStatus.IN_PROGRESS)
+        queue._current_item = item
+        queue.mark_failed("test", reason="audio", retry=False)
+        self.assertEqual(queue.size, 0)
+        self.assertIsNone(queue.current_item)
+        self.assertEqual(item.status, QueueItemStatus.FAILED)
+
+
 if __name__ == "__main__":
     unittest.main()
