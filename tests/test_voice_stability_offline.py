@@ -1129,5 +1129,81 @@ class StreamingTurnTests(unittest.IsolatedAsyncioTestCase):
         sink.write.assert_not_awaited()
 
 
+class OllamaStreamingTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from aiohttp import web
+        from core.ollama_streaming import OllamaStreamingLLM
+        self.events = []
+        self.requests = []
+        self.status = 200
+        self.release = None
+
+        async def handler(request):
+            self.requests.append(await request.json())
+            if self.status != 200:
+                return web.Response(status=self.status)
+            response = web.StreamResponse(headers={"Content-Type": "application/x-ndjson"})
+            await response.prepare(request)
+            for i, event in enumerate(self.events):
+                await response.write(json.dumps(event).encode("utf-8") + bytes((10,)))
+                if i == 0 and self.release is not None:
+                    await asyncio.wait_for(self.release.wait(), 2)
+            await response.write_eof()
+            return response
+
+        app = web.Application()
+        app.router.add_post("/api/chat", handler)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        self.addAsyncCleanup(self.runner.cleanup)
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await site.start()
+        self.llm = OllamaStreamingLLM("test-model", "test prompt",
+                                     base_url=f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}")
+
+    async def test_real_http_delivers_before_stream_end(self):
+        from contextlib import aclosing
+        self.release = asyncio.Event()
+        self.events = [
+            {"message": {"content": "first", "thinking": "never speak"}, "done": False},
+            {"message": {"content": " second"}, "done": True},
+        ]
+        async with aclosing(self.llm.generate("question")) as stream:
+            try:
+                first = await asyncio.wait_for(anext(stream), 1)
+                self.assertEqual(first.text, "first")
+            finally:
+                self.release.set()
+            self.assertEqual([x.text async for x in stream], [" second"])
+        self.assertTrue(self.requests[0]["stream"])
+        self.assertFalse(self.requests[0]["think"])
+        self.assertEqual(self.requests[0]["options"]["num_predict"], 160)
+
+    async def test_truncated_stream_rejected(self):
+        self.events = [{"message": {"content": "partial"}, "done": False}]
+        with self.assertRaisesRegex(ConnectionError, "incomplete_stream"):
+            _ = [x async for x in self.llm.generate("question")]
+
+    async def test_provider_error_rejected(self):
+        self.events = [{"error": "test failure"}]
+        with self.assertRaisesRegex(ConnectionError, "provider_error"):
+            _ = [x async for x in self.llm.generate("question")]
+
+    async def test_unexpected_tool_call_rejected(self):
+        self.events = [{"message": {"tool_calls": [{"function": {"name": "unknown"}}]}, "done": True}]
+        with self.assertRaisesRegex(ValueError, "unexpected tool"):
+            _ = [x async for x in self.llm.generate("question")]
+
+    async def test_http_failure_rejected(self):
+        self.status = 503
+        with self.assertRaisesRegex(ConnectionError, "http_503"):
+            _ = [x async for x in self.llm.generate("question")]
+
+    async def test_non_loopback_endpoint_rejected(self):
+        from core.ollama_streaming import OllamaStreamingLLM
+        with self.assertRaises(ValueError):
+            OllamaStreamingLLM("model", "prompt", base_url="http://example.com:11434")
+
+
 if __name__ == "__main__":
     unittest.main()
