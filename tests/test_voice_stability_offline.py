@@ -1561,5 +1561,72 @@ class VoiceBenchmarkTests(unittest.IsolatedAsyncioTestCase):
                 _ = [x async for x in wav_audio(path, paced=False)]
 
 
+class LocalVoicePreflightTests(unittest.IsolatedAsyncioTestCase):
+    async def test_gpu_inventory_parses_memory(self):
+        from scripts.local_voice_preflight import gpu_report
+        from types import SimpleNamespace
+        output = "0, NVIDIA GeForce RTX 3090, 24576, 8192, 16384, 590.00" + chr(10)
+        with patch("scripts.local_voice_preflight.shutil.which", return_value="/usr/bin/nvidia-smi"), patch(
+            "scripts.local_voice_preflight.subprocess.run", return_value=SimpleNamespace(stdout=output)
+        ):
+            report = gpu_report()
+        self.assertTrue(report["available"])
+        self.assertEqual(report["devices"][0]["free_mib"], 16384)
+
+    async def test_missing_gpu_does_not_raise(self):
+        from scripts.local_voice_preflight import gpu_report
+        with patch("scripts.local_voice_preflight.shutil.which", return_value=None):
+            self.assertFalse(gpu_report()["available"])
+
+    async def test_artifacts_require_nonempty_files(self):
+        from scripts.local_voice_preflight import artifacts
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "model.onnx").write_bytes(b"test")
+            (Path(tmp) / "kenlm.bin").touch()
+            report = artifacts(tmp)
+            self.assertTrue(report["model.onnx"]["present"])
+            self.assertFalse(report["kenlm.bin"]["present"])
+
+    async def test_loopback_inventory_matches_exact_model(self):
+        from scripts.local_voice_preflight import model_inventory
+        import aiohttp
+        from aiohttp import web
+        async def handler(request):
+            return web.json_response({"models": [{"name": "qwen:test"}]})
+        app = web.Application()
+        app.router.add_get("/api/tags", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        async with aiohttp.ClientSession(trust_env=False) as session:
+            report = await model_inventory(session, port, "/api/tags", "models", "name", "qwen:test")
+            absent = await model_inventory(session, port, "/api/tags", "models", "name", "qwen:other")
+        self.assertTrue(report["expected_model_present"])
+        self.assertFalse(absent["expected_model_present"])
+
+    async def test_provider_http_error_is_not_ready(self):
+        from scripts.local_voice_preflight import model_inventory
+        import aiohttp
+        from aiohttp import web
+        async def handler(request):
+            return web.Response(status=503)
+        app = web.Application()
+        app.router.add_get("/v1/models", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        async with aiohttp.ClientSession(trust_env=False) as session:
+            report = await model_inventory(session, port, "/v1/models", "data", "id", "test")
+        self.assertFalse(report["reachable"])
+        self.assertEqual(report["reason"], "http_503")
+
+
 if __name__ == "__main__":
     unittest.main()
