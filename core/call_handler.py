@@ -248,9 +248,8 @@ class CallHandler:
             if not connected:
                 logger.error("Failed to connect to Yandex Realtime for call %s",
                              self._call_id[:8])
-                await self._set_state(CallState.FAILED)
-                self._metrics.hangup_cause = "yandex_connection_failed"
                 self._metrics.outcome = "technical_failure"
+                await self._initiate_hangup("yandex_connection_failed")
                 return
 
             await self._set_state(CallState.ACTIVE)
@@ -276,9 +275,8 @@ class CallHandler:
             logger.info("Call %s cancelled", self._call_id[:8])
         except Exception:
             logger.exception("Error in call %s", self._call_id[:8])
-            await self._set_state(CallState.FAILED)
-            self._metrics.hangup_cause = "internal_error"
             self._metrics.outcome = "technical_failure"
+            await self._initiate_hangup("internal_error")
         finally:
             await self._cleanup()
 
@@ -373,16 +371,12 @@ class CallHandler:
 
     async def _handle_yandex_error(self, error_msg: str):
         """Handle Yandex API error."""
-        logger.error("Call %s: Yandex error: %s", self._call_id[:8], error_msg)
-        if error_msg == "audio_playback_failed":
-            self._metrics.outcome = "technical_failure"
-            await self._initiate_hangup("audio_playback_failed")
+        if self._cleanup_started or self._state in (CallState.HANGING_UP, CallState.COMPLETED, CallState.FAILED):
             return
-        # Attempt reconnect
-        if self._realtime:
-            reconnected = await self._realtime.reconnect()
-            if not reconnected:
-                await self._initiate_hangup("yandex_error")
+        reason = error_msg if error_msg in ("audio_playback_failed", "websocket_disconnected") else "yandex_error"
+        logger.error("Call %s: realtime failure: %s", self._call_id[:8], reason)
+        self._metrics.outcome = "technical_failure"
+        await self._initiate_hangup(reason)
 
     async def _handle_end_of_speech(self):
         """Handle server VAD end-of-speech detection."""
@@ -431,11 +425,19 @@ class CallHandler:
         logger.info("Call %s: Transferring to %s",
                     self._call_id[:8], self._config.transfer_target)
 
+        transferred = False
         if self._session_uuid:
-            await esl_client.transfer(self._session_uuid, self._config.transfer_target)
-
+            try:
+                transferred = await esl_client.transfer(self._session_uuid, self._config.transfer_target)
+            except Exception:
+                logger.exception("Transfer command failed")
+        if not transferred:
+            self._metrics.outcome = "technical_failure"
+            await self._initiate_hangup("transfer_failed")
+            return
         self._metrics.outcome = "transfer"
-        await self._initiate_hangup("transferred")
+        self._metrics.hangup_cause = "transferred"
+        self._running = False
 
     # ------------------------------------------------------------------
     # Hangup
@@ -447,11 +449,15 @@ class CallHandler:
 
         await self._set_state(CallState.HANGING_UP)
         self._metrics.hangup_cause = cause
-        self._running = False
-
-        # Hang up via ESL
-        if self._session_uuid:
-            await esl_client.hangup(self._session_uuid)
+        try:
+            if self._session_uuid and not await esl_client.hangup(self._session_uuid):
+                self._metrics.outcome = "technical_failure"
+                logger.error("Call %s: hangup not acknowledged", self._call_id[:8])
+        except Exception:
+            self._metrics.outcome = "technical_failure"
+            logger.exception("Hangup command failed")
+        finally:
+            self._running = False
 
     async def handle_hangup_event(self, cause: str = ""):
         """
@@ -460,7 +466,8 @@ class CallHandler:
         """
         logger.info("Call %s: Hangup event received: %s", self._call_id[:8], cause)
         if self._state not in (CallState.COMPLETED, CallState.FAILED):
-            self._metrics.hangup_cause = cause or "caller_hangup"
+            if not self._metrics.hangup_cause:
+                self._metrics.hangup_cause = cause or "caller_hangup"
             if not self._metrics.outcome:
                 self._metrics.outcome = "caller_hangup"
             self._running = False
