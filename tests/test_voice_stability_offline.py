@@ -1471,5 +1471,95 @@ class QwenOmniStreamingTests(unittest.IsolatedAsyncioTestCase):
             _ = [x async for x in self.tts.synthesize(self.text())]
 
 
+class VoiceBenchmarkTests(unittest.IsolatedAsyncioTestCase):
+    def providers(self):
+        from core.streaming_contracts import TELEPHONY_PCM, PCMFormat, Recognition, SpokenDelta
+        from core.pcm_resampler import TelephoneTTS
+        class STT:
+            input_format = TELEPHONY_PCM
+            async def recognize(self, audio):
+                async for _ in audio:
+                    pass
+                yield Recognition("test private transcript", True)
+        class LLM:
+            async def generate(self, transcript):
+                if transcript != "test private transcript":
+                    raise AssertionError("incorrect transcript")
+                yield SpokenDelta("first")
+                yield SpokenDelta(" second")
+        class NativeTTS:
+            output_format = PCMFormat(sample_rate=24000)
+            async def synthesize(self, text):
+                async for _ in text:
+                    yield bytes(960)
+        return STT(), LLM(), TelephoneTTS(NativeTTS())
+
+    async def audio(self):
+        for _ in range(10):
+            yield bytes(320)
+
+    async def test_complete_pipeline_measures_and_counts(self):
+        from core.voice_benchmark import benchmark_turn
+        result = await benchmark_turn(*self.providers(), self.audio())
+        self.assertAlmostEqual(result["input_audio_s"], 0.2)
+        self.assertAlmostEqual(result["output_audio_s"], 0.04)
+        self.assertEqual(result["final_phrases"], 1)
+        self.assertEqual(result["output_mode"], "count_only_not_audible")
+        for key in ("first_final_phrase_ms", "stt_tail_ms", "llm_first_text_ms",
+                    "tts_first_pcm_from_first_text_ms", "end_input_to_first_sink_ms", "total_ms"):
+            self.assertGreaterEqual(result[key], 0)
+        self.assertNotIn("test private transcript", json.dumps(result))
+
+    async def test_partial_recognition_never_triggers_llm(self):
+        from core.voice_benchmark import benchmark_turn
+        from core.streaming_contracts import TELEPHONY_PCM, Recognition
+        class STT:
+            input_format = TELEPHONY_PCM
+            async def recognize(self, audio):
+                async for _ in audio:
+                    yield Recognition("partial", False)
+        _, llm, tts = self.providers()
+        with self.assertRaisesRegex(ValueError, "no recognized speech"):
+            await benchmark_turn(STT(), llm, tts, self.audio())
+
+    async def test_input_duration_limit(self):
+        from core.voice_benchmark import benchmark_turn
+        with self.assertRaisesRegex(ValueError, "input duration limit"):
+            await benchmark_turn(*self.providers(), self.audio(), max_audio_s=0.1)
+
+    async def test_timeout_cancels_stalled_input(self):
+        from core.voice_benchmark import benchmark_turn
+        closed = asyncio.Event()
+        async def stalled():
+            try:
+                yield bytes(320)
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+        with self.assertRaises(asyncio.TimeoutError):
+            await benchmark_turn(*self.providers(), stalled(), timeout_s=0.05)
+        self.assertTrue(closed.is_set())
+
+    async def test_wav_reader_checks_rate_and_chunks(self):
+        import wave
+        from pathlib import Path
+        from scripts.benchmark_local_voice import wav_audio
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test.wav"
+            with wave.open(str(path), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(8000)
+                w.writeframes(bytes(640))
+            self.assertEqual([len(x) async for x in wav_audio(path, paced=False)], [320, 320])
+            with wave.open(str(path), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(16000)
+                w.writeframes(bytes(640))
+            with self.assertRaisesRegex(ValueError, "8 kHz"):
+                _ = [x async for x in wav_audio(path, paced=False)]
+
+
 if __name__ == "__main__":
     unittest.main()
