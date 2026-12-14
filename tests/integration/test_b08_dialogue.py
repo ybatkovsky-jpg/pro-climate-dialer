@@ -117,8 +117,10 @@ async def test_real_api_opt_out_blocks_queue_and_repeat(isolated_repos,api_clien
     assert response.status_code==200
     h=call_handler.get_active_handler()
     await h._set_state(CallState.ACTIVE)
-    queue.add(QueueItem(phone="89000000081"))
-    queue.schedule_callback(phone,time.time()-1)
+    # Explicit new actions before opt-out; suppression must cancel both.
+    queue.add(QueueItem(phone="89000000081"), confirm_retry=True)
+    queue.schedule_callback(phone,time.time()-1, confirm_retry=True)
+    assert queue.size == 2
     await h._handle_transcript(phrase,True)
     assert h.state==CallState.HANGING_UP
     assert h.metrics.outcome=="do_not_contact_requested"

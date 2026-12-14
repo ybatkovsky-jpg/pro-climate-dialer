@@ -32,7 +32,7 @@ from .auth import verify_api_key
 from . import outbound_session, contact_consent
 from .database import deal_repo, call_repo, message_repo, def_code_repo, get_connection
 from .models import Deal, CallRecord, MessageRecord, DealStatus
-from .queue import call_queue, QueueItem
+from .queue import call_queue, QueueItem, QueueRejected
 from .classifier import text_classifier
 from .whatcrm import whatcrm_client, determine_channel, WhatCRMMessage
 from .bitrix import bitrix_client
@@ -52,6 +52,7 @@ class StartCallRequest(BaseModel):
     scenario: str = "cold_call"
     deal_id: Optional[int] = None
     contact_name: Optional[str] = None
+    confirm_retry: bool = Field(default=False, strict=True)
 
 
 class AddToQueueRequest(BaseModel):
@@ -59,6 +60,7 @@ class AddToQueueRequest(BaseModel):
     scenario: str = "cold_call"
     priority: int = 0
     contact_name: Optional[str] = None
+    confirm_retry: bool = Field(default=False, strict=True)
 
 
 class ScheduleCallbackRequest(BaseModel):
@@ -76,8 +78,9 @@ class SendMessageRequest(BaseModel):
 
 class QueueCallbackRequest(BaseModel):
     phone: str
-    hours: float = 2.0  # Hours from now
+    hours: float = Field(default=2.0, ge=0, le=8760, allow_inf_nan=False)
     scenario: str = "follow_up"
+    confirm_retry: bool = Field(default=False, strict=True)
 
 
 # ---------------------------------------------------------------------------
@@ -187,15 +190,27 @@ async def start_call(req: StartCallRequest, request: Request):
         contact_name=req.contact_name,
     )
     handler = CallHandler(config)
+    admitted = None
     try:
         budget_hold = outbound_session.configured_budget()
+        admitted = call_queue.admit_start(QueueItem(phone=req.phone,deal_id=deal.id,
+            scenario=req.scenario,contact_name=req.contact_name),handler.call_id,
+            confirm_retry=req.confirm_retry)
         outbound_session.claim(handler.call_id, phone=req.phone, scenario=req.scenario, budget_hold=budget_hold)
+    except QueueRejected as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     except contact_consent.ContactSuppressed:
+        if admitted is not None:
+            call_queue.mark_failed(admitted.phone,"contact_suppressed")
         raise HTTPException(status_code=409, detail='contact suppressed') from None
     except (sqlite3.Error, ValueError):
+        if admitted is not None:
+            call_queue.mark_failed(admitted.phone,"admission_failed")
         logger.exception("Outbound claim refused")
         raise HTTPException(status_code=503, detail="Outbound session storage or configuration unavailable") from None
     except RuntimeError:
+        if admitted is not None:
+            call_queue.mark_failed(admitted.phone,"admission_failed")
         raise HTTPException(status_code=409, detail="Unresolved outbound session; reconciliation required") from None
     handler._durable_session = True
     set_active_handler(handler)
@@ -476,7 +491,12 @@ async def add_to_queue(req: AddToQueueRequest, request: Request):
             priority=req.priority,
             contact_name="",
         )
-        call_queue.add(item)
+        try:
+            call_queue.add(item,confirm_retry=req.confirm_retry)
+        except (QueueRejected,contact_consent.ContactSuppressed) as exc:
+            raise HTTPException(status_code=409,detail={"reason":str(exc),"added":added}) from None
+        except sqlite3.Error:
+            raise HTTPException(status_code=503,detail="queue storage unavailable") from None
         added += 1
 
     return {"added": added, "queue_size": call_queue.size}
@@ -491,14 +511,19 @@ async def schedule_callback(req: QueueCallbackRequest, request: Request):
     callback_at = time.time() + (req.hours * 3600)
 
     deal = deal_repo.get_by_phone(req.phone)
-    deal_id = deal.id if deal else None
+    if not deal:
+        deal = Deal(phone=req.phone,scenario=req.scenario,source="queue")
+        deal.id = deal_repo.create(deal)
+    deal_id = deal.id
 
-    call_queue.schedule_callback(
-        phone=req.phone,
-        callback_at=callback_at,
-        deal_id=deal_id,
-        scenario=req.scenario,
-    )
+    try:
+        scheduled = call_queue.schedule_callback(phone=req.phone,callback_at=callback_at,deal_id=deal_id,
+                                     scenario=req.scenario,confirm_retry=req.confirm_retry)
+        callback_at = scheduled.next_allowed_at or scheduled.scheduled_at or callback_at
+    except (QueueRejected,contact_consent.ContactSuppressed) as exc:
+        raise HTTPException(status_code=409,detail=str(exc)) from None
+    except sqlite3.Error:
+        raise HTTPException(status_code=503,detail="queue storage unavailable") from None
 
     # Update deal
     if deal:

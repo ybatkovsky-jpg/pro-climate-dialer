@@ -85,7 +85,7 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements.txt pytest pytest-asyncio python-dotenv numpy httpx soxr
       - name: Run full B06 pipeline and 100-cycle invariants on Windows
-        run: python -m pytest -q tests/integration/test_b06_pipeline.py tests/integration/test_b07_providers.py tests/integration/test_b08_dialogue.py tests/integration/test_b09_context.py tests/integration/test_c01_outbox.py tests/integration/test_c02_recording.py tests/integration/test_c03_accounting.py
+        run: python -m pytest -q tests/integration/test_b06_pipeline.py tests/integration/test_b07_providers.py tests/integration/test_b08_dialogue.py tests/integration/test_b09_context.py tests/integration/test_c01_outbox.py tests/integration/test_c02_recording.py tests/integration/test_c03_accounting.py tests/integration/test_c04_queue.py
       - name: C01 standalone binding regression
         run: python -m pytest -q tests/integration/test_c01_outbox.py::test_api_foreign_local_deal_rejected_before_originate
       - name: C01 reverse collection order

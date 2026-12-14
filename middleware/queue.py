@@ -14,6 +14,9 @@ import logging
 import os
 import time
 import sqlite3
+import math
+from datetime import datetime
+import pytz
 from contextlib import closing, contextmanager
 from uuid import uuid4
 from dataclasses import dataclass, field
@@ -132,6 +135,42 @@ class CallQueue:
         row = db.execute("SELECT attempts FROM outbound_phone_attempts WHERE phone_key=?", (key,)).fetchone()
         return row[0] if row else 0
 
+    @staticmethod
+    def _window(ts):
+        """Explicit IANA zone; start inclusive, end exclusive, no host fallback."""
+        start, end = CALLING_HOURS_START, CALLING_HOURS_END
+        if not (0 <= start < 24 and 0 <= end < 24 and start != end):
+            raise QueueRejected("invalid_calling_window")
+        try:
+            hour = datetime.fromtimestamp(ts, pytz.timezone(CALLING_TZ)).hour
+        except (pytz.UnknownTimeZoneError, ValueError, OverflowError) as exc:
+            raise QueueRejected("invalid_calling_timezone") from exc
+        return start <= hour < end if start < end else hour >= start or hour < end
+
+    @classmethod
+    def next_window(cls, ts):
+        if cls._window(ts):
+            return ts
+        # Search UTC minute boundaries: handles skipped/repeated local hours.
+        candidate = (math.floor(ts / 60) + 1) * 60
+        for _ in range(48 * 60):
+            if cls._window(candidate):
+                return candidate
+            candidate += 60
+        raise QueueRejected("calling_window_unavailable")
+
+    def _defer(self, item, at, reason):
+        if self.durable:
+            with self._db() as db:
+                changed = db.execute("""UPDATE outbound_queue_jobs SET status='scheduled',
+                    next_allowed_at=?,reason=?,updated_at=? WHERE job_id=? AND status IN ('pending','scheduled')""",
+                    (at,reason,time.time(),item.job_id)).rowcount
+                if changed != 1:
+                    self._reject("job_state_conflict")
+        item.status = QueueItemStatus.SCHEDULED
+        item.scheduled_at = item.next_allowed_at = at
+        item.reason = reason
+
     def _insert(self, item, confirm_retry):
         from .contact_consent import assert_allowed
         key, now = self._key(item.phone), time.time()
@@ -146,10 +185,15 @@ class CallQueue:
                 self._reject("phone_already_queued")
             item.attempt = count
             item.next_allowed_at = max(now, item.scheduled_at or 0, item.next_allowed_at)
+            if not self._is_calling_hours() or item.next_allowed_at > now:
+                item.next_allowed_at = self.next_window(item.next_allowed_at)
+                item.scheduled_at = item.next_allowed_at
+                item.status = QueueItemStatus.SCHEDULED
+                item.reason = "outside_calling_hours" if not self._is_calling_hours() else "scheduled"
             db.execute("""INSERT INTO outbound_queue_jobs(job_id,phone,phone_key,deal_id,scenario,priority,
-                attempt,next_allowed_at,status,contact_name,added_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                attempt,next_allowed_at,status,contact_name,reason,added_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (item.job_id,item.phone,key,item.deal_id,item.scenario,item.priority,count,
-                 item.next_allowed_at,item.status.value,item.contact_name,item.added_at,now))
+                 item.next_allowed_at,item.status.value,item.contact_name,item.reason,item.added_at,now))
 
     def _claim(self, item, now):
         from .contact_consent import assert_allowed
@@ -332,16 +376,23 @@ class CallQueue:
           - Max attempts
         """
         if self.paused or self._current_item is not None:
+            self._last_rejection = self._paused_reason or "concurrent_call_limit_reached"
             return None
         now = time.time()
 
         # Check calling hours
         if not self._is_calling_hours():
-            logger.debug("Outside calling hours, skipping")
+            self._last_rejection = "outside_calling_hours"
+            for item in self._queue:
+                if item.status in (QueueItemStatus.PENDING, QueueItemStatus.SCHEDULED):
+                    at = self.next_window(max(now, item.next_allowed_at, item.scheduled_at or 0))
+                    self._defer(item, at, self._last_rejection)
             return None
+        self.process_due_callbacks()
 
         # Check call interval
         if now - self._last_call_at < CALL_INTERVAL_S:
+            self._last_rejection = "call_interval_not_elapsed"
             return None
 
         from .contact_consent import assert_allowed, ContactSuppressed
@@ -357,7 +408,7 @@ class CallQueue:
                 continue
 
             # Check scheduled time
-            if item.scheduled_at and now < item.scheduled_at:
+            if now < max(item.scheduled_at or 0, item.next_allowed_at):
                 continue
 
             # Check max attempts
@@ -386,9 +437,93 @@ class CallQueue:
 
         return None
 
+    def admit_start(self, item, session_uuid, *, confirm_retry=False):
+        """Bind a single claimed job before originate. No await before A03 claim.
+
+        A crash between transactions conservatively consumes the attempt; restart
+        marks the job interrupted, never redials it. Only one middleware worker.
+        """
+        from .contact_consent import assert_allowed
+        assert_allowed(item.phone)
+        now = time.time()
+        current = self._current_item
+        if current is not None:
+            if (self._key(current.phone) != self._key(item.phone)
+                    or current.deal_id != item.deal_id or current.scenario != item.scenario):
+                self._reject("concurrent_call_limit_reached")
+            if not self._is_calling_hours():
+                # A preclaimed but unbound job has never reached originate.
+                at = self.next_window(now)
+                if self.durable:
+                    with self._db() as db:
+                        if db.execute("SELECT 1 FROM outbound_session").fetchone():
+                            self._reject("unresolved_outbound_session")
+                        changed = db.execute("""UPDATE outbound_queue_jobs SET status='scheduled',
+                            next_allowed_at=?,reason='outside_calling_hours',updated_at=?
+                            WHERE job_id=? AND status='in_progress' AND session_uuid IS NULL""",
+                            (at,now,current.job_id)).rowcount
+                        if changed != 1:
+                            self._reject("job_already_bound")
+                        db.execute("UPDATE outbound_phone_attempts SET attempts=attempts-1 WHERE phone_key=? AND attempts>0",
+                                   (self._key(current.phone),))
+                        db.execute("UPDATE outbound_queue_jobs SET attempt=attempt-1 WHERE job_id=? AND attempt>0",
+                                   (current.job_id,))
+                else:
+                    self._attempt_counts[self._key(current.phone)] = max(0,current.attempt-1)
+                current.attempt = max(0,current.attempt-1)
+                current.status = QueueItemStatus.SCHEDULED
+                current.scheduled_at = current.next_allowed_at = at
+                current.reason = "outside_calling_hours"
+                self._current_item = None
+                self._queue.append(current)
+                self._sort_queue()
+                self._reject("outside_calling_hours")
+        else:
+            matches = [j for j in self._queue if self._key(j.phone)==self._key(item.phone)]
+            if matches:
+                current = matches[0]
+                if current.deal_id != item.deal_id or current.scenario != item.scenario:
+                    self._reject("queued_job_binding_mismatch")
+            else:
+                current = item
+                self.add(current, confirm_retry=confirm_retry)
+            # Insertion timestamps the job; refresh the admission clock afterwards.
+            now = time.time()
+            if not self._is_calling_hours():
+                self._defer(current, self.next_window(max(now,current.next_allowed_at,current.scheduled_at or 0)),
+                            "outside_calling_hours")
+                self._reject("outside_calling_hours")
+            if now < max(current.next_allowed_at,current.scheduled_at or 0):
+                self._reject("job_not_due")
+            if now-self._last_call_at < CALL_INTERVAL_S:
+                self._reject("call_interval_not_elapsed")
+            if self.durable:
+                self._claim(current,now)
+            else:
+                current.attempt += 1
+                self._attempt_counts[self._key(current.phone)] = current.attempt
+            current.status = QueueItemStatus.IN_PROGRESS
+            self._queue.remove(current)
+            self._current_item = current
+        if self.durable:
+            from .contact_consent import ContactSuppressed
+            try:
+                with self._db() as db:
+                    assert_allowed(current.phone,db)
+                    changed=db.execute("""UPDATE outbound_queue_jobs SET session_uuid=?,updated_at=?
+                        WHERE job_id=? AND status='in_progress' AND session_uuid IS NULL""",
+                        (session_uuid,now,current.job_id)).rowcount
+                    if changed != 1:
+                        self._reject("job_already_bound")
+            except ContactSuppressed:
+                self.mark_failed(current.phone,"contact_suppressed")
+                raise
+        return current
+
     def mark_completed(self, phone: str, outcome: str):
         """Mark a call as completed."""
-        if self._current_item and self._current_item.phone == phone:
+        if self._current_item and (self._current_item.phone == phone
+                or self._key(self._current_item.phone) == self._key(phone)):
             self._finish(self._current_item, QueueItemStatus.COMPLETED, outcome, expected=QueueItemStatus.IN_PROGRESS)
             self._completed_count += 1
             self._last_call_at = time.time()
@@ -410,7 +545,8 @@ class CallQueue:
 
     def mark_failed(self, phone: str, reason: str = "", *, retry: bool = False):
         """Terminal failure, even if a legacy caller requests retry=True."""
-        if self._current_item and self._current_item.phone == phone:
+        if self._current_item and (self._current_item.phone == phone
+                or self._key(self._current_item.phone) == self._key(phone)):
             self._finish(self._current_item, QueueItemStatus.FAILED, reason,
                          expected=QueueItemStatus.IN_PROGRESS)
             self._failed_count += 1
@@ -436,7 +572,8 @@ class CallQueue:
         )
         self.add(item, confirm_retry=confirm_retry)
         logger.info("Scheduled callback for %s at %s",
-                     phone, time.strftime("%Y-%m-%d %H:%M", time.localtime(callback_at)))
+                     phone, datetime.fromtimestamp(item.next_allowed_at or callback_at,pytz.timezone(CALLING_TZ)).isoformat())
+        return item
 
     def process_due_callbacks(self) -> list[QueueItem]:
         """Find and activate callbacks that are due."""
@@ -466,17 +603,28 @@ class CallQueue:
     # Helpers
     # ------------------------------------------------------------------
     def _is_calling_hours(self) -> bool:
-        """Check if current time is within calling hours."""
-        from datetime import datetime
-        import pytz
+        return self._window(time.time())
+
+    def crm_health(self):
+        """Current unresolved CRM operations, not circuit/recording counters."""
+        from .database import get_connection
         try:
-            tz = pytz.timezone(CALLING_TZ)
-            now = datetime.now(tz)
-            return CALLING_HOURS_START <= now.hour < CALLING_HOURS_END
-        except ImportError:
-            # Fallback if pytz not installed
-            now = datetime.now()
-            return CALLING_HOURS_START <= now.hour < CALLING_HOURS_END
+            with get_connection(self._circuit_store.path if self.durable else None) as db:
+                rows=db.execute("""SELECT state AS status,reason FROM crm_outbox
+                    UNION ALL SELECT status,reason FROM crm_recordings""").fetchall()
+            reasons={}
+            pending=unknown=0
+            for status,reason in rows:
+                pending += status == "pending"
+                unknown += status in ("unknown","sending")
+                if status != "confirmed" and (reason or status in ("unknown","sending")):
+                    key=reason or "mutation_unconfirmed"
+                    reasons[key]=reasons.get(key,0)+1
+            return {"pending":pending,"unknown":unknown,"failures":sum(reasons.values()),
+                    "reasons":reasons,"alert":bool(reasons),"storage_error":False}
+        except sqlite3.Error:
+            return {"pending":None,"unknown":None,"failures":None,"reasons":{},
+                    "alert":True,"storage_error":True}
 
     @property
     def size(self) -> int:
@@ -493,6 +641,9 @@ class CallQueue:
         return {
             "queue_size": len(self._queue),
             "last_rejection": self._last_rejection,
+            "next_allowed_at": min((max(i.next_allowed_at,i.scheduled_at or 0) for i in self._queue), default=None),
+            "calling_timezone": CALLING_TZ,
+            "crm": self.crm_health(),
             "paused": self.paused,
             "paused_reason": self._paused_reason,
             "consecutive_technical_failures": self._technical_failures,
