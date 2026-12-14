@@ -2936,5 +2936,133 @@ class IntegratedStagingBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.budget.summary("test")["reserved_micro"], 6_000_000)
 
 
+class PersistentStagingQueueTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import tempfile
+        import time
+        from pathlib import Path
+        from core.provider_state_store import ProviderStateStore
+        from core.voice_budget import VoiceBudget
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "staging.sqlite"
+        self.store = ProviderStateStore(self.path)
+        self.store.initialize()
+        self.budget = VoiceBudget(self.path)
+        self.budget.configure_period("test", 10_000_000)
+        self.hold = ("test", "approved-v1", 6_000_000)
+        self.phone = "+79000000000"
+        self.profile = "duplex_probe"
+        self.now = int(time.time())
+
+    def enqueue(self, phone=None, *, start=None, end=None):
+        return self.store.enqueue_test_call(phone or self.phone, self.profile, self.hold,
+                    self.now - 1 if start is None else start,
+                    self.now + 600 if end is None else end)
+
+    async def test_persistent_job_selection_and_atomic_completion(self):
+        import re
+        import sqlite3
+        from core.provider_state_store import ProviderStateStore
+        from core.legacy_call_session import run_one_call
+        job = self.enqueue()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.enqueue("89000000000")
+        reopened = ProviderStateStore(self.path)
+        self.assertEqual(reopened.next_test_call(self.profile)["job_id"], job)
+        self.assertIsNone(reopened.next_test_call("duplex_yandex"))
+        events = asyncio.Queue()
+        owner = self
+        class ESL:
+            async def api(self, command):
+                uid = re.search(r"origination_uuid=([0-9a-f-]+)", command).group(1)
+                row = reopened.queue_status()["jobs"][0]
+                owner.assertEqual(row["status"], "claimed")
+                owner.assertEqual(row["session_uuid"], uid)
+                owner.assertEqual(owner.budget.summary("test")["reserved_micro"], 6_000_000)
+                await events.put({"Event-Name": "CHANNEL_HANGUP", "Unique-ID": uid})
+                return "+OK " + uid
+            async def read_event(self, timeout=1):
+                try:
+                    return await asyncio.wait_for(events.get(), timeout)
+                except asyncio.TimeoutError:
+                    return None
+        uid = await run_one_call(ESL(), reopened, self.phone, "74210000000",
+                      "test", lambda _: None, profile_id=self.profile, budget_hold=self.hold,
+                      queue_job=job, timeout_s=2)
+        row = reopened.queue_status()["jobs"][0]
+        self.assertEqual(row["status"], "terminal")
+        self.assertEqual(row["session_uuid"], uid)
+        self.assertIsNone(reopened.next_test_call(self.profile))
+        self.assertEqual(self.budget.summary("test")["unresolved"], 1)
+
+    async def test_budget_denial_keeps_job_pending_and_no_slot(self):
+        from core.legacy_call_session import run_one_call
+        from core.voice_budget import BudgetExceeded
+        job = self.enqueue()
+        self.budget.reserve("previous", "test", "approved-v1", 5_000_000)
+        class ESL:
+            async def api(self, command):
+                raise AssertionError("originate after budget denial")
+        with self.assertRaises(BudgetExceeded):
+            await run_one_call(ESL(), self.store, self.phone, "74210000000",
+                 "test", lambda _: None, profile_id=self.profile, budget_hold=self.hold, queue_job=job)
+        self.assertEqual(self.store.queue_status()["jobs"][0]["status"], "pending")
+        with self.store.transaction() as state:
+            self.assertIsNone(state.active)
+        self.assertEqual(self.budget.summary("test")["reserved_micro"], 5_000_000)
+
+    async def test_failed_preparation_retains_claim_and_prevents_requeue(self):
+        from core.legacy_call_session import run_one_call
+        from core.provider_state_store import ProviderStateStore
+        job = self.enqueue()
+        class ESL:
+            async def api(self, command):
+                raise AssertionError("originate after setup failure")
+        async def fail(uid):
+            raise ConnectionError("setup failed")
+        with self.assertRaises(ConnectionError):
+            await run_one_call(ESL(), self.store, self.phone, "74210000000",
+                 "test", lambda _: None, profile_id=self.profile, budget_hold=self.hold,
+                 queue_job=job, prepare=fail)
+        reopened = ProviderStateStore(self.path)
+        self.assertIsNone(reopened.next_test_call(self.profile))
+        self.assertEqual(reopened.queue_status()["jobs"][0]["status"], "claimed")
+        with self.assertRaisesRegex(RuntimeError, "pending"):
+            reopened.cancel_test_call(job)
+
+    async def test_future_expired_cancelled_and_suppressed_jobs_not_selected(self):
+        from uuid import uuid4
+        future = self.enqueue(start=self.now+300, end=self.now+600)
+        self.assertIsNone(self.store.next_test_call(self.profile))
+        self.store.cancel_test_call(future)
+        self.enqueue(start=self.now-40, end=self.now-1)
+        self.assertIsNone(self.store.next_test_call(self.profile))
+        self.assertEqual(self.store.queue_status()["expired_pending"], 1)
+        phone = "+79000000001"
+        self.enqueue(phone)
+        uid = str(uuid4())
+        with self.store.transaction(contact_phone=phone) as state:
+            state.active = (uid, "local", "v1")
+        self.store.save_sales_snapshot(uid, phone, {"opt_out_requested": True})
+        with self.store.transaction() as state:
+            state.active = None
+        self.assertIsNone(self.store.next_test_call(self.profile))
+
+    async def test_changed_budget_or_phone_rolls_back_entire_claim(self):
+        from core.legacy_call_session import run_one_call
+        job = self.enqueue()
+        class ESL:
+            async def api(self, command):
+                raise AssertionError("originate after changed job")
+        with self.assertRaisesRegex(RuntimeError, "queued job unavailable"):
+            await run_one_call(ESL(), self.store, "+79000000001", "74210000000",
+                 "test", lambda _: None, profile_id=self.profile, budget_hold=self.hold, queue_job=job)
+        with self.store.transaction() as state:
+            self.assertIsNone(state.active)
+        self.assertEqual(self.budget.summary("test")["unresolved"], 0)
+        self.assertEqual(self.store.next_test_call(self.profile)["job_id"], job)
+
+
 if __name__ == "__main__":
     unittest.main()
