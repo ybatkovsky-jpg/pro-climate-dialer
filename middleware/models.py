@@ -143,6 +143,13 @@ CREATE TABLE IF NOT EXISTS outbound_session (
     terminal_cause TEXT,
     updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS outbound_reconciliation_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_uuid TEXT NOT NULL,
+    checked_at REAL NOT NULL,
+    decision TEXT NOT NULL,
+    basis TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS calls (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     call_id TEXT UNIQUE NOT NULL,

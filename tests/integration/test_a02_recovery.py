@@ -43,3 +43,71 @@ async def test_realtime_never_reconnects_lost_conversation(monkeypatch):
     monkeypatch.setattr(client, "connect", connect)
     assert not await client.reconnect()
     connect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply,decision,code", [
+    ("false", "released", 200),
+    ("true", "channel_exists", 409),
+    (ConnectionError("offline"), "unavailable", 503),
+    ("-ERR false", "unavailable", 503),
+])
+async def test_reconciliation_three_outcomes(isolated_repos, api_client, monkeypatch, reply, decision, code):
+    from middleware import auth
+    from middleware.database import get_connection
+    from core import call_handler
+    monkeypatch.setattr(auth, "API_KEY", "offline-test-key")
+    monkeypatch.setattr(call_handler, "_active_handler", None)
+    uid = str(uuid4())
+    outbound_session.claim(uid)
+    outbound_session.transition(uid, "unknown")
+    before = outbound_session.current()
+    query = AsyncMock(side_effect=reply) if isinstance(reply, Exception) else AsyncMock(return_value=reply)
+    monkeypatch.setattr(outbound_session, "query_channel", query)
+    response = await api_client.post("/api/call/reconcile/" + uid, headers={"X-API-Key": "offline-test-key"})
+    assert response.status_code == code
+    result = response.json() if code == 200 else response.json()["detail"]
+    assert result["decision"] == decision
+    assert result["session_uuid"] == uid
+    query.assert_awaited_once_with(uid)
+    with get_connection() as db:
+        row = db.execute("SELECT * FROM outbound_reconciliation_audit WHERE session_uuid=?", (uid,)).fetchone()
+        assert row["decision"] == decision
+        assert row["checked_at"] > 0
+        assert row["basis"] == result["basis"]
+    if decision == "released":
+        assert outbound_session.current() is None
+        record = isolated_repos.calls.get_by_call_id(uid)
+        assert record.outcome == "technical_failure"
+        assert record.hangup_cause == "confirmed_absent"
+        outbound_session.claim(str(uuid4()))
+    else:
+        assert outbound_session.current() == before
+        with pytest.raises(RuntimeError):
+            outbound_session.claim(str(uuid4()))
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_does_not_overwrite_existing_outcome(isolated_repos, monkeypatch):
+    from middleware.models import CallRecord
+    uid = str(uuid4())
+    outbound_session.claim(uid)
+    outbound_session.transition(uid, "unknown")
+    isolated_repos.calls.create(CallRecord(call_id=uid, phone="79000000011", outcome="appointment"))
+    monkeypatch.setattr(outbound_session, "query_channel", AsyncMock(return_value="false"))
+    assert (await outbound_session.reconcile(uid))["decision"] == "released"
+    assert isolated_repos.calls.get_by_call_id(uid).outcome == "appointment"
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_query_is_exact_read_only_command(monkeypatch):
+    from core import legacy_esl
+    from unittest.mock import MagicMock
+    client = MagicMock()
+    client.connect = AsyncMock()
+    client.api = AsyncMock(return_value="false")
+    monkeypatch.setattr(legacy_esl, "LegacyESLClient", lambda *a, **k: client)
+    uid = str(uuid4())
+    assert await outbound_session.query_channel(uid) == "false"
+    client.api.assert_awaited_once_with("uuid_exists " + uid)
+    client.close.assert_called_once()

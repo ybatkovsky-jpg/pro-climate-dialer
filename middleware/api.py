@@ -314,6 +314,31 @@ async def queue_status(request: Request):
     return call_queue.stats
 
 
+@router.get("/api/call/reconciliation")
+async def reconciliation_status(request: Request):
+    check_api_key(request)
+    return {"session": outbound_session.current()}
+
+
+@router.post("/api/call/reconcile/{session_uuid}")
+async def reconcile_call(session_uuid: str, request: Request):
+    """Explicit operator-only reconciliation, independent of the media gate."""
+    check_api_key(request)
+    from uuid import UUID
+    from core.call_handler import get_active_handler
+    try:
+        session_uuid = str(UUID(session_uuid))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid session UUID") from None
+    if get_active_handler() is not None:
+        raise HTTPException(status_code=409, detail="Local call handler still in progress")
+    result = await outbound_session.reconcile(session_uuid)
+    if result["decision"] == "released":
+        return result
+    raise HTTPException(status_code=503 if result["decision"] == "unavailable" else 409,
+                        detail=result)
+
+
 @router.post("/api/queue/resume")
 async def resume_queue(request: Request):
     """Explicit operator acknowledgement after checking the services."""
