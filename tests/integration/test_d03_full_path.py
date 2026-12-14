@@ -99,3 +99,113 @@ async def test_d06_crm_replay_after_full_call(tmp_path, monkeypatch, environment
         assert stand._esl is None
     finally:
         await stand.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("events", [
+    ("CHANNEL_ANSWER", "CHANNEL_ANSWER", "CHANNEL_CREATE"),
+    ("CHANNEL_CREATE", "CHANNEL_ANSWER", "CHANNEL_CREATE", "CHANNEL_ANSWER"),
+])
+async def test_d06_duplicate_and_reordered_esl(tmp_path, monkeypatch, environment, events):
+    """Inject duplicate answers and late creates at the actual ESL wire boundary."""
+    import asyncio
+    from core import voice_accounting
+    from core.provider_state_store import ProviderStateStore
+    from core.voice_budget import VoiceBudget
+
+    stand = D01Stand(tmp_path, monkeypatch)
+    await stand.start()
+    try:
+        await stand.begin()
+        peer = stand.peer
+        original = peer.event
+        injected = []
+
+        async def event(name, extra):
+            if name == "CHANNEL_ANSWER":
+                for item in events:
+                    await original(item, extra if item == name else "")
+                    injected.append(item)
+            else:
+                await original(name, extra)
+
+        monkeypatch.setattr(peer, "event", event)
+        from scripts import staging_smoke
+        result = await asyncio.wait_for(staging_smoke.run(stand.args), 25)
+        assert peer.peer_task is not None
+        await asyncio.wait_for(peer.peer_task, 5)
+        assert injected == list(events)
+        assert result["termination_cause"] == "NORMAL_CLEARING"
+        assert result["bitrix24_status"] == "confirmed"
+        assert result["turns"] >= 1
+        assert sum(c.startswith("originate ") for c in peer.commands) == 1
+        assert sum(c.startswith("uuid_audio_stream ") and " start ws://" in c
+                   for c in peer.commands) == 1
+        assert sum(c.startswith("uuid_record ") and " start " in c
+                   for c in peer.commands) == 1
+        assert stand.crm_calls.count("crm.timeline.comment.add") == 1
+        assert len(stand.comments) == 1
+        store = ProviderStateStore(stand.args.state)
+        with store.transaction() as st:
+            assert st.active is None
+        with store._db() as db:
+            assert db.execute("SELECT session_id FROM staging_budget_terminal").fetchall() == [(peer.uuid,)]
+            assert db.execute("SELECT session_uuid,status FROM staging_smoke_outbox").fetchall() == [(peer.uuid, "confirmed")]
+            assert db.execute("SELECT session_id FROM voice_budget_call").fetchall() == [(peer.uuid,)]
+        with VoiceBudget(stand.args.state)._transaction() as db:
+            assert voice_accounting.status(db, peer.uuid)["terminal"] == 1
+    finally:
+        await stand.close_session()
+        await stand.stop()
+    assert peer.peer_task.done()
+    assert not peer.handlers and not peer.writers
+    assert stand._esl is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_event", ["CHANNEL_HANGUP", "CHANNEL_DESTROY"])
+async def test_d06_single_terminal_event(tmp_path, monkeypatch, environment, terminal_event):
+    """Either terminal event independently confirms the same durable call."""
+    import asyncio
+    from core.provider_state_store import ProviderStateStore
+    from core.voice_budget import VoiceBudget
+    from core import voice_accounting
+    from scripts import staging_smoke
+
+    stand = D01Stand(tmp_path, monkeypatch)
+    await stand.start()
+    try:
+        await stand.begin()
+        peer = stand.peer
+        original = peer.event
+        delivered = []
+
+        async def event(name, extra):
+            if name == "CHANNEL_HANGUP":
+                name = terminal_event
+                delivered.append(name)
+            await original(name, extra)
+
+        monkeypatch.setattr(peer, "event", event)
+        result = await asyncio.wait_for(staging_smoke.run(stand.args), 25)
+        await asyncio.wait_for(peer.peer_task, 5)
+        assert delivered == [terminal_event]
+        assert result["termination_cause"] == "NORMAL_CLEARING"
+        assert result["bitrix24_status"] == "confirmed"
+        assert result["turns"] >= 1
+        assert sum(c.startswith("originate ") for c in peer.commands) == 1
+        assert stand.crm_calls.count("crm.timeline.comment.add") == 1
+        store = ProviderStateStore(stand.args.state)
+        with store.transaction() as st:
+            assert st.active is None
+        with store._db() as db:
+            assert db.execute("SELECT session_id FROM staging_budget_terminal").fetchall() == [(peer.uuid,)]
+            assert db.execute("SELECT session_uuid,status FROM staging_smoke_outbox").fetchall() == [(peer.uuid, "confirmed")]
+        with VoiceBudget(stand.args.state)._transaction() as db:
+            assert voice_accounting.status(db, peer.uuid)["terminal"] == 1
+    finally:
+        await stand.close_session()
+        await stand.stop()
+    assert peer.peer_task.done()
+    assert not peer.handlers and not peer.writers
+    assert stand._esl is None
