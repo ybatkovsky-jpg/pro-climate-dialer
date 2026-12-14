@@ -59,13 +59,18 @@
 
 Rollback выполняется в той же изолированной среде, production не затрагивается.
 
-1. Остановить **все** процессы middleware и убедиться, что активного звонка
-   нет не по `/api/health` (он этого не подтверждает), а по durable-состоянию:
-   пустой слот `outbound_session` (проверка `ProviderStateStore.transaction()` →
-   `state.active is None`) и, при наличии незавершённой сессии, штатная
-   реконсиляция по процедуре A02 из `OFFLINE_EXECUTION_PLAN.md`
-   (`GET /api/call/reconciliation` → `POST /api/call/reconcile/{uuid}`), а не
-   ручная правка SQLite. Пока исход неизвестен — откат не начинать.
+1. **Закрыть допуск новых звонков, не останавливая управляющий контур.**
+   Прекратить подачу новых заданий/вызовов и не запускать обзвон. Затем, пока
+   middleware ещё работает (чтобы работали API-эндпоинты), проверить **оба**
+   хранилища резервирования — `/api/health` этого не подтверждает:
+   - middleware: durable-слот `outbound_session` — `GET /api/call/reconciliation`;
+     при незавершённой/неизвестной сессии выполнить штатную реконсиляцию
+     `POST /api/call/reconcile/{uuid}` (процедура A02 из
+     `OFFLINE_EXECUTION_PLAN.md`), а не ручную правку SQLite;
+   - `ProviderStateStore` (staging-очередь): `transaction()` → `state.active is None`.
+   Только когда оба хранилища подтверждают отсутствие активной/неизвестной
+   сессии, остановить **все** процессы middleware. Пока исход неизвестен —
+   откат не начинать.
 2. Вернуть предыдущую версию кода: `git checkout <previous_sha>` (или
    `git revert <deploy_commit>`), при необходимости
    `pip install -r requirements-test.txt`.
