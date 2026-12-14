@@ -134,7 +134,8 @@ class Bitrix24Client:
             raise ValueError("explicit CRM portal required")
         tokens=b24_token_manager.load_tokens()
         if not tokens or not tokens.access_token or tokens.is_expired or tokens.domain!=expected_domain:
-            raise RuntimeError("CRM authorization unavailable")
+            from core.provider_contract import ProviderFailure
+            raise ProviderFailure("bitrix","authentication")
         await self._ensure_session()
         async with self._session.post(f"https://{expected_domain}/rest/{method}",
                 json={**params,"auth":tokens.access_token},allow_redirects=False,
@@ -144,7 +145,8 @@ class Bitrix24Client:
                 raise http_failure("bitrix",response.status,"bitrix")
             data=await response.json()
             if not isinstance(data,dict) or "error" in data or "result" not in data:
-                raise RuntimeError("CRM operation not confirmed")
+                from core.provider_contract import ProviderFailure
+                raise ProviderFailure("bitrix","invalid_response")
             return data["result"]
 
     async def staging_call(self, expected_domain, method, params):
@@ -352,6 +354,9 @@ class Bitrix24Client:
     @staticmethod
     def validate_upload(portal,target):
         from urllib.parse import urlsplit
+        if not isinstance(target,dict) or not isinstance(target.get("uploadUrl"),str) or not isinstance(target.get("field"),str):
+            from core.provider_contract import ProviderFailure
+            raise ProviderFailure("bitrix","invalid_response")
         url=target["uploadUrl"]
         field=target["field"]
         parts=urlsplit(url)
@@ -372,11 +377,13 @@ class Bitrix24Client:
                 from core.provider_contract import http_failure
                 raise http_failure("bitrix",response.status,"bitrix")
             result=await response.json()
-            if "error" in result or not isinstance(result.get("result"),dict):
-                raise ValueError("upload not confirmed")
+            if not isinstance(result,dict) or "error" in result or not isinstance(result.get("result"),dict):
+                from core.provider_contract import ProviderFailure
+                raise ProviderFailure("bitrix","invalid_response")
             return result["result"]
 
     async def recording_download(self,portal,url,size):
+        from core.provider_contract import ProviderFailure
         self.validate_upload(portal,{"uploadUrl":url,"field":"file"})
         await self._ensure_session()
         async with self._session.get(url,allow_redirects=False,
@@ -388,9 +395,9 @@ class Bitrix24Client:
             async for chunk in response.content.iter_chunked(65536):
                 data.extend(chunk)
                 if len(data)>size:
-                    raise ValueError("download size mismatch")
+                    raise ProviderFailure("bitrix","invalid_response",message="download size mismatch")
             if len(data)!=size:
-                raise ValueError("download size mismatch")
+                raise ProviderFailure("bitrix","invalid_response",message="download size mismatch")
             return bytes(data)
 
     async def upload_recording(self, deal_id, file_path, file_name=None):

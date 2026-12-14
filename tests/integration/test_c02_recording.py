@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from core.provider_contract import ProviderFailure
 
 from middleware import crm_recording as rec
 from middleware.models import Deal, CallRecord, init_db
@@ -63,7 +64,7 @@ def mock_http(transport,recording,*,before=200,after=200,attach_timeout=False):
             writes.append("bytes")
             saved["file"]={"ID":"71","NAME":uid+".wav","SIZE":str(len(raw)),
                 "STORAGE_ID":"5","DELETED_TYPE":"0","DOWNLOAD_URL":download}
-            return ctx({"ID":"71"},after,timeout=after==0)
+            return ctx({"ID":"71"},200 if after==0 else after,timeout=after==0)
         method=url.rsplit("/",1)[-1]
         data=kwargs["json"]
         if method=="crm.deal.get":
@@ -138,7 +139,7 @@ async def test_timeout_after_bytes_read_only_reconcile(recording,crm_transport,i
     await rec.dispatch(crm_transport.client,uid,"5")
     assert writes==["bytes"]
     saved["file"]["SIZE"]="1"
-    with pytest.raises(ValueError):
+    with pytest.raises(ProviderFailure,match="remote file mismatch"):
         await rec.reconcile(crm_transport.client,uid,"71")
     saved["file"]["SIZE"]=str(row["size"])
     row=await rec.reconcile(crm_transport.client,uid,"71")
@@ -185,3 +186,40 @@ async def test_changed_bytes_and_unsafe_target(recording,crm_transport):
     assert not writes
     with pytest.raises(ValueError):
         crm_transport.client.validate_upload("test.bitrix24.ru",{"uploadUrl":"https://evil.example/upload","field":"file"})
+
+
+@pytest.mark.parametrize("old_status",["sending","unknown"])
+def test_phase_transition_uses_old_phase_in_where(recording,old_status):
+    uid,_=recording
+    rec.prepare(uid,"5")
+    assert rec.change(uid,"upload","pending",old_status)
+    assert rec.change(uid,"upload",old_status,"pending",phase="attach",file_id="71")
+    assert rec.get(uid)["phase"]=="attach"
+    assert rec.get(uid)["file_id"]=="71"
+    assert not rec.change(uid,"upload","pending","sending")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error",[TypeError,NameError,AttributeError])
+@pytest.mark.parametrize("stage",["preflight","after_claim"])
+async def test_programming_errors_propagate_without_retry(recording,crm_transport,monkeypatch,error,stage):
+    uid,_=recording
+    writes,_=mock_http(crm_transport,recording)
+    if stage=="preflight":
+        monkeypatch.setattr(crm_transport.client,"validate_upload",MagicMock(side_effect=error("defect")))
+    else:
+        original=crm_transport.client.recording_upload
+        async def broken(*args):
+            await original(*args)
+            raise error("defect")
+        monkeypatch.setattr(crm_transport.client,"recording_upload",broken)
+    with pytest.raises(error,match="defect"):
+        await rec.dispatch(crm_transport.client,uid,"5")
+    assert rec.get(uid)["status"]==("pending" if stage=="preflight" else "sending")
+    assert writes==([] if stage=="preflight" else ["bytes"])
+    if stage=="after_claim":
+        await rec.dispatch(crm_transport.client,uid,"5")
+        rec.recover()
+        assert rec.get(uid)["status"]=="unknown"
+        await rec.dispatch(crm_transport.client,uid,"5")
+        assert writes==["bytes"]
