@@ -99,6 +99,10 @@ class RealtimeState:
     ttfa_ms: Optional[float] = None  # Time To First Audio
     first_audio_sent_at: Optional[float] = None
     first_response_at: Optional[float] = None
+    first_text_ms: Optional[float] = None
+    session_started_monotonic: Optional[float] = None
+    speech_end_monotonic: Optional[float] = None
+    turn_audio_ms: list[float] = field(default_factory=list)
 
 
 class YandexRealtimeClient:
@@ -182,6 +186,7 @@ class YandexRealtimeClient:
             )
             self._state.is_connected = True
             self._state.started_at = time.time()
+            self._state.session_started_monotonic = time.monotonic()
             logger.info("Connected to Yandex Realtime API")
 
             # Send session configuration
@@ -408,13 +413,11 @@ class YandexRealtimeClient:
 
             if self._state.first_response_at is None:
                 self._state.first_response_at = time.time()
-                # TTFA = time from session start to first response
-                if self._state.started_at:
-                    self._state.ttfa_ms = (
-                        self._state.first_response_at - self._state.started_at
+                if self._state.session_started_monotonic is not None:
+                    self._state.first_text_ms = (
+                        time.monotonic() - self._state.session_started_monotonic
                     ) * 1000
-                    logger.info("TTFA: %.0f ms (target: %d ms)",
-                                self._state.ttfa_ms, TTFA_TARGET_MS)
+                    logger.info("First provider text: %.0f ms", self._state.first_text_ms)
 
             if self._on_intent:
                 await self._on_intent(intent_result)
@@ -425,6 +428,7 @@ class YandexRealtimeClient:
 
         elif msg_type == "speech.end":
             """Server VAD detected end of speech."""
+            self._state.speech_end_monotonic = time.monotonic()
             if self._on_eos:
                 await self._on_eos()
 
@@ -443,10 +447,24 @@ class YandexRealtimeClient:
 
         Format: PCM 16-bit LE 8kHz mono
         """
-        if not self._state.is_speaking:
-            self._state.is_speaking = True
-            if self._state.first_audio_sent_at is None:
-                self._state.first_audio_sent_at = time.time()
+        if not data:
+            return
+        if not isinstance(data, bytes) or len(data) % 2:
+            raise ValueError("invalid PCM16")
+        now = time.monotonic()
+        if self._state.first_audio_sent_at is None:
+            self._state.first_audio_sent_at = time.time()
+            if self._state.session_started_monotonic is not None:
+                self._state.ttfa_ms = (now - self._state.session_started_monotonic) * 1000
+                logger.info("First provider audio: %.0f ms", self._state.ttfa_ms)
+        if self._state.speech_end_monotonic is not None:
+            latency = (now - self._state.speech_end_monotonic) * 1000
+            self._state.speech_end_monotonic = None
+            self._state.turn_audio_ms.append(latency)
+            if len(self._state.turn_audio_ms) > 256:
+                self._state.turn_audio_ms.pop(0)
+            logger.info("Provider speech-end to next audio: %.0f ms", latency)
+        self._state.is_speaking = True
 
         self._state.audio_chunks_received += 1
 
