@@ -2109,5 +2109,81 @@ class LegacyESLTransportTests(unittest.IsolatedAsyncioTestCase):
             await self.client.api("uuid_exists another")
 
 
+class LegacyCallSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import tempfile
+        from pathlib import Path
+        from core.provider_state_store import ProviderStateStore
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = ProviderStateStore(Path(self.temp.name) / "staging.sqlite")
+        self.store.initialize()
+
+    async def exercise(self, *, mismatch=False, no_terminal=False):
+        from core.legacy_call_session import run_one_call
+        import re
+        events = asyncio.Queue()
+        started = []
+        ended = []
+        store = self.store
+        class ESL:
+            async def api(self, command):
+                match = re.search(r"origination_uuid=([0-9a-f-]+)", command)
+                self_uuid = match.group(1)
+                with store.transaction() as state:
+                    if state.active[0] != self_uuid:
+                        raise AssertionError("originate before reservation")
+                await events.put({"Event-Name": "CHANNEL_ANSWER", "Unique-ID": "foreign",
+                                  "Call-Direction": "outbound", "variable_AI_Call": "1"})
+                await events.put({"Event-Name": "CHANNEL_ANSWER", "Unique-ID": self_uuid,
+                                  "Call-Direction": "outbound", "variable_AI_Call": "0"})
+                own = {"Event-Name": "CHANNEL_ANSWER", "Unique-ID": self_uuid,
+                       "Call-Direction": "outbound", "variable_AI_Call": "1"}
+                await events.put(own)
+                await events.put(own)
+                if not no_terminal:
+                    await events.put({"Event-Name": "CHANNEL_HANGUP", "Unique-ID": self_uuid})
+                return "+OK " + ("00000000-0000-0000-0000-000000000001" if mismatch else self_uuid)
+            async def read_event(self, timeout=1):
+                try:
+                    return await asyncio.wait_for(events.get(), timeout)
+                except asyncio.TimeoutError:
+                    return None
+        class Handler:
+            def __init__(self, uuid):
+                started.append(uuid)
+            async def run(self):
+                await asyncio.Event().wait()
+            def mark_ended(self):
+                ended.append(True)
+        self.started, self.ended = started, ended
+        return await run_one_call(ESL(), store, "79000000000", "74210000000",
+                                  "test", Handler, timeout_s=.3 if no_terminal else 2)
+
+    async def test_only_reserved_uuid_started_once_and_terminal_releases(self):
+        uuid = await self.exercise()
+        self.assertEqual(self.started, [uuid])
+        self.assertTrue(self.ended)
+        with self.store.transaction() as state:
+            self.assertIsNone(state.active)
+
+    async def test_mismatched_originate_reply_keeps_reservation(self):
+        with self.assertRaisesRegex(ConnectionError, "UUID mismatch"):
+            await self.exercise(mismatch=True)
+        with self.store.transaction() as state:
+            self.assertIsNotNone(state.active)
+
+    async def test_missing_hangup_keeps_reservation_and_blocks_redial(self):
+        with self.assertRaises(asyncio.TimeoutError):
+            await self.exercise(no_terminal=True)
+        with self.store.transaction() as state:
+            reserved = state.active
+        self.assertIsNotNone(reserved)
+        with self.assertRaisesRegex(RuntimeError, "unreconciled"):
+            await self.exercise()
+        with self.store.transaction() as state:
+            self.assertEqual(state.active, reserved)
+
+
 if __name__ == "__main__":
     unittest.main()
