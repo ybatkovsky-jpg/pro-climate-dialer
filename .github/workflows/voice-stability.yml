@@ -54,7 +54,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt pytest pytest-asyncio python-dotenv numpy
-      - name: Run restored audio, routing and text classification tests
-        run: python -m pytest -q tests/unit/test_audio_utils.py tests/unit/test_channel_router.py tests/unit/test_classifier.py
+      - name: Run restored audio, routing, classifier, repository and scenario tests
+        run: python -m pytest -q tests/unit/test_audio_utils.py tests/unit/test_channel_router.py tests/unit/test_classifier.py tests/unit/test_database.py tests/unit/test_scenario_engine.py
       - name: Collect existing unit, integration and e2e tests without running calls
         run: python -m pytest --collect-only -q tests/unit tests/integration tests/e2e
