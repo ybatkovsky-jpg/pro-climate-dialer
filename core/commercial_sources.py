@@ -99,8 +99,25 @@ class InstallationClient(ReadService):
     async def calculate(self, confirmed_parameters):
         # The existing service validates the full schema. No defaults, price
         # fields, PII or transcript are invented here. Trusted operator input only.
-        if not isinstance(confirmed_parameters, dict) or not confirmed_parameters:
-            raise ValueError("confirmed technical parameters required")
+        # Match the checked proklimat-bot API schema. Reject extra free-text
+        # fields, phone numbers and arbitrary prices before any network call.
+        required = {"model", "pipe_code", "trassa_len", "ours", "inverter",
+                    "power_on_external", "fasad", "dva_etapa", "drenazh_kanalizaciya",
+                    "pompa", "dostup_naruzhny", "need_vysota", "kabel_kanal", "vilka",
+                    "kronshtein", "steklopak_qty", "kabel_kanal_elements", "otv_kap",
+                    "otv_pereg", "shtroby", "shtroby_drenazh", "alpinist"}
+        allowed = required | {"fasad_trassa_len", "kabel_kanal_len", "drenazh_pvh_len",
+                              "drenazh_mp_len", "fasad_type", "traversa_nofasad", "kronshtein_type"}
+        if (not isinstance(confirmed_parameters, dict)
+                or not required <= confirmed_parameters.keys()
+                or not confirmed_parameters.keys() <= allowed):
+            raise ValueError("complete technical parameters required")
+        # No nested arbitrary text objects in trench rows.
+        for key in ("shtroby", "shtroby_drenazh"):
+            rows = confirmed_parameters[key]
+            if (not isinstance(rows, list) or len(rows) > 2
+                    or any(not isinstance(row, dict) or set(row) != {"wall", "len"} for row in rows)):
+                raise ValueError("invalid trench rows")
         result = await self.request("POST", "/v1/installation/calculate", json=confirmed_parameters)
         if (result.get("status") != "preliminary" or result.get("currency") != "RUB"
                 or result.get("final_price_confirmed") is not False
@@ -116,7 +133,7 @@ class InstallationClient(ReadService):
         for row in result["items"]:
             if not isinstance(row, dict):
                 raise CommercialUnavailable("invalid installation row")
-            price = rub(row.get("price"))
+            rub(row.get("price"))
             line = rub(row.get("total"))
             rows.append(line)
         if sum(rows, Decimal(0)) != total:
