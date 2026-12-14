@@ -2549,5 +2549,90 @@ class PersistentSalesTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.store.sales_result(self.uuid)["snapshot"]["opt_out_requested"])
 
 
+class CommercialSourcesTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from aiohttp import web
+        from datetime import datetime, timezone
+        from core.commercial_sources import CatalogClient, InstallationClient
+        self.item = {"id": 12, "sku": "AC-12", "source": "WOOCOMMERCE",
+                     "type": "simple", "stock_status": "instock", "purchasable": True,
+                     "currency": "RUB", "price": "25000.00",
+                     "observed_at": datetime.now(timezone.utc).isoformat()}
+        self.installation = {"status": "preliminary", "currency": "RUB",
+                             "final_price_confirmed": False, "tariff_version": "test-version",
+                             "correlation_id": "test-calculation", "total": "12000.00",
+                             "standard_price": "12000.00",
+                             "items": [{"price": "10000.00", "total": "10000.00"},
+                                       {"price": "2000.00", "total": "2000.00"}]}
+        self.requests = []
+        self.params = dict.fromkeys(("ours", "inverter", "power_on_external", "fasad",
+            "dva_etapa", "drenazh_kanalizaciya", "pompa", "dostup_naruzhny",
+            "need_vysota", "kabel_kanal", "vilka", "kronshtein"), False)
+        self.params.update(dict.fromkeys(("steklopak_qty", "kabel_kanal_elements", "otv_kap", "otv_pereg"), 0))
+        self.params.update(model="12", pipe_code="test", trassa_len=3,
+                           shtroby=[], shtroby_drenazh=[], alpinist="нет")
+        async def catalog(request):
+            self.assertEqual(request.headers["Authorization"], "Bearer " + "t"*40)
+            self.requests.append(request.query["q"])
+            return web.json_response({"schema": "mp-catalog-v1", "lookup": "exact_sku",
+                                      "complete": False, "records": [self.item]})
+        async def calculate(request):
+            self.requests.append(await request.json())
+            return web.json_response(self.installation)
+        app = web.Application()
+        app.router.add_get("/wp-json/mp-ai/v1/catalog/search", catalog)
+        app.router.add_post("/v1/installation/calculate", calculate)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+        self.catalog = CatalogClient(url, "t"*40)
+        self.calculator = InstallationClient(url, "t"*40)
+
+    async def test_exact_fresh_price_and_scripted_voice_path(self):
+        from core.sales_dialogue import QualificationDialogue
+        dialogue = QualificationDialogue(catalog=self.catalog)
+        dialogue.greeting_played()
+        dialogue.decide("Да")
+        dialogue.on_response_played()
+        answer = "".join([x.text async for x in dialogue.generate("Цена модели AC-12?")])
+        self.assertIn("25000 рублей", answer)
+        self.assertIn("Монтаж рассчитывается отдельно", answer)
+        self.assertEqual(self.requests, ["AC-12"])
+        self.assertTrue(dialogue.snapshot()["catalog_price_observed"])
+        self.assertFalse(dialogue.snapshot()["price_confirmed"])
+
+    async def test_unavailable_or_stale_catalog_never_produces_price(self):
+        from core.commercial_sources import CommercialUnavailable
+        self.item["observed_at"] = "2020-01-01T00:00:00+00:00"
+        with self.assertRaises(CommercialUnavailable):
+            await self.catalog.price_by_sku("AC-12")
+        from datetime import datetime, timezone
+        self.item["observed_at"] = datetime.now(timezone.utc).isoformat()
+        self.item["purchasable"] = False
+        with self.assertRaises(CommercialUnavailable):
+            await self.catalog.price_by_sku("AC-12")
+        with self.assertRaises(CommercialUnavailable):
+            await self.catalog.price_by_sku("customer phone 123")
+
+    async def test_installation_complete_input_and_reconciled_rows(self):
+        from core.commercial_sources import CommercialUnavailable
+        result = await self.calculator.calculate(self.params)
+        self.assertEqual(result["total"], "12000.00")
+        self.assertEqual(result["tariff_version"], "test-version")
+        self.assertEqual(self.requests, [self.params])
+        self.installation["total"] = "11000.00"
+        with self.assertRaisesRegex(CommercialUnavailable, "reconcile"):
+            await self.calculator.calculate(self.params)
+
+    async def test_partial_or_extra_installation_input_not_sent(self):
+        for bad in ({"model": "12"}, {**self.params, "price": "1.00"}):
+            with self.assertRaises(ValueError):
+                await self.calculator.calculate(bad)
+        self.assertEqual(self.requests, [])
+
+
 if __name__ == "__main__":
     unittest.main()
