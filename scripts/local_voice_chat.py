@@ -12,20 +12,34 @@ from pathlib import Path
 import time
 
 from core.ollama_streaming import OllamaStreamingLLM
-from core.pcm_resampler import PCM24To8, TelephoneTTS
+from core.pcm_resampler import TelephoneTTS
+from core.streaming_contracts import SpokenDelta
 from core.qwen_omni_tts import QwenOmniStreamingTTS
 from core.tone_streaming import ToneStreamingSTT
 from core.voice_usage import UsageLedger
 
 
+def device_resampler(in_rate, out_rate):
+    if in_rate == out_rate:
+        return None
+    import soxr
+    return soxr.ResampleStream(in_rate, out_rate, 1, dtype="int16", quality="MQ")
+
+
+def convert_pcm(converter, raw, *, last=False):
+    if converter is None:
+        return raw
+    import numpy as np
+    samples = np.frombuffer(raw, dtype="<i2").astype(np.int16, copy=False)
+    return converter.resample_chunk(samples, last=last).astype("<i2", copy=False).tobytes()
+
+
 async def microphone(sd, args, metrics):
     import numpy as np
-    # 20 ms frames, native 24 kHz to avoid requiring 8 kHz hardware.
-    converter = PCM24To8() if args.mic_rate == 24000 else None
+    converter = device_resampler(args.mic_rate, 8000)
     frame = args.mic_rate // 50
     silent_frames = 0
     heard = False
-    count = 0
     print("Говорите. Окончание фразы определяется по паузе.", flush=True)
     with sd.RawInputStream(samplerate=args.mic_rate, channels=1, dtype="int16",
                            blocksize=frame, device=args.input_device) as mic:
@@ -34,28 +48,27 @@ async def microphone(sd, args, metrics):
             if overflow:
                 raise RuntimeError("microphone input overflow; STT too slow or device busy")
             raw = bytes(data)
-            pcm = converter.feed(raw) if converter else raw
-            samples = np.frombuffer(pcm, dtype="<i2").astype(np.float64)
+            samples = np.frombuffer(raw, dtype="<i2").astype(np.float64)
             rms = float(np.sqrt(np.mean(samples**2))) / 32768
             db = 20 * np.log10(max(rms, 1e-8))
             now = time.monotonic()
-            count += 1
             if db >= args.speech_db:
                 heard = True
                 silent_frames = 0
                 metrics["last_voice_at"] = now
             elif heard:
                 silent_frames += 1
-            # Forward leading silence and the full tail, not just voiced frames.
-            yield pcm
-            if heard and silent_frames >= args.pause_ms // 20:
+            last = (i + 1 == args.max_speech_s * 50 or
+                    (heard and silent_frames >= args.pause_ms // 20) or
+                    (not heard and i + 1 >= 250))
+            if last:
+                metrics["capture_end_at"] = now
+                metrics["heard"] = heard
+            pcm = convert_pcm(converter, raw, last=last)
+            if pcm:
+                yield pcm
+            if last:
                 break
-            if not heard and count >= 250:
-                break
-    if converter:
-        converter.finish()
-    metrics["capture_end_at"] = time.monotonic()
-    metrics["heard"] = heard
 
 
 async def respond(sd, args, llm, tts, transcript, metrics):
@@ -85,12 +98,27 @@ async def respond(sd, args, llm, tts, transcript, metrics):
             yield item
 
     rate = tts.output_format.sample_rate
+    out_rate = args.output_rate
+    converter = device_resampler(rate, out_rate)
     received = 0
-    # Use device-native blocking writes in a worker. For the phone-quality
-    # comparison, 8 kHz PCM is resampled by the audio device if supported.
-    speaker = sd.RawOutputStream(samplerate=rate, channels=1, dtype="int16",
-                                 blocksize=rate // 50, device=args.output_device)
-    speaker.start()
+    speaker = sd.RawOutputStream(samplerate=out_rate, channels=1, dtype="int16",
+                                 blocksize=out_rate // 50, device=args.output_device)
+    started = False
+
+    async def write(data):
+        nonlocal started
+        if not data:
+            return
+        if not started:
+            speaker.start()
+            started = True
+        for offset in range(0, len(data), out_rate // 25):
+            # One frame = 20 ms, even on a 44.1 kHz device.
+            underrun = await asyncio.to_thread(speaker.write, data[offset:offset+out_rate//25])
+            metrics.setdefault("first_device_write_at", time.monotonic())
+            if underrun:
+                metrics["output_underflows"] = metrics.get("output_underflows", 0) + 1
+
     try:
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(produce())
@@ -104,12 +132,9 @@ async def respond(sd, args, llm, tts, transcript, metrics):
                     if received > rate * 2 * 60:
                         raise ValueError("audio output exceeds lab limit")
                     metrics.setdefault("first_pcm_at", time.monotonic())
-                    for offset in range(0, len(pcm), rate // 25):
-                        underrun = await asyncio.to_thread(speaker.write, pcm[offset:offset+rate//25])
-                        metrics.setdefault("first_device_write_at", time.monotonic())
-                        if underrun:
-                            metrics["output_underflows"] = metrics.get("output_underflows", 0) + 1
-        if not received:
+                    await write(convert_pcm(converter, pcm))
+            await write(convert_pcm(converter, b"", last=True))
+        if not received or not started:
             raise ValueError("no response PCM")
         await asyncio.to_thread(speaker.stop)
     finally:
@@ -137,14 +162,34 @@ def report(metrics):
 
 async def run(args):
     import sounddevice as sd
+    # Use the hardware's supported default rates, with explicit streaming
+    # conversion at the audio-device boundary.
+    args.output_rate = int(args.output_rate or sd.query_devices(args.output_device, "output")["default_samplerate"])
+    if not 8000 <= args.output_rate <= 192000 or args.output_rate % 50:
+        raise ValueError("unsupported output sample rate")
+    sd.check_output_settings(device=args.output_device, channels=1, dtype="int16", samplerate=args.output_rate)
+    if args.say:
+        # Isolate voice quality and TTS latency from recognition and LLM.
+        usage = UsageLedger()
+        native = QwenOmniStreamingTTS(args.tts_model, args.voice, base_url=args.tts_url, usage=usage)
+        tts = TelephoneTTS(native) if args.phone_quality else native
+        class FixedText:
+            async def generate(self, transcript):
+                yield SpokenDelta(transcript)
+        metrics = {"stt_end_at": time.monotonic()}
+        async with asyncio.timeout(90):
+            await respond(sd, args, FixedText(), tts, args.say, metrics)
+        print(json.dumps({"latency": report(metrics), "usage": usage.snapshot()}, ensure_ascii=False, indent=2))
+        return
     from tone.pipeline import StreamingCTCPipeline
     directory = Path(args.tone_dir)
     for name in ("model.onnx", "kenlm.bin"):
         if not (directory / name).is_file():
             raise ValueError("missing T-one artifact: " + name)
+    args.mic_rate = int(args.mic_rate or sd.query_devices(args.input_device, "input")["default_samplerate"])
+    if not 8000 <= args.mic_rate <= 192000 or args.mic_rate % 50:
+        raise ValueError("unsupported microphone sample rate")
     sd.check_input_settings(device=args.input_device, channels=1, dtype="int16", samplerate=args.mic_rate)
-    sd.check_output_settings(device=args.output_device, channels=1, dtype="int16",
-                             samplerate=8000 if args.phone_quality else 24000)
     print("Загрузка T-one...", flush=True)
     pipeline = await asyncio.to_thread(StreamingCTCPipeline.from_local, directory)
     history = []
@@ -160,8 +205,8 @@ async def run(args):
             "Ты тестовый голосовой менеджер Про Климат. Говори по-русски кратко, естественно, "
             "один вопрос за раз. Узнай площадь, задачу, город и удобное время. "
             "Не выдумывай цены, наличие или скидки. Не обещай заказ или звонок. "
-            "Контекст предыдущих реплик передан только как диалог.", usage=usage)
-        native = QwenOmniStreamingTTS(args.tts_model, args.voice, usage=usage)
+            "Контекст предыдущих реплик передан только как диалог.", base_url=args.ollama_url, usage=usage)
+        native = QwenOmniStreamingTTS(args.tts_model, args.voice, base_url=args.tts_url, usage=usage)
         tts = TelephoneTTS(native) if args.phone_quality else native
         parts = []
         # Failure ends the process: do not reuse a quarantined native pipeline.
@@ -195,7 +240,11 @@ def main():
     parser.add_argument("--voice", default="vivian")
     parser.add_argument("--input-device", type=int)
     parser.add_argument("--output-device", type=int)
-    parser.add_argument("--mic-rate", type=int, choices=[8000, 24000], default=24000)
+    parser.add_argument("--mic-rate", type=int, help="override microphone default rate")
+    parser.add_argument("--output-rate", type=int, help="override speaker default rate")
+    parser.add_argument("--ollama-url", default="http://127.0.0.1:11434")
+    parser.add_argument("--tts-url", default="http://127.0.0.1:8091")
+    parser.add_argument("--say", help="play text through TTS without STT or LLM")
     parser.add_argument("--phone-quality", action="store_true")
     parser.add_argument("--pause-ms", type=int, default=600)
     parser.add_argument("--speech-db", type=float, default=-38)
@@ -205,8 +254,10 @@ def main():
         import sounddevice as sd
         print(sd.query_devices())
         return
-    if not all((args.tone_dir, args.llm_model, args.tts_model)):
-        parser.error("--tone-dir, --llm-model and --tts-model are required")
+    if not args.tts_model or (not args.say and not all((args.tone_dir, args.llm_model))):
+        parser.error("--tts-model required; conversation also needs --tone-dir and --llm-model")
+    if args.say and len(args.say) > 4000:
+        parser.error("--say text exceeds lab limit")
     if not 200 <= args.pause_ms <= 2000 or not -70 <= args.speech_db <= -10 or not 1 <= args.max_speech_s <= 30:
         parser.error("invalid VAD settings")
     try:
