@@ -397,5 +397,116 @@ class CircuitProtectionTests(unittest.TestCase):
         self.assertEqual(item.status, QueueItemStatus.FAILED)
 
 
+class LatencyDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_percentiles_nearest_rank(self):
+        from core.latency_metrics import LatencySamples
+        samples = LatencySamples()
+        for value in range(1, 101):
+            samples.add(value)
+        self.assertEqual(samples.summary(), {
+            "count": 100, "sample_count": 100, "p50_ms": 50,
+            "p95_ms": 95, "p99_ms": 99, "max_ms": 100,
+        })
+
+    async def test_empty_percentiles(self):
+        from core.latency_metrics import LatencySamples
+        summary = LatencySamples().summary()
+        self.assertEqual(summary["count"], 0)
+        self.assertIsNone(summary["p95_ms"])
+
+    async def test_bounded_samples(self):
+        from core.latency_metrics import LatencySamples
+        samples = LatencySamples(3)
+        for value in [100, 1, 2, 3]:
+            samples.add(value)
+        self.assertEqual(samples.summary()["count"], 4)
+        self.assertEqual(samples.summary()["sample_count"], 3)
+        self.assertEqual(samples.summary()["max_ms"], 3)
+
+    async def test_reject_invalid_latencies(self):
+        from core.latency_metrics import LatencySamples
+        samples = LatencySamples()
+        for value in [float("inf"), float("nan"), -1]:
+            with self.assertRaises(ValueError):
+                samples.add(value)
+        self.assertEqual(samples.count, 0)
+
+    async def test_provider_text_and_audio_are_separate(self):
+        client = YandexRealtimeClient()
+        client.state.session_started_monotonic = 100
+        with patch("core.realtime_client.time.monotonic", return_value=100.25):
+            await client._handle_text_message(json.dumps({"type": "response.text", "data": {"text": "test"}}))
+        self.assertAlmostEqual(client.state.first_text_ms, 250)
+        self.assertIsNone(client.state.ttfa_ms)
+        with patch("core.realtime_client.time.monotonic", return_value=100.75):
+            await client._handle_binary_message(b"ab")
+        self.assertAlmostEqual(client.state.ttfa_ms, 750)
+
+    async def test_speech_end_counts_one_audio_event(self):
+        client = YandexRealtimeClient()
+        with patch("core.realtime_client.time.monotonic", return_value=100):
+            await client._handle_text_message('{"type":"speech.end"}')
+        with patch("core.realtime_client.time.monotonic", return_value=100.5):
+            await client._handle_binary_message(b"ab")
+            await client._handle_binary_message(b"cd")
+        summary = client.metrics_summary()["speech_end_to_next_provider_audio"]
+        self.assertEqual(summary["count"], 1)
+        self.assertAlmostEqual(summary["p95_ms"], 500)
+
+    async def test_empty_pcm_does_not_record_first_audio(self):
+        client = YandexRealtimeClient()
+        await client._handle_binary_message(b"")
+        self.assertIsNone(client.state.first_audio_sent_at)
+        self.assertEqual(client.state.audio_chunks_received, 0)
+
+    async def test_report_survives_disconnect(self):
+        client = YandexRealtimeClient()
+        sink = AsyncMock()
+        player = AudioPlayback(sink)
+        client._playback = player
+        player.start()
+        player.submit(b"ab")
+        await asyncio.wait_for(player.queue.join(), 1)
+        await client.disconnect()
+        summary = client.metrics_summary()["playback"]
+        self.assertEqual(summary["completed_frame_bytes"], 2)
+        self.assertEqual(summary["queue_wait"]["count"], 1)
+        self.assertEqual(summary["sink_duration"]["count"], 1)
+        self.assertIsNone(client._playback)
+        await client.disconnect()
+        self.assertEqual(client.metrics_summary()["playback"], summary)
+
+    async def test_batched_pcm_load_preserves_order(self):
+        received = []
+        async def sink(pcm):
+            received.append(int.from_bytes(pcm, "little"))
+        player = AudioPlayback(sink, max_bytes=64000)
+        player.start()
+        try:
+            for start in range(0, 10000, 100):
+                for i in range(start, start + 100):
+                    player.submit(i.to_bytes(4, "little"))
+                await asyncio.wait_for(player.queue.join(), 2)
+            self.assertEqual(received, list(range(10000)))
+            self.assertEqual(player.pending_bytes, 0)
+            self.assertEqual(player.delivered_bytes, 40000)
+            self.assertEqual(player.overflows, 0)
+            self.assertFalse(player.failed)
+            self.assertEqual(player.queue_wait.summary()["count"], 10000)
+            self.assertEqual(player.queue_wait.summary()["sample_count"], 4096)
+        finally:
+            await player.close()
+
+    async def test_cleanup_keeps_provider_diagnostics(self):
+        call = CallHandler(CallConfig(record=False))
+        client = YandexRealtimeClient()
+        client.state.ttfa_ms = 250
+        call._realtime = client
+        await call._cleanup()
+        self.assertEqual(call.metrics.ttfa_ms, 250)
+        self.assertEqual(call.metrics.diagnostics["first_provider_audio_ms"], 250)
+        self.assertIsNone(call._realtime)
+
+
 if __name__ == "__main__":
     unittest.main()
