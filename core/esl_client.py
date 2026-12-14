@@ -229,10 +229,12 @@ class ESLClient:
         self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_CALLS)
         self._reader_task: Optional[asyncio.Task] = None
         self._event_tasks: set[asyncio.Task] = set()
+        self._max_event_tasks = 128
+        self._event_overflows = 0
         self._running = False
 
         # Single queue for command replies
-        self._reply_queue: asyncio.Queue[ESLMessage] = asyncio.Queue()
+        self._reply_queue: asyncio.Queue[ESLMessage] = asyncio.Queue(maxsize=1)
 
         # Pending bgapi futures
         self._bgapi_futures: dict[str, asyncio.Future] = {}
@@ -282,7 +284,7 @@ class ESLClient:
             logger.info("ESL connected to %s:%s", ESL_HOST, ESL_PORT)
 
             # A fresh authenticated socket has its own reply queue.
-            self._reply_queue = asyncio.Queue()
+            self._reply_queue = asyncio.Queue(maxsize=1)
             self._command_channel_valid = True
             # Start the single reader task
             self._running = True
@@ -341,7 +343,7 @@ class ESLClient:
                 if not msg:
                     # Connection lost
                     logger.warning("ESL: Connection lost")
-                    self._connected = False
+                    self._invalidate_command_channel()
                     break
 
                 content_type = msg.content_type
@@ -350,30 +352,39 @@ class ESLClient:
                     # This is an event — dispatch to handlers
                     # Event callbacks may issue ESL commands or span an entire call.
                     # Never await them in the sole socket reader.
+                    if len(self._event_tasks) >= self._max_event_tasks:
+                        self._event_overflows += 1
+                        logger.error("ESL event capacity exceeded; disconnecting instead of dropping events silently")
+                        self._invalidate_command_channel()
+                        break
                     task = asyncio.create_task(self._dispatch_event(msg))
                     self._event_tasks.add(task)
                     task.add_done_callback(self._event_done)
 
-                elif content_type in ("command/reply", "api/response",
-                                       "text/event-json"):
-                    # This is a reply to a command — put in reply queue
-                    await self._reply_queue.put(msg)
+                elif content_type in ("command/reply", "api/response"):
+                    # Never block the sole reader on an unsolicited reply.
+                    if self._reply_queue.full():
+                        logger.error("ESL reply queue overflow")
+                        self._invalidate_command_channel()
+                        break
+                    self._reply_queue.put_nowait(msg)
 
                 elif content_type == "text/disconnect-notice":
                     logger.warning("ESL: Disconnect notice received")
-                    self._connected = False
+                    self._invalidate_command_channel()
                     break
 
                 else:
-                    # Unknown message type — still put in reply queue
-                    # in case someone is waiting
-                    await self._reply_queue.put(msg)
+                    logger.error("Unexpected ESL message type")
+                    self._invalidate_command_channel()
+                    break
 
             except asyncio.CancelledError:
                 break
             except Exception:
                 logger.exception("Error in ESL reader loop")
-                await asyncio.sleep(0.5)
+                self._invalidate_command_channel()
+                break
 
         logger.info("ESL reader loop exited")
 
