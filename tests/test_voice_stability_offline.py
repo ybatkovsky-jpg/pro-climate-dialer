@@ -1697,5 +1697,94 @@ class ProviderSelectorTests(unittest.TestCase):
             self.selector.mark_failure("call2")
 
 
+class DurableProviderSelectorTests(unittest.TestCase):
+    def setUp(self):
+        from pathlib import Path
+        from core.provider_state_store import ProviderStateStore
+        from core.provider_selector import VoiceProfile, Readiness
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "voice-state.db"
+        self.store = ProviderStateStore(self.path)
+        self.store.initialize()
+        self.profiles = [VoiceProfile("local", "rev1", True), VoiceProfile("yandex", "rev2", True)]
+        self.readiness = [Readiness(p.profile_id, p.revision, 95.0, True, True, True, True, True)
+                          for p in self.profiles]
+
+    def selector(self, profiles=None):
+        from core.provider_selector import ProviderSelector
+        from core.provider_state_store import ProviderStateStore
+        return ProviderSelector(profiles or self.profiles, clock=lambda: 100.0,
+                                store=ProviderStateStore(self.path))
+
+    def test_restart_retains_unresolved_reservation(self):
+        self.selector().reserve("session1", self.readiness)
+        with self.assertRaisesRegex(RuntimeError, "not reconciled"):
+            self.selector().reserve("session2", self.readiness)
+        self.selector().release("session1", terminal_confirmed=True)
+        self.assertEqual(self.selector().reserve("session2", self.readiness).profile_id, "local")
+
+    def test_restart_retains_quarantine(self):
+        first = self.selector()
+        first.reserve("session1", self.readiness)
+        first.mark_failure("session1")
+        first.release("session1", terminal_confirmed=True)
+        second = self.selector()
+        self.assertEqual(second.reserve("session2", self.readiness).profile_id, "yandex")
+        second.release("session2", terminal_confirmed=True)
+        second.clear_quarantine("local", operator_confirmed=True)
+        self.assertEqual(self.selector().reserve("session3", self.readiness).profile_id, "local")
+
+    def test_reinitialization_never_resets_reservation(self):
+        self.selector().reserve("session1", self.readiness)
+        self.store.initialize()
+        with self.assertRaisesRegex(RuntimeError, "not reconciled"):
+            self.selector().reserve("session2", self.readiness)
+
+    def test_changed_profile_list_does_not_forget_old_session(self):
+        self.selector().reserve("session1", self.readiness)
+        changed = self.selector(self.profiles[1:])
+        with self.assertRaisesRegex(RuntimeError, "not reconciled"):
+            changed.reserve("session2", self.readiness)
+        changed.release("session1", terminal_confirmed=True)
+        self.assertEqual(changed.reserve("session2", self.readiness).profile_id, "yandex")
+
+    def test_concurrent_selectors_only_one_wins(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(8)
+        def attempt(i):
+            selector = self.selector()
+            barrier.wait(timeout=3)
+            try:
+                selector.reserve(f"session{i}", self.readiness)
+                return i
+            except RuntimeError as exc:
+                if "not reconciled" not in str(exc):
+                    raise
+                return None
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            winners = [i for i in executor.map(attempt, range(8)) if i is not None]
+        self.assertEqual(len(winners), 1)
+        with self.store.transaction() as state:
+            self.assertEqual(state.active[0], f"session{winners[0]}")
+
+    def test_missing_database_does_not_create_new_state(self):
+        import sqlite3
+        self.path.unlink()
+        with self.assertRaises(sqlite3.OperationalError):
+            self.selector().reserve("session1", self.readiness)
+        self.assertFalse(self.path.exists())
+
+    def test_rollback_does_not_release_session(self):
+        self.selector().reserve("session1", self.readiness)
+        with self.assertRaises(ValueError):
+            with self.store.transaction() as state:
+                state.active = None
+                raise ValueError("forced rollback")
+        with self.assertRaisesRegex(RuntimeError, "not reconciled"):
+            self.selector().reserve("session2", self.readiness)
+
+
 if __name__ == "__main__":
     unittest.main()
