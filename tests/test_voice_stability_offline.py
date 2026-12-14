@@ -2185,5 +2185,134 @@ class LegacyCallSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state.active, reserved)
 
 
+class FreeSwitchMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import aiohttp
+        from uuid import uuid4
+        from core.freeswitch_media import MediaBridge
+        self.commands = []
+        self.http = aiohttp.ClientSession()
+        self.bridge = None
+        self.peer = None
+        owner = self
+        class ESL:
+            async def api(self, cmd):
+                owner.commands.append(cmd)
+                if " start ws://" in cmd:
+                    url = cmd.split()[3]
+                    owner.peer = await owner.http.ws_connect(url, headers={
+                        "Authorization": "Bearer " + owner.bridge.token})
+                return "+OK"
+        self.bridge = MediaBridge(ESL(), str(uuid4()), timeout_s=.5, max_in_frames=4)
+        self.addAsyncCleanup(self.cleanup_bridge)
+        await self.bridge.listen()
+        await self.bridge.start()
+
+    async def cleanup_bridge(self):
+        if self.peer:
+            await self.peer.close()
+        if self.bridge:
+            await self.bridge.close()
+        await self.http.close()
+
+    async def test_real_duplex_websocket_pcm_and_flush(self):
+        from aiohttp import WSMsgType
+        raw = bytes((7, 0)) * 160
+        await self.peer.send_bytes(raw[:80])
+        await self.peer.send_bytes(raw[80:])
+        self.assertEqual(await self.bridge.receive(), raw)
+        await self.bridge.write(raw)
+        message = await self.peer.receive(timeout=1)
+        self.assertEqual(message.type, WSMsgType.BINARY)
+        self.assertEqual(message.data, raw)
+        await self.bridge.flush()
+        self.assertIn(f"uuid_audio_stream {self.bridge.uuid} break", self.commands)
+        await self.peer.send_bytes(raw)
+        self.assertEqual(await self.bridge.receive(), raw)
+
+    async def test_duplicate_or_unauthorized_peer_rejected(self):
+        import aiohttp
+        url = f"http://127.0.0.1:{self.bridge.port}/media/{self.bridge.uuid}"
+        for headers in ({}, {"Authorization": "Bearer " + self.bridge.token}):
+            with self.assertRaises(aiohttp.WSServerHandshakeError) as error:
+                await self.http.ws_connect(url, headers=headers)
+            self.assertEqual(error.exception.status, 403)
+
+    async def test_input_overflow_invalidates_route(self):
+        await self.peer.send_bytes(bytes(320 * 5))
+        await asyncio.wait_for(self.bridge.closed.wait(), 1)
+        with self.assertRaises(ConnectionError):
+            await self.bridge.receive()
+
+    async def test_terminal_disables_playback_and_does_not_send_break(self):
+        self.bridge.mark_terminal()
+        await self.bridge.flush()
+        self.assertFalse(any(c.endswith(" break") for c in self.commands))
+        with self.assertRaises(ConnectionError):
+            await self.bridge.write(bytes(320))
+
+
+class DuplexConversationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_greeting_and_caller_turn_using_existing_contracts(self):
+        from core.duplex_conversation import duplex_conversation
+        from core.streaming_contracts import TELEPHONY_PCM, Recognition, SpokenDelta
+        reply_finished = asyncio.Event()
+        greeting_finished = asyncio.Event()
+        frames = asyncio.Queue()
+        calls = []
+        class Media:
+            input_format = TELEPHONY_PCM
+            frames_in = frames_out = 0
+            async def receive(self):
+                frame = await frames.get()
+                self.frames_in += 1
+                return frame
+            async def write(self, data):
+                self.frames_out += 1
+            async def flush(self):
+                pass
+        class STT:
+            input_format = TELEPHONY_PCM
+            async def recognize(self, audio):
+                data = [x async for x in audio]
+                calls.append(len(data))
+                yield Recognition("Кондиционер", True)
+        class LLM:
+            async def generate(self, transcript):
+                calls.append(transcript)
+                yield SpokenDelta("Уточните площадь.")
+        class TTS:
+            output_format = TELEPHONY_PCM
+            async def synthesize(self, text):
+                spoken = "".join([x async for x in text])
+                yield bytes(320)
+                if "Добрый день" in spoken:
+                    greeting_finished.set()
+                else:
+                    reply_finished.set()
+        media = Media()
+        task = asyncio.create_task(duplex_conversation(
+            media, STT(), LLM(), TTS(), max_turns=1, pause_frames=5))
+        try:
+            await asyncio.wait_for(greeting_finished.wait(), 1)
+            await asyncio.sleep(.01)
+            voiced = bytes((0, 40)) * 160
+            for _ in range(10):
+                await frames.put(voiced)
+            for _ in range(6):
+                await frames.put(bytes(320))
+            await asyncio.wait_for(reply_finished.wait(), 1)
+            await asyncio.sleep(.01)
+            await frames.put(bytes(320))
+            result = await asyncio.wait_for(task, 1)
+            self.assertEqual(result["turns"], 1)
+            self.assertIn("Кондиционер", calls)
+            self.assertEqual(media.frames_out, 2)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
 if __name__ == "__main__":
     unittest.main()
