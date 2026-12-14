@@ -309,15 +309,16 @@ class YandexRealtimeClient:
 
         Audio must be: PCM 16-bit LE, 8000 Hz, mono.
         """
-        if not self._state.is_connected or not self._ws:
-            return
+        if not self._state.is_connected or not self._ws or self._ws.closed:
+            raise ConnectionError("audio transport unavailable")
 
         try:
-            await self._ws.send_bytes(pcm_data)
+            await asyncio.wait_for(self._ws.send_bytes(pcm_data), timeout=2.0)
             self._state.audio_chunks_sent += 1
         except Exception as e:
-            logger.error("Error sending audio: %s", e)
+            logger.error("Audio send failed: %s", type(e).__name__)
             self._state.is_connected = False
+            raise ConnectionError("audio send failed") from e
 
     async def send_text(self, text: str):
         """Send text message to Yandex (for injecting context / scenario updates)."""
