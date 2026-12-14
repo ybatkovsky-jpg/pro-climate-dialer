@@ -14,6 +14,7 @@ from uuid import UUID
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from .voice_budget import VoiceBudget, amount
 
 
 @dataclass
@@ -84,6 +85,13 @@ class ProviderStateStore:
                     updated_at INTEGER NOT NULL
                 )
             """)
+
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS staging_budget_terminal (
+                    session_id TEXT PRIMARY KEY
+                )
+            """)
+        VoiceBudget(self.path).initialize()
 
     @staticmethod
     def normalize_phone(phone):
@@ -241,7 +249,7 @@ class ProviderStateStore:
                 raise RuntimeError("no matching unresolved delivery")
 
     @contextmanager
-    def transaction(self, *, contact_phone=None):
+    def transaction(self, *, contact_phone=None, budget_hold=None, terminal_confirmed=False):
         uri = self.path.as_uri() + "?mode=rw"
         with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db, db:
             db.execute("PRAGMA synchronous=FULL")
@@ -256,8 +264,17 @@ class ProviderStateStore:
             blocked = {row[0] for row in db.execute("SELECT profile_id FROM voice_quarantine")}
             state = SelectionState(active=active, blocked=blocked.copy())
             yield state
+            if budget_hold is not None:
+                if active is not None or state.active is None or contact_phone is None:
+                    raise RuntimeError("budget hold requires a new owned call")
+                period, tariff_revision, ceiling = budget_hold
+                if amount(ceiling) <= 0:
+                    raise ValueError("positive approved call estimate required")
+                VoiceBudget.reserve_in_transaction(db, state.active[0], period, tariff_revision, ceiling)
             if state.active != active:
                 if active is not None and state.active is None:
+                    if terminal_confirmed:
+                        db.execute("INSERT OR IGNORE INTO staging_budget_terminal SELECT session_id FROM voice_budget_call WHERE session_id=?", (active[0],))
                     db.execute("UPDATE staging_sales_result SET terminal_confirmed=1 WHERE session_uuid=?", (active[0],))
                 db.execute("DELETE FROM voice_reservation WHERE id=1")
                 if state.active is not None:
