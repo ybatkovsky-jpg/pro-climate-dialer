@@ -13,7 +13,7 @@ REVISION = "isolated-staging-v1"
 
 
 async def run_one_call(esl, store, phone, caller_id, gateway, handler_factory,
-                       *, timeout_s=180):
+                       *, timeout_s=180, profile_id=PROFILE, revision=REVISION):
     if not isinstance(phone, str) or not re.fullmatch(r"\+?[0-9]{10,15}", phone):
         raise ValueError("explicit test telephone number required")
     if not re.fullmatch(r"\+?[0-9]{10,15}", caller_id) or not re.fullmatch(r"[A-Za-z0-9_-]+", gateway):
@@ -21,15 +21,17 @@ async def run_one_call(esl, store, phone, caller_id, gateway, handler_factory,
     if not 0 < timeout_s <= 300:
         raise ValueError("invalid call deadline")
 
+    if not isinstance(profile_id, str) or not profile_id or not isinstance(revision, str) or not revision:
+        raise ValueError("profile identity required")
     session_uuid = str(uuid4())
-    reservation = (session_uuid, PROFILE, REVISION)
+    reservation = (session_uuid, profile_id, revision)
     # Reserve durably before any originate command. Keep database operations
     # outside the event loop; no concurrent call can claim this slot.
     def reserve():
         with store.transaction() as state:
             if state.active is not None:
                 raise RuntimeError("unreconciled call reservation")
-            if PROFILE in state.blocked:
+            if profile_id in state.blocked:
                 raise RuntimeError("legacy profile quarantined")
             state.active = reservation
 
@@ -97,7 +99,7 @@ async def run_one_call(esl, store, phone, caller_id, gateway, handler_factory,
     finally:
         # Never free the durable slot here: cancellation is not a terminal event.
         # Close task resources without issuing a new originate.
-        if handler is not None:
+        if terminal and handler is not None:
             handler.mark_ended()
         if task is not None and not task.done():
             if not cancelled_for_terminal:
