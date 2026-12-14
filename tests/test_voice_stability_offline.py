@@ -1004,5 +1004,129 @@ class LegacyMediaTests(unittest.IsolatedAsyncioTestCase):
         compile(path.read_text(encoding="utf-8"), str(path), "exec")
 
 
+class StreamingTurnTests(unittest.IsolatedAsyncioTestCase):
+    async def test_first_audio_precedes_generation_completion(self):
+        from core.streaming_contracts import TELEPHONY_PCM, SpokenDelta
+        from core.streaming_turn import stream_turn
+        first_audio = asyncio.Event()
+        completed = asyncio.Event()
+        class LLM:
+            async def generate(self, transcript):
+                yield SpokenDelta("Первый")
+                await asyncio.wait_for(first_audio.wait(), 1)
+                yield SpokenDelta(" ответ.")
+                completed.set()
+        class TTS:
+            output_format = TELEPHONY_PCM
+            async def synthesize(self, text):
+                async for delta in text:
+                    yield b"\\x01\\x00" * 160
+        writes = []
+        class Sink:
+            input_format = TELEPHONY_PCM
+            flush = AsyncMock()
+            async def write(self, pcm):
+                if not writes:
+                    assert not completed.is_set()
+                    first_audio.set()
+                writes.append(pcm)
+        sink = Sink()
+        await asyncio.wait_for(stream_turn(LLM(), TTS(), sink, "вопрос"), 2)
+        self.assertEqual(len(writes), 2)
+        self.assertTrue(completed.is_set())
+        sink.flush.assert_not_awaited()
+
+    async def test_split_samples_preserved(self):
+        from core.streaming_contracts import TELEPHONY_PCM, SpokenDelta
+        from core.streaming_turn import stream_turn
+        class LLM:
+            async def generate(self, transcript):
+                yield SpokenDelta("да")
+        class TTS:
+            output_format = TELEPHONY_PCM
+            async def synthesize(self, text):
+                async for _ in text:
+                    for part in (b"a", b"bc", b"def"):
+                        yield part
+        class Sink:
+            input_format = TELEPHONY_PCM
+            write = AsyncMock()
+            flush = AsyncMock()
+        sink = Sink()
+        await stream_turn(LLM(), TTS(), sink, "x")
+        self.assertEqual(b"".join(c.args[0] for c in sink.write.await_args_list), b"abcdef")
+
+    async def test_truncated_sample_flushes(self):
+        from core.streaming_contracts import TELEPHONY_PCM, SpokenDelta
+        from core.streaming_turn import stream_turn
+        class LLM:
+            async def generate(self, transcript):
+                yield SpokenDelta("да")
+        class TTS:
+            output_format = TELEPHONY_PCM
+            async def synthesize(self, text):
+                async for _ in text:
+                    yield b"a"
+        class Sink:
+            input_format = TELEPHONY_PCM
+            write = AsyncMock()
+            flush = AsyncMock()
+        sink = Sink()
+        with self.assertRaisesRegex(ValueError, "truncated PCM"):
+            await stream_turn(LLM(), TTS(), sink, "x")
+        sink.flush.assert_awaited_once()
+        sink.write.assert_not_awaited()
+
+    async def test_cancellation_closes_providers_and_flushes(self):
+        from core.streaming_contracts import TELEPHONY_PCM, SpokenDelta
+        from core.streaming_turn import stream_turn
+        generating_closed = asyncio.Event()
+        synthesizing_closed = asyncio.Event()
+        writing = asyncio.Event()
+        class LLM:
+            async def generate(self, transcript):
+                try:
+                    yield SpokenDelta("да")
+                    await asyncio.Event().wait()
+                finally:
+                    generating_closed.set()
+        class TTS:
+            output_format = TELEPHONY_PCM
+            async def synthesize(self, text):
+                try:
+                    async for _ in text:
+                        yield b"ab"
+                finally:
+                    synthesizing_closed.set()
+        class Sink:
+            input_format = TELEPHONY_PCM
+            flush = AsyncMock()
+            async def write(self, pcm):
+                writing.set()
+                await asyncio.Event().wait()
+        sink = Sink()
+        task = asyncio.create_task(stream_turn(LLM(), TTS(), sink, "x"))
+        await asyncio.wait_for(writing.wait(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(generating_closed.is_set())
+        self.assertTrue(synthesizing_closed.is_set())
+        sink.flush.assert_awaited_once()
+
+    async def test_format_mismatch_rejected(self):
+        from core.streaming_contracts import PCMFormat, TELEPHONY_PCM
+        from core.streaming_turn import stream_turn
+        class TTS:
+            output_format = PCMFormat(sample_rate=24000)
+        class Sink:
+            input_format = TELEPHONY_PCM
+            write = AsyncMock()
+        sink = Sink()
+        with self.assertRaisesRegex(ValueError, "resampling"):
+            await stream_turn(None, TTS(), sink, "x")
+        sink.write.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()
