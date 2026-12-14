@@ -248,6 +248,7 @@ class ESLClient:
         self._connect_timeout_s = 10.0
         self._lifecycle_lock = asyncio.Lock()
         self._reconciliation_guard = lambda: False
+        self._event_scope = None
 
     # ------------------------------------------------------------------
     # Connection lifecycle
@@ -421,11 +422,16 @@ class ESLClient:
         if not task.cancelled() and task.exception() is not None:
             logger.error("ESL event dispatch failed", exc_info=(type(task.exception()), task.exception(), task.exception().__traceback__))
 
+    def set_event_scope(self, predicate):
+        self._event_scope = predicate
+
     async def _dispatch_event(self, msg: ESLMessage):
         """Parse an event message and dispatch to handlers."""
         event_headers = _parse_esl_headers(msg.body)
         event_name = event_headers.get("Event-Name", "UNKNOWN")
         uuid = event_headers.get("Unique-ID", "")
+        if self._event_scope is not None and not self._event_scope(uuid):
+            return
 
         event_data = {
             "event_name": event_name,
@@ -438,6 +444,8 @@ class ESLClient:
         }
 
         if event_name == "CHANNEL_ANSWER":
+            if self._event_scope is not None and uuid in self._active_calls:
+                return
             self._active_calls[uuid] = {
                 "answered_at": time.time(),
                 "caller_id": event_data["caller_id"],

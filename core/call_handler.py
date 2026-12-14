@@ -230,6 +230,8 @@ class CallHandler:
         self._metrics.answered_at = time.time()
 
         await self._set_state(CallState.CONNECTING_YANDEX)
+        if self._remote_terminal or self._cleanup_started:
+            return
         await self._run()
 
     async def _run(self):
@@ -501,11 +503,14 @@ class CallHandler:
         Called when FreeSWITCH sends CHANNEL_HANGUP event.
         This is the external trigger (caller hung up, etc.).
         """
-        logger.info("Call %s: Hangup event received: %s", self._call_id[:8], cause)
-        self._remote_terminal = True
+        if self._remote_terminal:
+            return
         if self._durable_session:
             from middleware import outbound_session
-            outbound_session.transition(self.call_id, "terminal", cause)
+            if not outbound_session.transition(self.call_id, "terminal", cause):
+                return
+        logger.info("Call %s: Hangup event received: %s", self._call_id[:8], cause)
+        self._remote_terminal = True
         if self._state not in (CallState.COMPLETED, CallState.FAILED):
             if not self._metrics.hangup_cause:
                 self._metrics.hangup_cause = cause or "caller_hangup"

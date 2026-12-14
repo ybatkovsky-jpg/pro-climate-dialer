@@ -365,3 +365,131 @@ async def test_a02_terminal_wins_late_answer_and_ack(isolated_repos, api_client,
     await handler._cleanup()
     assert outbound_session.current() is None
     assert len(isolated_repos.calls.get_by_phone("79000000015")) == 1
+
+
+@pytest.mark.asyncio
+async def test_a03_two_concurrent_api_starts_one_originate(isolated_repos, api_client, harness, monkeypatch):
+    import asyncio
+    from middleware import outbound_session
+    from middleware.database import get_connection
+    _, originate = harness
+    monkeypatch.setattr(api, "require_verified_media_route", lambda: None)
+    entered, finish = asyncio.Event(), asyncio.Event()
+    async def ack(**kwargs):
+        entered.set()
+        await finish.wait()
+        return kwargs["session_uuid"]
+    originate.side_effect = ack
+    async def start(phone):
+        return await api_client.post("/api/call/start", headers={"X-API-Key": "offline-test-key"},
+                                     json={"phone": phone})
+    async def rival():
+        await entered.wait()
+        try:
+            return await start("79000000022")
+        finally:
+            finish.set()
+    first, second = await asyncio.wait_for(asyncio.gather(start("79000000021"), rival()), 3)
+    assert (first.status_code, second.status_code) == (200, 409)
+    originate.assert_awaited_once()
+    assert outbound_session.current()["session_uuid"] == first.json()["call_id"]
+    assert outbound_session.current()["phone"] == "79000000021"
+    with get_connection() as db:
+        assert db.execute("SELECT COUNT(*) FROM outbound_session").fetchone()[0] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["database is locked", "disk I/O error"])
+async def test_a03_claim_sqlite_failure_no_originate(isolated_repos, api_client, harness, monkeypatch, reason):
+    import sqlite3
+    from middleware import outbound_session
+    monkeypatch.setattr(api, "require_verified_media_route", lambda: None)
+    def failed(*args, **kwargs):
+        raise sqlite3.OperationalError(reason)
+    monkeypatch.setattr(outbound_session, "claim", failed)
+    result = await api_client.post("/api/call/start", headers={"X-API-Key": "offline-test-key"},
+                                     json={"phone": "79000000023"})
+    assert result.status_code == 503
+    harness[1].assert_not_awaited()
+    assert outbound_session.current() is None
+    assert call_module.get_active_handler() is None
+
+
+@pytest.mark.asyncio
+async def test_a03_event_scope_and_duplicate_delivery(isolated_repos, api_client, harness, crm_transport, monkeypatch):
+    import asyncio
+    from middleware import outbound_session, outbound_events
+    from core.esl_client import ESLClient, ESLMessage
+    client = ESLClient()
+    outbound_events.bind(client)
+    monkeypatch.setattr(api, "require_verified_media_route", lambda: None)
+    phone = "79000000024"
+    deal_id = isolated_repos.deals.create(Deal(phone=phone, bitrix_deal_id="100"))
+    response = await api_client.post("/api/call/start", headers={"X-API-Key": "offline-test-key"},
+                                     json={"phone": phone, "deal_id": deal_id})
+    assert response.status_code == 200
+    handler = call_module.get_active_handler()
+    original = outbound_session.current()
+    run = AsyncMock()
+    monkeypatch.setattr(handler, "_run", run)
+    def event(name, uid, cause="NORMAL_CLEARING"):
+        msg = ESLMessage()
+        msg.body = f"Event-Name: {name}\nUnique-ID: {uid}\nCall-Direction: outbound\nvariable_AI_Call: 1\nCaller-Destination-Number: 79000000999\nvariable_AI_Scenario: other\nHangup-Cause: {cause}"
+        return msg
+    foreign = "00000000-0000-0000-0000-000000000001"
+    before = dict(harness[0].stats)
+    await client._dispatch_event(event("CHANNEL_ANSWER", foreign))
+    await client._dispatch_event(event("CHANNEL_HANGUP", foreign))
+    assert outbound_session.current() == original
+    assert handler.metrics.answered_at == 0
+    assert client.active_call_count == 0
+    assert harness[0].stats == before
+    assert isolated_repos.calls.get_by_phone(phone) == []
+    await asyncio.gather(*(client._dispatch_event(event("CHANNEL_ANSWER", handler.call_id)) for _ in range(2)))
+    run.assert_awaited_once()
+    assert handler.metrics.phone == phone
+    assert handler.metrics.scenario == "cold_call"
+    handler.metrics.outcome = "appointment"
+    await asyncio.gather(*(client._dispatch_event(event("CHANNEL_HANGUP", handler.call_id)) for _ in range(2)))
+    await handler._cleanup()
+    saved = isolated_repos.calls.get_by_call_id(handler.call_id)
+    assert saved.outcome == "appointment"
+    await client._dispatch_event(event("CHANNEL_HANGUP_COMPLETE", handler.call_id, "NETWORK_OUT_OF_ORDER"))
+    await handler._cleanup()
+    assert isolated_repos.calls.get_by_call_id(handler.call_id) == saved
+    assert len(isolated_repos.calls.get_by_phone(phone)) == 1
+    assert outbound_session.current() is None
+    assert len(assert_crm_comment(crm_transport, bitrix_id="100", outcome="appointment")) == 2
+
+
+@pytest.mark.asyncio
+async def test_a03_budget_snapshot_survives_restart_and_rejects_replacement(isolated_repos, api_client, harness, monkeypatch):
+    from middleware import outbound_session
+    from core.voice_budget import VoiceBudget
+    from middleware.database import get_connection
+    budget = VoiceBudget(isolated_repos.path)
+    budget.configure_period("approved", 10000000)
+    monkeypatch.setattr(outbound_session, "configured_budget", lambda: ("approved", "v1", 5000000))
+    monkeypatch.setattr(api, "require_verified_media_route", lambda: None)
+    headers = {"X-API-Key": "offline-test-key"}
+    response = await api_client.post("/api/call/start", headers=headers, json={"phone": "79000000025"})
+    assert response.status_code == 200
+    snapshot = outbound_session.current()
+    assert (snapshot["phone"], snapshot["scenario"], snapshot["reserved_micro"]) == ("79000000025", "cold_call", 5000000)
+    assert snapshot["budget_period"] == "approved" and snapshot["tariff_revision"] == "v1"
+    assert budget.summary("approved")["reserved_micro"] == 5000000
+    outbound_session.transition(snapshot["session_uuid"], "answered")
+    # Process memory disappears; persisted admission remains.
+    call_module.set_active_handler(None)
+    monkeypatch.setattr(outbound_session, "configured_budget", lambda: ("approved", "v2", 9000000))
+    invalid = await api_client.post("/api/call/start", headers=headers,
+                                     json={"phone": "79000000026", "budget": 1})
+    assert invalid.status_code == 422
+    denied = await api_client.post("/api/call/start", headers=headers,
+                                     json={"phone": "79000000026", "scenario": "follow_up"})
+    assert denied.status_code == 409
+    assert outbound_session.current() == dict(snapshot, phase="answered")
+    assert budget.summary("approved")["reserved_micro"] == 5000000
+    harness[1].assert_awaited_once()
+    with get_connection() as db:
+        assert db.execute("SELECT COUNT(*) FROM voice_budget_call").fetchone()[0] == 1

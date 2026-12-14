@@ -47,7 +47,7 @@ def get_connection(db_path: Optional[str] = None):
 class CallRepository:
     """Repository for CallRecord CRUD operations."""
 
-    def create(self, record: CallRecord) -> int:
+    def create(self, record: CallRecord, *, once=False) -> int:
         """Insert a new call record. Returns the auto-generated ID."""
         with get_connection() as conn:
             cursor = conn.execute("""
@@ -57,7 +57,7 @@ class CallRepository:
                     reprompts, intents_json, hangup_cause, recording_path, recording_error,
                     started_at, answered_at, ended_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
+            """ + (" ON CONFLICT(call_id) DO NOTHING" if once else ""), (
                 record.call_id, record.phone, record.scenario,
                 record.deal_id, record.status, record.outcome,
                 record.duration_s, record.ttfa_ms, record.turns,
@@ -67,7 +67,7 @@ class CallRepository:
                 record.answered_at, record.ended_at,
             ))
             conn.commit()
-            return cursor.lastrowid
+            return cursor.lastrowid if cursor.rowcount else 0
 
     def update(self, record: CallRecord):
         """Update an existing call record."""

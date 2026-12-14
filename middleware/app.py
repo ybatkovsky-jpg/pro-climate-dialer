@@ -81,7 +81,8 @@ def create_app() -> FastAPI:
 
         # Connect ESL
         from core.esl_client import esl_client
-        from . import outbound_session
+        from . import outbound_session, outbound_events
+        outbound_events.bind(esl_client)
         esl_client.set_reconciliation_guard(lambda: outbound_session.current() is not None)
         connected = await esl_client.reconnect_idle()
         if not connected:

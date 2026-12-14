@@ -141,7 +141,20 @@ CREATE TABLE IF NOT EXISTS outbound_session (
     session_uuid TEXT NOT NULL UNIQUE,
     phase TEXT NOT NULL CHECK(phase IN ('originating','acknowledged','answered','terminal','unknown')),
     terminal_cause TEXT,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    phone TEXT NOT NULL DEFAULT '',
+    scenario TEXT NOT NULL DEFAULT '',
+    budget_period TEXT,
+    tariff_revision TEXT,
+    reserved_micro INTEGER
+);
+CREATE TABLE IF NOT EXISTS voice_budget_period (
+    period TEXT PRIMARY KEY, limit_micro INTEGER NOT NULL CHECK(limit_micro>=0)
+);
+CREATE TABLE IF NOT EXISTS voice_budget_call (
+    session_id TEXT PRIMARY KEY, period TEXT NOT NULL REFERENCES voice_budget_period(period),
+    tariff_revision TEXT NOT NULL, reserved_micro INTEGER NOT NULL CHECK(reserved_micro>=0),
+    settled_micro INTEGER CHECK(settled_micro>=0)
 );
 CREATE TABLE IF NOT EXISTS outbound_reconciliation_audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -241,6 +254,13 @@ def init_db(db_path: Optional[str] = None):
         for name in ("recording_path", "recording_error"):
             if name not in columns:
                 conn.execute(f"ALTER TABLE calls ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+        slot_columns = {row[1] for row in conn.execute("PRAGMA table_info(outbound_session)")}
+        for name, definition in (
+            ("phone", "TEXT NOT NULL DEFAULT ''"), ("scenario", "TEXT NOT NULL DEFAULT ''"),
+            ("budget_period", "TEXT"), ("tariff_revision", "TEXT"), ("reserved_micro", "INTEGER"),
+        ):
+            if name not in slot_columns:
+                conn.execute(f"ALTER TABLE outbound_session ADD COLUMN {name} {definition}")
         conn.commit()
     except BaseException:
         conn.rollback()

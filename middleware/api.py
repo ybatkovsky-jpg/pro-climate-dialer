@@ -19,13 +19,14 @@ Endpoints:
 """
 
 import asyncio
+import sqlite3
 import json
 import logging
 import time
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict
 
 from .auth import verify_api_key
 from . import outbound_session
@@ -45,6 +46,7 @@ router = APIRouter()
 # Request / Response models
 # ---------------------------------------------------------------------------
 class StartCallRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
     phone: str
     scenario: str = "cold_call"
     deal_id: Optional[int] = None
@@ -120,7 +122,11 @@ async def start_call(req: StartCallRequest, request: Request):
 
     if call_queue.paused:
         raise HTTPException(status_code=503, detail="Outbound calls paused: operator check required")
-    if outbound_session.current() is not None:
+    try:
+        unresolved = outbound_session.current()
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="Outbound session storage unavailable") from None
+    if unresolved is not None:
         raise HTTPException(status_code=409, detail="Unresolved outbound session; reconciliation required")
     # Reserve the slot even while originating (handler may still be IDLE).
     active = get_active_handler()
@@ -160,7 +166,11 @@ async def start_call(req: StartCallRequest, request: Request):
     )
     handler = CallHandler(config)
     try:
-        outbound_session.claim(handler.call_id)
+        budget_hold = outbound_session.configured_budget()
+        outbound_session.claim(handler.call_id, phone=req.phone, scenario=req.scenario, budget_hold=budget_hold)
+    except (sqlite3.Error, ValueError):
+        logger.exception("Outbound claim refused")
+        raise HTTPException(status_code=503, detail="Outbound session storage or configuration unavailable") from None
     except RuntimeError:
         raise HTTPException(status_code=409, detail="Unresolved outbound session; reconciliation required") from None
     handler._durable_session = True
@@ -168,6 +178,7 @@ async def start_call(req: StartCallRequest, request: Request):
 
     # Register completion callback
     async def on_complete(metrics):
+        applied = False
         technical_failure = (metrics.state.value == "failed"
                              or metrics.outcome in ("technical_failure", "error"))
         outcome = "technical_failure" if technical_failure else metrics.outcome
@@ -193,7 +204,9 @@ async def start_call(req: StartCallRequest, request: Request):
                 answered_at=metrics.answered_at,
                 ended_at=metrics.ended_at,
             )
-            call_repo.create(record)
+            applied = bool(call_repo.create(record, once=True))
+            if not applied:
+                return
             outbound_session.release_completed(metrics.call_id)
             deal.last_call_id = metrics.call_id
             deal.last_call_outcome = outcome
@@ -206,6 +219,8 @@ async def start_call(req: StartCallRequest, request: Request):
                     logger.exception("CRM sync failed for call %s", metrics.call_id)
         finally:
             try:
+                if not applied:
+                    return
                 if technical_failure:
                     call_queue.record_technical_failure()
                     call_queue.mark_failed(metrics.phone, reason=metrics.hangup_cause, retry=False)
@@ -226,9 +241,9 @@ async def start_call(req: StartCallRequest, request: Request):
     # Originate call
     try:
         job_id = await esl_client.originate(
-            destination=req.phone,
+            destination=config.phone,
             caller_id=CALLER_ID,
-            variables={"AI_Call": "1", "AI_Scenario": req.scenario},
+            variables={"AI_Call": "1", "AI_Scenario": config.scenario},
             session_uuid=handler.call_id,
         )
     except OriginateRejected as exc:

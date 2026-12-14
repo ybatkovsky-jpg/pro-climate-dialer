@@ -7,6 +7,10 @@ event plus persisted result releases the slot.
 import time
 import asyncio
 import logging
+import os
+import re
+from core.voice_budget import VoiceBudget
+from core.staging_budget_args import budget_rub
 from uuid import UUID
 from .database import get_connection
 
@@ -15,18 +19,43 @@ logger = logging.getLogger(__name__)
 
 def current():
     with get_connection() as db:
-        row = db.execute("SELECT session_uuid,phase,terminal_cause FROM outbound_session WHERE slot=1").fetchone()
+        row = db.execute("SELECT session_uuid,phase,terminal_cause,phone,scenario,budget_period,tariff_revision,reserved_micro FROM outbound_session WHERE slot=1").fetchone()
         return dict(row) if row else None
 
 
-def claim(session_uuid):
+def configured_budget():
+    """Only operator configuration supplies a reservation; API/event input cannot."""
+    period = os.getenv("DIALER_BUDGET_PERIOD")
+    revision = os.getenv("DIALER_TARIFF_REVISION")
+    reserve = os.getenv("DIALER_RESERVE_RUB")
+    if not any((period, revision, reserve)):
+        return None  # Offline legacy path only; production media gate remains closed.
+    if not all((period, revision, reserve)):
+        raise ValueError("incomplete operator budget configuration")
+    micro = budget_rub(reserve)
+    if micro <= 0:
+        raise ValueError("positive budget reserve required")
+    return period, revision, micro
+
+
+def claim(session_uuid, *, phone="", scenario="", budget_hold=None):
     session_uuid = str(UUID(session_uuid))
     with get_connection() as db, db:
         db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT 1 FROM outbound_session WHERE slot=1").fetchone():
             raise RuntimeError("unresolved outbound session")
-        db.execute("INSERT INTO outbound_session VALUES(1,?,'originating',NULL,?)",
-                   (session_uuid, time.time()))
+        if phone or scenario:
+            from core.telephony_contract import number
+            number(phone, "destination")
+            if not isinstance(scenario, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scenario):
+                raise ValueError("invalid scenario")
+        period, revision, ceiling = budget_hold if budget_hold is not None else (None, None, None)
+        if budget_hold is not None:
+            VoiceBudget.reserve_in_transaction(db, session_uuid, period, revision, ceiling)
+        db.execute("""INSERT INTO outbound_session
+            (slot,session_uuid,phase,terminal_cause,updated_at,phone,scenario,budget_period,tariff_revision,reserved_micro)
+            VALUES(1,?,'originating',NULL,?,?,?,?,?,?)""",
+            (session_uuid, time.time(), phone, scenario, period, revision, ceiling))
 
 
 def transition(session_uuid, phase, cause=None):
@@ -80,9 +109,10 @@ def _apply_reconciliation(session_uuid, observed, snapshot):
             # A crash can precede the completion callback. Preserve a minimal
             # failed record, never invent a commercial outcome or overwrite history.
             db.execute("""INSERT INTO calls (call_id,phone,status,outcome,hangup_cause,ended_at)
-                SELECT ?, '', 'failed', 'technical_failure', 'confirmed_absent', ?
-                WHERE NOT EXISTS (SELECT 1 FROM calls WHERE call_id=?)""",
-                (session_uuid, time.time(), session_uuid))
+                SELECT session_uuid,phone,'failed','technical_failure','confirmed_absent',?
+                FROM outbound_session WHERE session_uuid=? AND NOT EXISTS
+                (SELECT 1 FROM calls WHERE call_id=?)""",
+                (time.time(), session_uuid, session_uuid))
             db.execute("DELETE FROM outbound_session WHERE session_uuid=? AND phase='terminal'", (session_uuid,))
             result = _record_reconciliation(db, session_uuid, "released", "confirmed_absent: uuid_exists=false")
         elif observed == "true":
