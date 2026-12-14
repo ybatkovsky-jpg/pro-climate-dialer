@@ -774,5 +774,113 @@ class AudioSendFailureTests(unittest.IsolatedAsyncioTestCase):
         call._realtime.send_audio.assert_not_awaited()
 
 
+class ESLHandshakeAndCapacityTests(unittest.IsolatedAsyncioTestCase):
+    def make_reply(self, content_type, ok=True):
+        reply = ESLMessage()
+        reply.content_type = content_type
+        reply.headers["Reply-Text"] = "+OK" if ok else "-ERR"
+        return reply
+
+    def make_writer(self):
+        from unittest.mock import MagicMock
+        writer = MagicMock()
+        writer.drain = AsyncMock()
+        writer.wait_closed = AsyncMock()
+        return writer
+
+    async def test_auth_failure_closes_socket(self):
+        client = ESLClient()
+        writer = self.make_writer()
+        replies = [self.make_reply("auth/request"), self.make_reply("command/reply", False)]
+        with patch("core.esl_client.asyncio.open_connection", new=AsyncMock(return_value=(object(), writer))), patch("core.esl_client._read_esl_message", new=AsyncMock(side_effect=replies)):
+            self.assertFalse(await client.connect())
+        writer.close.assert_called_once()
+        self.assertFalse(client.is_connected)
+        self.assertFalse(client._command_channel_valid)
+        self.assertIsNone(client._writer)
+
+    async def test_subscription_failure_closes_socket(self):
+        client = ESLClient()
+        writer = self.make_writer()
+        replies = [self.make_reply("auth/request"), self.make_reply("command/reply"), self.make_reply("command/reply", False)]
+        with patch("core.esl_client.asyncio.open_connection", new=AsyncMock(return_value=(object(), writer))), patch("core.esl_client._read_esl_message", new=AsyncMock(side_effect=replies)):
+            self.assertFalse(await client.connect())
+        writer.close.assert_called_once()
+        self.assertFalse(client.is_connected)
+        self.assertIsNone(client._reader_task)
+
+    async def test_handshake_timeout_closes_socket(self):
+        client = ESLClient()
+        client._connect_timeout_s = 0.02
+        writer = self.make_writer()
+        async def blocked(reader):
+            await asyncio.Event().wait()
+        with patch("core.esl_client.asyncio.open_connection", new=AsyncMock(return_value=(object(), writer))), patch("core.esl_client._read_esl_message", side_effect=blocked):
+            self.assertFalse(await asyncio.wait_for(client.connect(), 1))
+        writer.close.assert_called_once()
+        self.assertFalse(client.is_connected)
+
+    async def test_active_call_blocks_reconnection(self):
+        client = ESLClient()
+        client._active_calls["unresolved"] = {}
+        with patch("core.esl_client.asyncio.open_connection", new=AsyncMock()) as open_socket:
+            self.assertFalse(await client.connect())
+            open_socket.assert_not_awaited()
+
+    async def test_successful_handshake_reuses_connection(self):
+        client = ESLClient()
+        writer = self.make_writer()
+        replies = iter([self.make_reply("auth/request"), self.make_reply("command/reply"), self.make_reply("command/reply")])
+        async def read(reader):
+            reply = next(replies, None)
+            if reply is not None:
+                return reply
+            await asyncio.Event().wait()
+        with patch("core.esl_client.asyncio.open_connection", new=AsyncMock(return_value=(object(), writer))) as open_socket, patch("core.esl_client._read_esl_message", side_effect=read):
+            try:
+                self.assertTrue(await client.connect())
+                self.assertTrue(await client.connect())
+                open_socket.assert_awaited_once()
+                self.assertTrue(client.is_connected)
+            finally:
+                await client.disconnect()
+        self.assertFalse(client.is_connected)
+        self.assertIsNone(client._reader_task)
+
+    async def test_event_overload_stops_reader(self):
+        client = ESLClient()
+        client._running = True
+        client._max_event_tasks = 2
+        event = self.make_reply("text/event-plain")
+        async def blocked(msg):
+            await asyncio.Event().wait()
+        client._dispatch_event = blocked
+        with patch("core.esl_client._read_esl_message", new=AsyncMock(side_effect=[event, event, event])):
+            try:
+                await asyncio.wait_for(client._reader_loop(), 1)
+                self.assertEqual(len(client._event_tasks), 2)
+                self.assertEqual(client._event_overflows, 1)
+                self.assertFalse(client._command_channel_valid)
+            finally:
+                await client.disconnect()
+
+    async def test_reply_queue_overload_stops_reader(self):
+        client = ESLClient()
+        client._running = True
+        reply = self.make_reply("api/response")
+        with patch("core.esl_client._read_esl_message", new=AsyncMock(side_effect=[reply, reply])):
+            await asyncio.wait_for(client._reader_loop(), 1)
+        self.assertEqual(client._reply_queue.qsize(), 1)
+        self.assertFalse(client._command_channel_valid)
+
+    async def test_reader_failure_does_not_retry(self):
+        client = ESLClient()
+        client._running = True
+        with patch("core.esl_client._read_esl_message", new=AsyncMock(side_effect=OSError("test"))) as read:
+            await asyncio.wait_for(client._reader_loop(), 1)
+            read.assert_awaited_once()
+        self.assertFalse(client._command_channel_valid)
+
+
 if __name__ == "__main__":
     unittest.main()
