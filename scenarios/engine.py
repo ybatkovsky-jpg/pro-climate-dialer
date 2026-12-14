@@ -115,153 +115,25 @@ class ScenarioEngine:
         logger.debug("Loaded scenario: %s", config.name)
 
     def _create_defaults(self):
-        """Create default scenarios when no YAML files are available."""
-        # Cold call scenario
-        cold_call = ScenarioConfig(
-            name="cold_call",
-            display_name="Холодный звонок",
-            description="Холодный обзвон базы клиентов с предложением климатического оборудования",
-            voice="jane",
-            emotion="cheerful",
-            max_turns=20,
-            max_duration_s=180,
-            push_attempts=1,
-            greeting="Здравствуйте! Меня зовут Женя, компания Про Климат. Вас беспокою по поводу специальных условий на климатическое оборудование. Удобно говорить?",
-            reprompt_phrase="Вас не слышно. Вы ещё на линии?",
-            farewell_positive="Отлично! Наш специалист свяжется с вами для подтверждения. До свидания!",
-            farewell_negative="Понимаю, спасибо за ваше время. Хорошего дня!",
-            transfer_phrase="Соединяю со специалистом, он поможет подробнее.",
-            system_prompt_template="",
-            intent_actions={
-                "appointment": "schedule",
-                "refusal": "hangup",
-                "busy": "callback",
-                "not_interested": "push",
-                "expensive": "push",
-                "already_have": "push",
-                "no_time": "callback",
-                "callback": "callback",
-                "transfer": "transfer",
-                "question": "continue",
-                "agree": "schedule",
-            },
-            keywords={
-                "appointment": ["записать", "приехать", "встретить", "замер", "установить"],
-                "refusal": ["нет", "не нужно", "не интересно", "отказываюсь"],
-                "expensive": ["дорого", "стоимость", "цена", "бюджет"],
-                "already_have": ["уже есть", "установлено", "кондиционер есть"],
-                "busy": ["занят", "неудобно", "перезвоните"],
-                "callback": ["перезвонить", "позже", "другое время"],
-            },
-            objections=[
-                ObjectionHandler(
-                    objection_intent="expensive",
-                    join="Понимаю, стоимость — важный фактор.",
-                    answer="При этом мы предлагаем рассрочку до 12 месяцев и сезонную скидку до 20%.",
-                    argument="Наши клиенты в среднем окупают установку за 2 сезона за счёт экономии на ремонте.",
-                    call_to_action="Давайте я запишу вас на бесплатный замер — специалист приедет и рассчитает точную стоимость?",
-                ),
-                ObjectionHandler(
-                    objection_intent="already_have",
-                    join="Отлично, что у вас уже есть кондиционер!",
-                    answer="А вы знаете, что специалисты рекомендуют обслуживание минимум раз в 2 года?",
-                    argument="Без своевременного обслуживания срок службы сокращается в 2 раза, а расход электричества растёт на 30%.",
-                    call_to_action="Могу записать вас на бесплатную диагностику — мастер проверит состояние оборудования?",
-                ),
-                ObjectionHandler(
-                    objection_intent="not_interested",
-                    join="Понимаю, сейчас может быть не самый подходящий момент.",
-                    answer="Но хочу отметить — сейчас сезон скидок, такие цены не будут осенью.",
-                    argument="Наши клиенты в Приморье уже сэкономили в среднем 40 000 рублей на установке.",
-                    call_to_action="Могу просто отправить вам каталог с ценами на мессенджер — без обязательств?",
-                ),
-                ObjectionHandler(
-                    objection_intent="no_time",
-                    join="Конечно, ценю ваше время!",
-                    answer="Займу буквально 30 секунд.",
-                    argument="У нас сейчас акция — бесплатный замер и скидка 15% при установке до конца месяца.",
-                    call_to_action="Когда вам удобнее перезвонить — сегодня вечером или завтра утром?",
-                ),
-            ],
-        )
-        self._scenarios["cold_call"] = POAPScenario(cold_call)
-
-        # Follow-up scenario
-        follow_up = ScenarioConfig(
-            name="follow_up",
-            display_name="Дожим (Follow-up)",
-            description="Повторный звонок клиентам, которые ранее интересовались",
-            voice="jane",
-            emotion="cheerful",
-            max_turns=15,
-            max_duration_s=120,
-            push_attempts=1,
-            greeting="Здравствуйте! Это Женя из Про Климат. Вы ранее интересовались нашим оборудованием, звоню узнать — есть ли вопросы?",
-            reprompt_phrase="Вас не слышно. Вы ещё на линии?",
-            farewell_positive="Отлично, договорились! До встречи!",
-            farewell_negative="Понимаю. Если что — мы всегда на связи. Хорошего дня!",
-            transfer_phrase="Переключаю на специалиста, он ответит на все вопросы.",
-            system_prompt_template="",
-            intent_actions={
-                "appointment": "schedule",
-                "refusal": "hangup",
-                "busy": "callback",
-                "question": "continue",
-                "callback": "callback",
-                "transfer": "transfer",
-                "agree": "schedule",
-            },
-            keywords={
-                "appointment": ["записать", "приехать", "встретить"],
-                "refusal": ["нет", "не нужно", "передумал"],
-                "question": ["сколько", "как", "когда", "какой"],
-                "callback": ["перезвонить", "позже"],
-            },
-            objections=[
-                ObjectionHandler(
-                    objection_intent="refusal",
-                    join="Понимаю, решение может занять время.",
-                    answer="Хочу напомнить — за вами закреплена скидка 15%, она действует ещё неделю.",
-                    argument="Это реальная экономия — от 10 000 рублей на стандартной установке.",
-                    call_to_action="Могу продлить скидку ещё на неделю, если вам нужно больше времени?",
-                ),
-            ],
-        )
-        self._scenarios["follow_up"] = POAPScenario(follow_up)
-
-        # Confirmation scenario
-        confirmation = ScenarioConfig(
-            name="confirmation",
-            display_name="Подтверждение встречи",
-            description="Звонок для подтверждения назначенной встречи / замера",
-            voice="jane",
-            emotion="friendly",
-            max_turns=8,
-            max_duration_s=60,
-            push_attempts=0,
-            greeting="Здравствуйте! Это Женя, Про Климат. Звоню подтвердить нашу встречу на завтра. Вы готовы?",
-            reprompt_phrase="Вас не слышно. Подскажите, вы на линии?",
-            farewell_positive="Отлично, до завтра!",
-            farewell_negative="Жаль. Перенесём на другое время — наш специалист свяжется с вами.",
-            transfer_phrase="Переключаю на специалиста для уточнения деталей.",
-            system_prompt_template="",
-            intent_actions={
-                "confirm": "schedule",
-                "reschedule": "callback",
-                "cancel": "hangup",
-                "question": "continue",
-                "transfer": "transfer",
-            },
-            keywords={
-                "confirm": ["да", "подтверждаю", "конечно", "приду", "жду"],
-                "reschedule": ["перенести", "другое время", "не могу"],
-                "cancel": ["отмена", "не нужно", "отказ"],
-            },
-            objections=[],
-        )
-        self._scenarios["confirmation"] = POAPScenario(confirmation)
-
-        logger.info("Created %d default scenarios", len(self._scenarios))
+        """Conservative fallback; never offer unapproved financial terms."""
+        for name, display, turns, duration in (
+            ("cold_call", "Первичный звонок", 20, 180),
+            ("follow_up", "Повторный контакт", 15, 120),
+            ("confirmation", "Уточнение встречи", 8, 60),
+        ):
+            config = ScenarioConfig(
+                name=name, display_name=display,
+                description="Уточнение потребности без неподтверждённых обязательств",
+                max_turns=turns, max_duration_s=duration, push_attempts=0,
+                greeting="Здравствуйте! Это автоматический помощник компании Про Климат. Вам удобно говорить?",
+                farewell_positive="Спасибо за разговор. До свидания!",
+                farewell_negative="Спасибо за ваше время. До свидания!",
+                transfer_phrase="Попробую соединить со специалистом.",
+                intent_actions={"refusal": "hangup", "not_interested": "hangup",
+                                "cancel": "hangup", "busy": "hangup",
+                                "callback": "hangup", "transfer": "transfer"},
+            )
+            self._scenarios[name] = POAPScenario(config)
 
     # ------------------------------------------------------------------
     # Public API
