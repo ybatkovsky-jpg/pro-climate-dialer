@@ -319,7 +319,8 @@ class ProviderStateStore:
             row = db.execute("""SELECT phone,expires_at FROM staging_call_queue
                 WHERE job_id=? AND session_uuid=? AND status='claimed'""",
                 (str(UUID(job_id)), str(UUID(session_uuid)))).fetchone()
-            if row is None or row[1] <= int(time.time()):
+            owned = db.execute("SELECT session_id FROM voice_reservation WHERE id=1").fetchone()
+            if row is None or row[1] <= int(time.time()) or owned != (str(UUID(session_uuid)),):
                 raise RuntimeError("queued authorization expired or missing")
             if db.execute("SELECT 1 FROM staging_do_not_contact WHERE phone=?", (row[0],)).fetchone():
                 raise RuntimeError("contact suppressed")
