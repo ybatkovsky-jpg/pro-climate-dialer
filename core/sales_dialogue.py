@@ -1,10 +1,12 @@
 """Conservative first-contact qualification for the staged local voice loop.
 
 Speech is a fixed, approved-style template, not a model-generated financial
-commitment. Raw caller answers stay in memory; no CRM or callback is created.
+commitment. Raw answers are saved only through an explicitly configured private staging store.
+No CRM or callback is created.
 Only advance a question when playback completed at the transport boundary.
 """
 import re
+import asyncio
 from .streaming_contracts import SpokenDelta
 
 GREETING = "Добрый день! Это автоматический помощник компании Про Климат. Вам удобно сейчас говорить о кондиционировании?"
@@ -32,7 +34,8 @@ def normalized(text):
 class QualificationDialogue:
     """One per call. No tool writes. Explicit yes only to a completed question."""
 
-    def __init__(self):
+    def __init__(self, persist=None):
+        self.persist = persist
         self.stage = "permission"
         self.question_delivered = False
         self.pending_question = None
@@ -116,11 +119,29 @@ class QualificationDialogue:
         self.stage = ORDER[ORDER.index(self.stage) + 1]
         return self.question()
 
+    def snapshot(self):
+        return {**self.summary(), "stage": self.stage,
+                "dialogue_terminal": self.terminal, "answers": dict(self.answers)}
+
+    async def save(self):
+        if self.persist is None:
+            return
+        # A hangup during a database commit must not cancel an observed opt-out.
+        # The store verifies that the same session still owns the reservation.
+        task = asyncio.create_task(self.persist(self.snapshot()))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
+
     async def generate(self, transcript):
-        yield SpokenDelta(self.decide(transcript))
+        phrase = self.decide(transcript)
+        await self.save()
+        yield SpokenDelta(phrase)
 
     def summary(self):
-        # No raw caller speech in routine logs. Draft is deliberately in memory.
+        # No raw caller speech in routine logs. Full snapshot is private.
         return {"scenario": "qualification_v1", "outcome": self.outcome,
                 "captured_fields": sorted(self.answers),
                 "contact_consent_observed": self.contact_consent,
