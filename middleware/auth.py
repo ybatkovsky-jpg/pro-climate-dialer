@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-API_KEY = os.getenv("API_KEY", "pro-climate-dialer-api-key-change-me")
+API_KEY = os.getenv("API_KEY", "")
 B24_CLIENT_ID = os.getenv("B24_CLIENT_ID", "")
 B24_CLIENT_SECRET = os.getenv("B24_CLIENT_SECRET", "")
 B24_TOKEN_STORE_PATH = os.getenv("B24_TOKEN_STORE_PATH", os.path.join(
@@ -50,6 +50,11 @@ class B24Tokens:
 
 def verify_api_key(key: str) -> bool:
     """Verify an API key. Simple constant-time comparison."""
+    from core.secret_config import require_secret
+    try:
+        require_secret("API_KEY", API_KEY)
+    except RuntimeError:
+        return False
     return hmac.compare_digest(key, API_KEY)
 
 

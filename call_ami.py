@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
+# Archived reference: execution/import is deliberately prohibited.
+raise RuntimeError("Legacy Asterisk/ARI/AMI route disabled; use middleware ESL")
+
 """Originate outbound call via AMI - PJSIP enters Stasis AFTER answer."""
 import sys, socket, time
 
 AMI_HOST = "127.0.0.1"
 AMI_PORT = 5038
 AMI_USER = "admin"
-AMI_PASS = "ProKlimat2026!"
-
+AMI_PASS = ""
 def normalize_phone(phone):
     phone = phone.strip().replace(" ", "").replace("-", "").replace("(", "").replace(")", "")
     if phone.startswith("+7"):

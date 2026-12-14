@@ -1,13 +1,15 @@
 [Unit]
 Description=Pro Climate AI Middleware v8.0
-After=network.target fs-ai-dialer.service
-Wants=fs-ai-dialer.service
+After=network.target freeswitch.service
+Wants=freeswitch.service
+Conflicts=ai-caller.service fs-ai-dialer.service ari-agent.service ari-agent-v5.service
 
 [Service]
 Type=simple
 User=root
 WorkingDirectory=/opt/ai-caller
-ExecStart=/opt/ai-caller/venv/bin/uvicorn middleware.api:create_app --host 0.0.0.0 --port 8000 --factory --workers 1 --loop uvloop
+EnvironmentFile=/opt/ai-caller/.env
+ExecStart=/opt/ai-caller/venv/bin/uvicorn middleware.app:app --host 0.0.0.0 --port 8000 --workers 1 --loop uvloop
 Restart=always
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1

@@ -67,6 +67,8 @@ def create_app() -> FastAPI:
     # ------------------------------------------------------------------
     @app.on_event("startup")
     async def startup():
+        from core.secret_config import validate_middleware_startup
+        validate_middleware_startup()
         logger.info("Pro Climate Dialer v8 starting up...")
 
         # Initialize database

@@ -60,7 +60,7 @@ load_dotenv("/opt/ai-caller/.env")
 # --- Config ---
 ESL_HOST = "127.0.0.1"
 ESL_PORT = 8021
-ESL_PASSWORD = "ClueCon"
+ESL_PASSWORD = os.getenv("ESL_PASSWORD", "")
 
 # Yandex Realtime API credentials (WebSocket: STT + YandexGPT). Uses the REALTIME key/folder.
 YANDEX_API_KEY = os.getenv("YC_REALTIME_API_KEY", os.getenv("YC_API_KEY", ""))
@@ -1122,8 +1122,12 @@ def main():
     if not args.confirm_internal_test:
         parser.error("--call requires --confirm-internal-test")
     try:
+        from core.secret_config import require_secret
+        require_secret("ESL_PASSWORD", ESL_PASSWORD)
+        require_secret("YANDEX_API_KEY (or YC_REALTIME_API_KEY)", YANDEX_API_KEY)
+        require_secret("YC_API_KEY (SpeechKit TTS)", SPEECHKIT_TTS_API_KEY)
         budget_hold = budget_from_args(args)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         parser.error(str(exc))
     try:
         asyncio.run(run_agent(args.call, args.state, budget_hold))

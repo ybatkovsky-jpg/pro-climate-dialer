@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Archived reference: execution/import is deliberately prohibited.
+raise RuntimeError("Legacy Asterisk/ARI/AMI route disabled; use middleware ESL")
+
 """ARI AI Sales Agent v3.1 — Про Климат
 Real-time STT via ARI Snoop + Vosk, DialogManager + Piper TTS
 """
@@ -11,7 +14,7 @@ from pathlib import Path
 ARI_HOST = "127.0.0.1"
 ARI_PORT = 8088
 ARI_USER = "ai-user"
-ARI_PASS = "ProKlimat2026!"
+ARI_PASS = ""
 APP_NAME = "ai-sales-agent"
 
 PIPER_BIN = "/opt/piper/piper/piper/piper"
@@ -21,7 +24,7 @@ PIPER_LIB = "/opt/piper/piper/piper"
 VOSK_MODEL_PATH = "/opt/vosk-models/vosk-model-small-ru-0.22"
 
 LLM_API_URL = "https://routerai.ru/api/v1/chat/completions"
-LLM_API_KEY = "sk-3rZNbVMfcAtj4XeZIn8FWxumk9YFox_-"
+LLM_API_KEY = ""
 LLM_MODEL = "qwen/qwen3-30b-a3b-instruct-2507"
 
 SOUNDS_DIR = "/var/lib/asterisk/sounds/custom"

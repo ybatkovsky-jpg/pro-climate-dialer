@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Archived reference: execution/import is deliberately prohibited.
+raise RuntimeError("Legacy telephony route disabled; use middleware ESL or authorized v8 staging")
+
 """
 FreeSWITCH AI Sales Agent — Про Климат
 Uses FreeSWITCH ESL (Event Socket Library) + Yandex SpeechKit
@@ -24,7 +27,7 @@ import threading
 # --- Config ---
 ESL_HOST = os.getenv("ESL_HOST", "127.0.0.1")
 ESL_PORT = int(os.getenv("ESL_PORT", "8021"))
-ESL_PASSWORD = os.getenv("ESL_PASSWORD", "ClueCon")
+ESL_PASSWORD = os.getenv("ESL_PASSWORD", "")
 
 # Yandex SpeechKit
 YC_API_KEY = os.getenv("YC_API_KEY", "")

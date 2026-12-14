@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Archived reference: execution/import is deliberately prohibited.
+raise RuntimeError("Legacy Asterisk/ARI/AMI route disabled; use middleware ESL")
+
 """ARI AI Sales Agent v2 — Про Климат
 Outbound call agent: originates calls, plays greeting, listens, responds.
 Uses: Asterisk ARI + Piper TTS + Vosk STT + OpenRouter LLM
@@ -12,7 +15,7 @@ from pathlib import Path
 ARI_HOST = "127.0.0.1"
 ARI_PORT = 8088
 ARI_USER = "ai-user"
-ARI_PASS = "ProKlimat2026!"
+ARI_PASS = ""
 APP_NAME = "ai-sales-agent"
 
 PIPER_BIN = "/opt/piper/piper/piper/piper"

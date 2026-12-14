@@ -102,6 +102,7 @@ async def test_reconciliation_does_not_overwrite_existing_outcome(isolated_repos
 @pytest.mark.asyncio
 async def test_reconciliation_query_is_exact_read_only_command(monkeypatch):
     from core import legacy_esl
+    monkeypatch.setattr("core.esl_client.ESL_PASSWORD", "offline-test-secret")
     from unittest.mock import MagicMock
     client = MagicMock()
     client.connect = AsyncMock()

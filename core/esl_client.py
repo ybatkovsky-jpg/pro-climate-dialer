@@ -27,6 +27,7 @@ import time
 from typing import Optional, Callable, Awaitable
 from uuid import uuid4
 from .telephony_contract import middleware_originate_command, parse_middleware_originate
+from .secret_config import require_secret
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +36,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 ESL_HOST = os.getenv("ESL_HOST", "127.0.0.1")
 ESL_PORT = int(os.getenv("ESL_PORT", "8021"))
-ESL_PASSWORD = os.getenv("ESL_PASSWORD", "ClueCon")
+ESL_PASSWORD = os.getenv("ESL_PASSWORD", "")
 
 SIP_PROFILE = os.getenv("SIP_PROFILE", "telphin_out")
 CALLER_ID = os.getenv("CALLER_ID", "74212929876")
@@ -302,6 +303,7 @@ class ESLClient:
                 return True
 
     async def _handshake(self):
+        require_secret("ESL_PASSWORD", ESL_PASSWORD)
         self._reader, self._writer = await asyncio.open_connection(ESL_HOST, ESL_PORT)
         msg = await _read_esl_message(self._reader)
         if not msg or msg.content_type != "auth/request":

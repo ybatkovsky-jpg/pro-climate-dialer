@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Archived reference: execution/import is deliberately prohibited.
+raise RuntimeError("Legacy telephony route disabled; use middleware ESL or authorized v8 staging")
+
 """Novofon SIP Registration Daemon v2
 Periodically registers with Novofon SIP server.
 Uses incrementing CSeq and fresh Call-ID per registration cycle.
@@ -7,7 +10,7 @@ import socket, hashlib, re, uuid, time, logging, signal, sys, random
 
 # Config
 SIP_USER = "0121363"
-SIP_PASS = "FH9MEqkEt9"
+SIP_PASS = ""
 SIP_DOMAIN = "sip.novofon.ru"
 SIP_SERVERS = ["37.139.38.224", "37.139.38.237", "37.139.38.236", "37.139.38.131"]
 SIP_PORT = 5060

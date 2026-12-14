@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Archived reference: execution/import is deliberately prohibited.
+raise RuntimeError("Legacy telephony route disabled; use middleware ESL or authorized v8 staging")
+
 """
 FreeSWITCH AI Sales Agent v5 — Про Климат
 ==========================================
@@ -26,8 +29,7 @@ load_dotenv("/opt/ai-caller/.env")
 # --- Config ---
 ESL_HOST = "127.0.0.1"
 ESL_PORT = 8021
-ESL_PASSWORD = "ClueCon"
-
+ESL_PASSWORD = ""
 YC_API_KEY = os.getenv("YC_API_KEY", "")
 YC_FOLDER_ID = os.getenv("YC_FOLDER_ID", "")
 

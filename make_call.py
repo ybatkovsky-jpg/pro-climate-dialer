@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Archived reference: execution/import is deliberately prohibited.
+raise RuntimeError("Legacy telephony route disabled; use middleware ESL or authorized v8 staging")
+
 """Pro Climate Dialer — Call originate script
 Usage: python3 make_call.py <phone_number> [scenario] [trunk]
   phone_number: 89141539616 or +79141539616
@@ -10,7 +13,7 @@ import sys, requests, re
 ARI_HOST = "127.0.0.1"
 ARI_PORT = 8088
 ARI_USER = "ai-user"
-ARI_PASS = "ProKlimat2026!"
+ARI_PASS = ""
 APP_NAME = "ai-sales-agent"
 
 def normalize_phone(phone):

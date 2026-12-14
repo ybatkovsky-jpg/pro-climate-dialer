@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Archived reference: execution/import is deliberately prohibited.
+raise RuntimeError("Legacy telephony route disabled; use middleware ESL or authorized v8 staging")
+
 """One-shot call: call number and speak a specific message, then hang up"""
 import asyncio, socket, re, os, requests, wave, struct, logging
 from pathlib import Path
@@ -6,12 +9,11 @@ from pathlib import Path
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger(__name__)
 
-YC_API_KEY = "AQVN1vw2pCP8RVCK2_cguFy-f7hwF59PnKWA1WsH"
+YC_API_KEY = ""
 YC_FOLDER_ID = "b1gv767tsg1v77j2bi1r"
 ESL_HOST = "127.0.0.1"
 ESL_PORT = 8021
-ESL_PASSWORD = "ClueCon"
-
+ESL_PASSWORD = ""
 SIP_PROFILE = "telphin"
 CALLER_ID = "74212929876"
 TARGET_PHONE = "89145481115"

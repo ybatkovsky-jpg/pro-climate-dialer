@@ -2,6 +2,7 @@
 Description=Pro Climate Dialer v8 — AI Sales Platform
 After=network.target freeswitch.service
 Wants=freeswitch.service
+Conflicts=fs-ai-dialer.service fs-ai-middleware.service ari-agent.service ari-agent-v5.service
 
 [Service]
 Type=simple

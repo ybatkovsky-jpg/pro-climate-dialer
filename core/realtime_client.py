@@ -171,8 +171,11 @@ class YandexRealtimeClient:
         if config:
             self._config = config
 
-        if not YANDEX_API_KEY:
-            logger.error("YANDEX_API_KEY not set")
+        from .secret_config import require_secret
+        try:
+            require_secret("YANDEX_API_KEY", YANDEX_API_KEY)
+        except RuntimeError as exc:
+            logger.error("%s", exc)
             return False
 
         self._session = aiohttp.ClientSession()

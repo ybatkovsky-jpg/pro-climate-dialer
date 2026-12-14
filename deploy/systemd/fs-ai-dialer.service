@@ -2,11 +2,13 @@
 Description=Pro Climate AI Dialer v8.0
 After=network.target freeswitch.service
 Wants=freeswitch.service
+Conflicts=ai-caller.service fs-ai-middleware.service ari-agent.service ari-agent-v5.service
 
 [Service]
 Type=simple
 User=root
 WorkingDirectory=/opt/ai-caller
+EnvironmentFile=/opt/ai-caller/.env
 ExecStart=/opt/ai-caller/venv/bin/python main.py
 Restart=always
 RestartSec=5

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Archived reference: execution/import is deliberately prohibited.
+raise RuntimeError("Legacy telephony route disabled; use middleware ESL or authorized v8 staging")
+
 import os
 import sys
 import time
@@ -13,7 +16,7 @@ PIPER_LIB = "/opt/piper/piper/piper"
 VOSK_MODEL_PATH = "/opt/vosk-models/vosk-model-small-ru-0.22"
 
 LLM_API_URL = os.getenv("LLM_API_URL", "https://openrouter.ai/api/v1/chat/completions")
-LLM_API_KEY = os.getenv("LLM_API_KEY") or os.getenv("OPENROUTER_API_KEY") or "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"
+LLM_API_KEY = os.getenv("LLM_API_KEY") or os.getenv("OPENROUTER_API_KEY") or ""
 LLM_MODEL = os.getenv("LLM_MODEL", "openai/gpt-4o-mini")
 
 SOUNDS_DIR = "/var/lib/asterisk/sounds/custom"

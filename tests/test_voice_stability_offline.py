@@ -775,6 +775,11 @@ class AudioSendFailureTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ESLHandshakeAndCapacityTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        secret = patch("core.esl_client.ESL_PASSWORD", "offline-test-secret")
+        secret.start()
+        self.addCleanup(secret.stop)
+
     def make_reply(self, content_type, ok=True):
         reply = ESLMessage()
         reply.content_type = content_type

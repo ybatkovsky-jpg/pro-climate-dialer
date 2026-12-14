@@ -14,7 +14,7 @@ server:
 freeswitch:
   esl_host: "127.0.0.1"
   esl_port: 8021
-  esl_password: "ClueCon"
+  # ESL_PASSWORD is supplied only through the environment.
   sip_gateway: "telphin"
   caller_id: "74212929876"
 

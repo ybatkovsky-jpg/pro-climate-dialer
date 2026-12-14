@@ -174,6 +174,8 @@ python scripts/seed_scenarios.py
 python scripts/generate_audio_cache.py
 
 # 6. Запуск
+# Export .env through a trusted shell or service EnvironmentFile first.
+set -a; source .env; set +a
 python main.py
 ```
 
@@ -183,8 +185,9 @@ python main.py
 # Установка сервисов
 cp deploy/systemd/*.service /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable fs-ai-dialer fs-ai-middleware
-systemctl start fs-ai-dialer fs-ai-middleware
+# Use exactly one middleware service; these units are alternatives, not companions.
+systemctl enable fs-ai-dialer
+systemctl start fs-ai-dialer
 ```
 
 ### Nginx
@@ -236,12 +239,14 @@ pytest tests/ --cov=. --cov-report=term-missing
 Переменные окружения (.env):
 - `YANDEX_API_KEY` — ключ Yandex Cloud
 - `YANDEX_FOLDER_ID` — ID каталога Yandex
-- `API_AUTH_KEY` — ключ аутентификации API
-- `OPENROUTER_API_KEY` — ключ OpenRouter (для текстового бота)
-- `BITRIX24_CLIENT_ID` — Client ID приложения Bitrix24
-- `BITRIX24_CLIENT_SECRET` — Client Secret приложения Bitrix24
-- `WHATCRM_API_KEY` — ключ WhatCRM API
+- `API_KEY` — обязательный ключ аутентификации API
+- `ESL_PASSWORD` — обязательный секрет FreeSWITCH ESL
+- `B24_CLIENT_ID` — Client ID приложения Bitrix24
+- `B24_CLIENT_SECRET` — Client Secret приложения Bitrix24
+- `WHATCRM_API_TOKEN` — ключ WhatCRM API
 
 ## Лицензия
 
 Частный проект ООО «Про Климат».
+
+Legacy Asterisk/ARI/AMI and older unapproved agents are disabled. See [route inventory and operator rotation checklist](docs/A04_ROUTE_AND_SECRET_AUDIT.md). Production outbound remains blocked pending release gate. Do not deploy until the owner authorizes rotation and staging.

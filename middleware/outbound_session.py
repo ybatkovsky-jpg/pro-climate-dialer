@@ -127,7 +127,8 @@ async def query_channel(session_uuid):
     """Fresh command-only connection, never reconnect or resume a conversation."""
     from core.legacy_esl import LegacyESLClient
     from core.esl_client import ESL_HOST, ESL_PORT, ESL_PASSWORD
-    client = LegacyESLClient(ESL_HOST, ESL_PORT, ESL_PASSWORD, timeout=5.0)
+    from core.secret_config import require_secret
+    client = LegacyESLClient(ESL_HOST, ESL_PORT, require_secret("ESL_PASSWORD", ESL_PASSWORD), timeout=5.0)
     try:
         async with asyncio.timeout(12):
             await client.connect()

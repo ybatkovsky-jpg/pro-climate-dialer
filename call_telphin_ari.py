@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
+# Archived reference: execution/import is deliberately prohibited.
+raise RuntimeError("Legacy telephony route disabled; use middleware ESL or authorized v8 staging")
+
 """Originate outbound call via Telphin through ARI Stasis app"""
 import sys, requests
 
 ARI_HOST = "127.0.0.1"
 ARI_PORT = 8088
 ARI_USER = "ai-user"
-ARI_PASS = "ProKlimat2026!"
+ARI_PASS = ""
 APP_NAME = "ai-sales-agent"
 
 def normalize_phone(phone):

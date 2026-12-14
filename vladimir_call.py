@@ -1,3 +1,6 @@
+# Archived reference: execution/import is deliberately prohibited.
+raise RuntimeError("Legacy telephony route disabled; use middleware ESL or authorized v8 staging")
+
 
 import asyncio, sys, os, time, wave, socket, re, struct
 sys.path.insert(0, '/opt/ai-caller')
@@ -9,8 +12,7 @@ YC_API_KEY = os.getenv("YC_API_KEY", "")
 YC_FOLDER_ID = os.getenv("YC_FOLDER_ID", "")
 ESL_HOST = "127.0.0.1"
 ESL_PORT = 8021
-ESL_PASSWORD = "ClueCon"
-
+ESL_PASSWORD = ""
 class ESLClient:
     def __init__(self, host, port, password):
         self.host = host

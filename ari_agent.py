@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Archived reference: execution/import is deliberately prohibited.
+raise RuntimeError("Legacy Asterisk/ARI/AMI route disabled; use middleware ESL")
+
 """ARI AI Sales Agent — Про Климат
 Connects to Asterisk via ARI WebSocket, handles calls with Vosk STT + LLM + Piper TTS
 """
@@ -11,7 +14,7 @@ from vosk import Model, KaldiRecognizer
 ARI_HOST = "127.0.0.1"
 ARI_PORT = 8088
 ARI_USER = "ai-user"
-ARI_PASS = "ProKlimat2026!"
+ARI_PASS = ""
 APP_NAME = "ai-sales-agent"
 
 VOSK_MODEL_PATH = "/opt/vosk-models/vosk-model-small-ru-0.22"
