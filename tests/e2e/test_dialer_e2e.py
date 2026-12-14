@@ -1,261 +1,199 @@
-"""
-End-to-end tests for the Pro Climate Dialer.
-
-Tests the complete flow from queue to call to scenario to result to Bitrix24 update,
-using mocks for all external services.
-"""
+"""In-process orchestration E2E; external SIP/CRM calls mocked, no media claims."""
+import time
+from unittest.mock import AsyncMock
 
 import pytest
-import pytest_asyncio
-import asyncio
-from datetime import datetime, timezone, timedelta
-from unittest.mock import AsyncMock, MagicMock, patch
 
-from middleware.classifier import IntentClassifier
-from middleware.database import Database
-from middleware.models import (
-    CallResult,
-    CallStatus,
-    CallbackRequest,
-    DealData,
-)
-from middleware.queue import CallQueue
-from scenarios.base import Scenario, ScenarioState, ScenarioTransition
-from scenarios.engine import ScenarioEngine
-from middleware.bitrix import BitrixClient, BitrixWebhookHandler
-from middleware.models import BitrixToken
-
-
-# ══════════════════════════════════════════════════════════════════════
-#  Fixtures
-# ══════════════════════════════════════════════════════════════════════
-
-@pytest.fixture
-def scenario():
-    states = {
-        "greeting": ScenarioState(
-            name="greeting",
-            prompt="Приветствие",
-            transitions=[
-                ScenarioTransition(intent_tag="удобно", target_state="offer"),
-            ],
-        ),
-        "offer": ScenarioState(
-            name="offer",
-            prompt="Предложение",
-            transitions=[
-                ScenarioTransition(intent_tag="интересно", target_state="appointment"),
-                ScenarioTransition(intent_tag="отказ", target_state="farewell"),
-            ],
-        ),
-        "appointment": ScenarioState(
-            name="appointment",
-            prompt="Встреча",
-            is_terminal=True,
-        ),
-        "farewell": ScenarioState(
-            name="farewell",
-            prompt="Прощание",
-            is_terminal=True,
-        ),
-    }
-    return Scenario(
-        name="cold_call",
-        description="E2E test",
-        initial_state="greeting",
-        states=states,
-    )
-
-
-@pytest_asyncio.fixture
-async def db(tmp_path):
-    db_path = str(tmp_path / "e2e_test.db")
-    database = Database(db_path=db_path)
-    await database.initialize()
-    yield database
-    await database.close()
+import middleware.api as api
+import middleware.auth as auth
+import middleware.queue as queue_module
+import core.call_handler as call_module
+from core.esl_client import esl_client
+from core.call_handler import CallState
+from core.realtime_client import YandexRealtimeClient
+from middleware.models import Deal, DealStatus
+from middleware.queue import CallQueue, QueueItem, QueueItemStatus
 
 
 @pytest.fixture
-def mock_bitrix_client():
-    token = BitrixToken(
-        access_token="e2e_token",
-        refresh_token="e2e_refresh",
-        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
-        client_id="e2e_id",
-        client_secret="e2e_secret",
-        portal="e2e.bitrix24.ru",
-    )
-    client = BitrixClient(
-        portal="e2e.bitrix24.ru",
-        client_id="e2e_id",
-        client_secret="e2e_secret",
-        tokens=token,
-    )
-    client._http = AsyncMock()
-    return client
+def harness(monkeypatch, isolated_repos, crm_transport):
+    queue = CallQueue()
+    monkeypatch.setattr(queue, "_is_calling_hours", lambda: True)
+    monkeypatch.setattr(queue_module, "CALL_INTERVAL_S", 0)
+    monkeypatch.setattr(api, "call_queue", queue)
+    monkeypatch.setattr(api, "bitrix_client", crm_transport.client)
+    monkeypatch.setattr(auth, "API_KEY", "offline-test-key")
+    monkeypatch.setattr(call_module, "_active_handler", None)
+    originate = AsyncMock(return_value="offline-job")
+    monkeypatch.setattr(esl_client, "originate", originate)
+    return queue, originate
 
 
-# ══════════════════════════════════════════════════════════════════════
-#  Test: complete successful flow
-# ══════════════════════════════════════════════════════════════════════
+async def start_simulated_call(api_client, harness, repos, monkeypatch, *, phone, bitrix_id):
+    queue, originate = harness
+    deal_id = repos.deals.create(Deal(phone=phone, bitrix_deal_id=bitrix_id))
+    item = QueueItem(phone=phone, deal_id=deal_id, priority=3)
+    queue.add(item)
+    assert queue.get_next() is item
+    assert item.status is QueueItemStatus.IN_PROGRESS
+    assert queue.get_next() is None
+    # The release gate is bypassed ONLY inside this mock transport test.
+    # A separate test checks that production still rejects outbound requests.
+    monkeypatch.setattr(api, "require_verified_media_route", lambda: None)
+    response = await api_client.post("/api/call/start", headers={"X-API-Key": "offline-test-key"},
+                                    json={"phone": phone, "scenario": "cold_call", "deal_id": deal_id})
+    assert response.status_code == 200
+    assert response.json()["status"] == "calling"
+    assert response.json()["job_id"] == "offline-job"
+    handler = call_module.get_active_handler()
+    assert handler is not None
+    assert response.json()["call_id"] == handler.call_id
+    assert handler.metrics.phone == phone
+    assert handler.metrics.deal_id == deal_id
+    originate.assert_awaited_once_with(destination=phone, caller_id="74212929876",
+                                      variables={"AI_Call": "1", "AI_Scenario": "cold_call"})
+    handler.metrics.started_at = time.time()
+    handler.metrics.answered_at = handler.metrics.started_at
+    await handler._set_state(CallState.ACTIVE)
+    return handler, item, deal_id
+
+
+async def deliver_voice(handler, tag, text):
+    intent = YandexRealtimeClient._parse_intent(f"[INTENT:{tag}] {text}")
+    handler.metrics.turns += 1
+    await handler._handle_intent(intent)
+
+
+def assert_crm_comment(transport, *, bitrix_id, outcome):
+    calls = transport.session.post.call_args_list
+    assert calls
+    assert calls[0].args[0] == "https://test.bitrix24.ru/rest/crm.timeline.comment.add"
+    payload = calls[0].kwargs["json"]
+    assert payload["auth"] == "offline-access"
+    assert payload["fields"]["ENTITY_ID"] == bitrix_id
+    assert payload["fields"]["ENTITY_TYPE"] == "deal"
+    assert f"Результат: {outcome}" in payload["fields"]["COMMENT"]
+    return calls
+
 
 class TestCompleteSuccessfulFlow:
-    """E2E: queue → call → scenario → result → Bitrix24 update."""
-
     @pytest.mark.asyncio
-    async def test_full_appointment_flow(self, db, scenario, mock_bitrix_client):
-        """
-        Simulate a complete successful call flow:
-        1. Deal is cached in DB
-        2. Call is enqueued
-        3. Call is dequeued and started
-        4. Scenario runs through to appointment
-        5. Call result is saved
-        6. Bitrix24 deal stage is updated
-        """
-        # 1. Cache deal
-        deal = DealData(
-            deal_id="100",
-            title="Кондиционер для офиса",
-            stage="NEW",
-            contact_phone="79001234567",
-            contact_name="Пётр Смирнов",
+    async def test_full_appointment_flow(self, isolated_repos, api_client, harness, crm_transport, monkeypatch):
+        phone = "79001234567"
+        queue, _ = harness
+        handler, item, deal_id = await start_simulated_call(
+            api_client, harness, isolated_repos, monkeypatch, phone=phone, bitrix_id="100"
         )
-        await db.save_deal(deal)
+        await deliver_voice(handler, "question", "Расскажите подробнее")
+        assert handler.state is CallState.ACTIVE
+        await deliver_voice(handler, "appointment", "Хочу записаться")
+        assert handler.state is CallState.ACTIVE
+        assert handler.metrics.outcome == "appointment_requested_unconfirmed"
+        await handler.handle_hangup_event("NORMAL_CLEARING")
+        await handler._cleanup()  # Runs the REAL API on_complete callback.
+        assert handler.state is CallState.COMPLETED
+        history = isolated_repos.calls.get_by_phone(phone)
+        assert len(history) == 1
+        record = history[0]
+        assert record.call_id == handler.call_id
+        assert record.deal_id == deal_id
+        assert record.status == "completed"
+        assert record.outcome == "appointment_requested_unconfirmed"
+        assert record.intents == ["question", "appointment"]
+        assert record.turns == 2
+        deal = isolated_repos.deals.get_by_id(deal_id)
+        assert deal.last_call_id == handler.call_id
+        assert deal.last_call_outcome == record.outcome
+        # No confirmed meeting means no CRM stage advancement.
+        assert deal.status == DealStatus.NEW.value
+        assert deal.appointment_at is None
+        calls = assert_crm_comment(crm_transport, bitrix_id="100", outcome=record.outcome)
+        assert len(calls) == 1
+        assert item.status is QueueItemStatus.COMPLETED
+        assert queue.current_item is None
+        assert call_module.get_active_handler() is None
+        next_item = QueueItem(phone="79001234568")
+        queue.add(next_item)
+        assert queue.get_next() is next_item
+        # Cleanup is idempotent and must not deliver the CRM result twice.
+        await handler._cleanup()
+        assert len(isolated_repos.calls.get_by_phone(phone)) == 1
+        assert crm_transport.session.post.call_count == 1
 
-        # 2. Enqueue call
-        queue = CallQueue(db, max_concurrent=1)
-        call_id = await queue.add_call(
-            phone="79001234567",
-            scenario="cold_call",
-            deal_id="100",
-            priority=3,
-        )
-        assert call_id is not None
-
-        # 3. Dequeue and start
-        call_request = await queue.get_next_call()
-        assert call_request is not None
-        assert call_request.phone == "79001234567"
-        await queue.mark_call_started(call_id)
-
-        # Verify the call is now active
-        assert await queue.get_active_calls() == 1
-        assert not await queue.can_start_call()  # limit reached
-
-        # 4. Run scenario
-        engine = ScenarioEngine(scenario)
-        classifier = IntentClassifier()
-
-        # Turn 1: User is available
-        intent1 = classifier.classify("[INTENT:удобно] Да, удобно говорить")
-        engine.process_intent(intent1.tag)
-        assert engine.current_state == "offer"
-
-        # Turn 2: User is interested
-        intent2 = classifier.classify("[INTENT:интересно] Расскажите подробнее")
-        engine.process_intent(intent2.tag)
-        assert engine.current_state == "appointment"
-
-        # 5. Save call result
-        result = CallResult(
-            call_id=call_id,
-            phone="79001234567",
-            scenario="cold_call",
-            status=CallStatus.COMPLETED,
-            duration_sec=180,
-            intents=[intent1.tag, intent2.tag],
-            result_state="appointment",
-            deal_id="100",
-        )
-        await queue.mark_call_completed(call_id, result)
-
-        # 6. Verify result saved
-        history = await db.get_call_history("79001234567")
-        assert len(history) >= 1
-        assert history[0]["result_state"] == "appointment"
-
-        # 7. Simulate Bitrix24 deal stage update
-        mock_response = MagicMock()
-        mock_response.raise_for_status = MagicMock()
-        mock_response.json.return_value = {"result": True}
-        mock_bitrix_client._http.get = AsyncMock(return_value=mock_response)
-        mock_bitrix_client._http.post = AsyncMock(return_value=mock_response)
-
-        updated = await mock_bitrix_client.update_deal_stage(
-            deal_id="100",
-            stage="WON",
-            comment="Назначена встреча по результатам AI-звонка",
-        )
-        assert updated is True
-
-        # Verify queue is now free
-        assert await queue.can_start_call()
-
-
-# ══════════════════════════════════════════════════════════════════════
-#  Test: complete failed flow
-# ══════════════════════════════════════════════════════════════════════
 
 class TestCompleteFailedFlow:
-    """E2E: queue → call → rejection → result → Bitrix24 comment."""
+    @pytest.mark.asyncio
+    async def test_full_rejection_flow(self, isolated_repos, api_client, harness, crm_transport, monkeypatch):
+        phone = "79009999999"
+        queue, _ = harness
+        handler, item, deal_id = await start_simulated_call(
+            api_client, harness, isolated_repos, monkeypatch, phone=phone, bitrix_id="200"
+        )
+        await deliver_voice(handler, "question", "Слушаю")
+        assert handler.state is CallState.ACTIVE
+        await deliver_voice(handler, "refusal", "Не интересует")
+        assert handler.state is CallState.HANGING_UP
+        assert handler.metrics.outcome == "refusal"
+        await handler._cleanup()
+        assert handler.state is CallState.COMPLETED
+        history = isolated_repos.calls.get_by_phone(phone)
+        assert len(history) == 1
+        assert history[0].call_id == handler.call_id
+        assert history[0].outcome == "refusal"
+        assert history[0].intents == ["question", "refusal"]
+        deal = isolated_repos.deals.get_by_id(deal_id)
+        assert deal.last_call_id == handler.call_id
+        assert deal.last_call_outcome == "refusal"
+        assert deal.status == DealStatus.CLOSED_LOST.value
+        calls = assert_crm_comment(crm_transport, bitrix_id="200", outcome="refusal")
+        assert len(calls) == 2
+        assert calls[1].args[0] == "https://test.bitrix24.ru/rest/crm.deal.update"
+        assert calls[1].kwargs["json"] == {
+            "id": "200", "fields": {"STAGE_ID": "LOSE"}, "auth": "offline-access"
+        }
+        assert item.status is QueueItemStatus.COMPLETED
+        assert queue.current_item is None
+        assert call_module.get_active_handler() is None
 
     @pytest.mark.asyncio
-    async def test_full_rejection_flow(self, db, scenario, mock_bitrix_client):
-        """
-        Simulate a call where the customer refuses:
-        1. Call enqueued
-        2. Call started
-        3. Customer refuses
-        4. Result saved as refusal
-        5. Bitrix24 comment added
-        """
-        # 1. Enqueue
-        queue = CallQueue(db, max_concurrent=1)
-        call_id = await queue.add_call(
-            phone="79009999999",
-            scenario="cold_call",
-            deal_id="200",
-        )
+    async def test_production_media_gate_remains_closed(self, isolated_repos, api_client, harness, crm_transport):
+        _, originate = harness
+        response = await api_client.post("/api/call/start", headers={"X-API-Key": "offline-test-key"},
+                                        json={"phone": "79001234567", "scenario": "cold_call"})
+        assert response.status_code == 503
+        assert response.json()["detail"] == "Outbound media route not verified"
+        originate.assert_not_awaited()
+        crm_transport.session.post.assert_not_called()
+        assert call_module.get_active_handler() is None
+        assert isolated_repos.deals.get_by_phone("79001234567") is None
+        assert isolated_repos.calls.get_by_phone("79001234567") == []
 
-        # 2. Start
-        await queue.get_next_call()
-        await queue.mark_call_started(call_id)
-
-        # 3. Run scenario — customer refuses
-        engine = ScenarioEngine(scenario)
-        engine.process_intent("удобно")      # → offer
-        engine.process_intent("отказ")        # → farewell
-        assert engine.current_state == "farewell"
-
-        # 4. Save result
-        result = CallResult(
-            call_id=call_id,
-            phone="79009999999",
-            scenario="cold_call",
-            status=CallStatus.COMPLETED,
-            duration_sec=45,
-            intents=["удобно", "отказ"],
-            result_state="refusal",
-            deal_id="200",
-        )
-        await queue.mark_call_completed(call_id, result)
-
-        # 5. Verify result
-        history = await db.get_call_history("79009999999")
-        assert len(history) >= 1
-        assert history[0]["result_state"] == "refusal"
-
-        # 6. Add Bitrix24 comment
-        mock_response = MagicMock()
-        mock_response.raise_for_status = MagicMock()
-        mock_response.json.return_value = {"result": True}
-        mock_bitrix_client._http.get = AsyncMock(return_value=mock_response)
-        mock_bitrix_client._http.post = AsyncMock(return_value=mock_response)
-
-        comment_added = await mock_bitrix_client.add_deal_comment(
-            deal_id="200",
-            comment="Клиент отказался от предложения по телефону",
-        )
-        assert comment_added is True
+    @pytest.mark.asyncio
+    async def test_originate_failure_persists_without_advancing_crm(self, isolated_repos, api_client, harness, crm_transport, monkeypatch):
+        queue, originate = harness
+        phone = "79001234569"
+        deal_id = isolated_repos.deals.create(Deal(phone=phone, bitrix_deal_id="300"))
+        item = QueueItem(phone=phone, deal_id=deal_id)
+        queue.add(item)
+        assert queue.get_next() is item
+        originate.return_value = None
+        monkeypatch.setattr(api, "require_verified_media_route", lambda: None)
+        response = await api_client.post("/api/call/start", headers={"X-API-Key": "offline-test-key"},
+                                        json={"phone": phone, "deal_id": deal_id})
+        assert response.status_code == 503
+        assert response.json()["detail"] == "Failed to originate call"
+        originate.assert_awaited_once()
+        history = isolated_repos.calls.get_by_phone(phone)
+        assert len(history) == 1
+        assert history[0].status == "failed"
+        assert history[0].outcome == "technical_failure"
+        assert history[0].hangup_cause == "originate_failed"
+        deal = isolated_repos.deals.get_by_id(deal_id)
+        assert deal.status == DealStatus.NEW.value
+        assert deal.last_call_outcome == "technical_failure"
+        assert len(assert_crm_comment(crm_transport, bitrix_id="300", outcome="technical_failure")) == 1
+        assert queue.current_item is None
+        assert item.status is QueueItemStatus.FAILED
+        assert queue.size == 0
+        assert queue.stats["consecutive_technical_failures"] == 1
+        assert call_module.get_active_handler() is None

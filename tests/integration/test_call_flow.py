@@ -1,263 +1,182 @@
-"""
-Integration tests for call flow.
-
-Tests cover:
-- Full call lifecycle (mock FreeSWITCH + mock Yandex)
-- Scenario state transitions during call
-- Intent routing through middleware
-- Call result saving
-"""
+"""Offline integration of current voice intents, scenario, queue and repositories."""
+import time
+from unittest.mock import AsyncMock
 
 import pytest
-import pytest_asyncio
-import asyncio
-from datetime import datetime, timezone
-from unittest.mock import AsyncMock, MagicMock, patch
 
-from middleware.classifier import IntentClassifier
-from middleware.database import Database
-from middleware.models import CallResult, CallStatus
-from scenarios.base import Scenario, ScenarioState, ScenarioTransition
+from core.call_handler import CallConfig, CallHandler, CallState
+from core.realtime_client import IntentResult, YandexRealtimeClient
+from middleware.classifier import ClassificationResult, TextClassifier, TextIntent
+from middleware.models import CallRecord, CallOutcome, Deal, DealStatus
+from middleware.queue import CallQueue, QueueItem, QueueItemStatus
+from scenarios.base import ScenarioAction
 from scenarios.engine import ScenarioEngine
-from humanizer.humanizer import VoiceHumanizer
 
-
-# ══════════════════════════════════════════════════════════════════════
-#  Fixtures
-# ══════════════════════════════════════════════════════════════════════
 
 @pytest.fixture
-def cold_call_scenario():
-    """Create a cold call scenario for integration tests."""
-    states = {
-        "greeting": ScenarioState(
-            name="greeting",
-            prompt="Приветствие",
-            transitions=[
-                ScenarioTransition(intent_tag="удобно", target_state="offer"),
-                ScenarioTransition(intent_tag="неудобно", target_state="callback"),
-            ],
-        ),
-        "offer": ScenarioState(
-            name="offer",
-            prompt="Предложение",
-            transitions=[
-                ScenarioTransition(intent_tag="интересно", target_state="appointment"),
-                ScenarioTransition(intent_tag="отказ", target_state="farewell"),
-                ScenarioTransition(intent_tag="возражение_цена", target_state="objection"),
-            ],
-        ),
-        "appointment": ScenarioState(
-            name="appointment",
-            prompt="Назначение встречи",
-            is_terminal=True,
-        ),
-        "callback": ScenarioState(
-            name="callback",
-            prompt="Перезвонить",
-            is_terminal=True,
-        ),
-        "farewell": ScenarioState(
-            name="farewell",
-            prompt="Прощание",
-            is_terminal=True,
-        ),
-        "objection": ScenarioState(
-            name="objection",
-            prompt="Возражение",
-            transitions=[
-                ScenarioTransition(intent_tag="согласен", target_state="appointment"),
-                ScenarioTransition(intent_tag="отказ", target_state="farewell"),
-            ],
-        ),
-    }
+def queue(monkeypatch, isolated_repos):
+    queue = CallQueue()
+    monkeypatch.setattr(queue, "_is_calling_hours", lambda: True)
+    return queue
 
-    return Scenario(
-        name="cold_call",
-        description="Integration test scenario",
-        initial_state="greeting",
-        states=states,
+
+def voice(tag, text):
+    return YandexRealtimeClient._parse_intent(f"[INTENT:{tag}] {text}")
+
+
+def evaluate(intent, *, turns=1, attempts=0):
+    return ScenarioEngine().evaluate(intent, turns, attempts, scenario_name="cold_call")
+
+
+def save_result(repos, handler, *, status="completed"):
+    metrics = handler.metrics
+    record = CallRecord(
+        call_id=metrics.call_id, phone=metrics.phone, scenario=metrics.scenario,
+        deal_id=metrics.deal_id, status=status, outcome=metrics.outcome,
+        duration_s=metrics.duration_s, turns=metrics.turns,
+        hangup_cause=metrics.hangup_cause,
     )
+    record.intents = metrics.intents
+    identifier = repos.calls.create(record)
+    assert identifier > 0
+    return repos.calls.get_by_call_id(metrics.call_id)
 
-
-@pytest_asyncio.fixture
-async def db(tmp_path):
-    db_path = str(tmp_path / "integration_test.db")
-    database = Database(db_path=db_path)
-    await database.initialize()
-    yield database
-    await database.close()
-
-
-# ══════════════════════════════════════════════════════════════════════
-#  Test: full call lifecycle
-# ══════════════════════════════════════════════════════════════════════
 
 class TestFullCallLifecycle:
-    """Test the complete call lifecycle from queue to result."""
+    @pytest.mark.asyncio
+    async def test_successful_call_lifecycle(self, isolated_repos, queue):
+        phone = "79001234567"
+        deal_id = isolated_repos.deals.create(Deal(phone=phone))
+        item = QueueItem(phone=phone, deal_id=deal_id, scenario="cold_call")
+        queue.add(item)
+        assert queue.size == 1
+        assert queue.get_next() is item
+        assert item.status is QueueItemStatus.IN_PROGRESS
+        assert item.phone == phone
+        assert queue.get_next() is None
+        handler = CallHandler(CallConfig(phone=phone, deal_id=deal_id, record=False))
+        assert handler.state is CallState.IDLE
+        await handler._set_state(CallState.RINGING)
+        assert handler.state is CallState.RINGING
+        await handler._set_state(CallState.ACTIVE)
+        first = voice("question", "Да, расскажите")
+        second = voice("appointment", "Хочу записаться")
+        assert evaluate(first) is ScenarioAction.CONTINUE
+        assert evaluate(second) is ScenarioAction.CONTINUE
+        for intent in (first, second):
+            handler.metrics.turns += 1
+            await handler._handle_intent(intent)
+            assert handler.state is CallState.ACTIVE
+        # Current system intentionally cannot confirm an appointment without an
+        # authorized scheduling acknowledgement. Preserve this stricter invariant.
+        assert handler.metrics.outcome == "appointment_requested_unconfirmed"
+        await handler.handle_hangup_event("NORMAL_CLEARING")
+        await handler._cleanup()
+        assert handler.state is CallState.COMPLETED
+        saved = save_result(isolated_repos, handler)
+        assert saved.outcome == "appointment_requested_unconfirmed"
+        history = isolated_repos.calls.get_by_phone(phone)
+        assert len(history) == 1
+        assert history[0].call_id == handler.call_id
+        assert history[0].intents == ["question", "appointment"]
+        queue.mark_completed(phone, saved.outcome)
+        assert queue.current_item is None
+        assert item.status is QueueItemStatus.COMPLETED
+        deal = isolated_repos.deals.get_by_id(deal_id)
+        assert deal.status == DealStatus.NEW.value
+        assert deal.appointment_at is None
 
     @pytest.mark.asyncio
-    async def test_successful_call_lifecycle(self, db, cold_call_scenario):
-        """Test: enqueue → start → scenario → complete → save result."""
-        # 1. Enqueue a call
-        call_id = await db.enqueue_call("79001234567", scenario="cold_call")
-        assert call_id is not None
+    async def test_rejected_call_lifecycle(self, isolated_repos, queue):
+        phone = "79001111111"
+        deal_id = isolated_repos.deals.create(Deal(phone=phone))
+        item = QueueItem(phone=phone, deal_id=deal_id)
+        queue.add(item)
+        assert queue.get_next() is item
+        handler = CallHandler(CallConfig(phone=phone, deal_id=deal_id, record=False))
+        await handler._set_state(CallState.ACTIVE)
+        intent = voice("callback", "Перезвоните позже")
+        assert evaluate(intent) is ScenarioAction.HANGUP
+        await handler._handle_intent(intent)
+        assert handler.state is CallState.HANGING_UP
+        assert handler.metrics.outcome == "callback_requested_unconfirmed"
+        await handler._cleanup()
+        saved = save_result(isolated_repos, handler)
+        queue.mark_completed(phone, saved.outcome)
+        history = isolated_repos.calls.get_by_phone(phone)
+        assert len(history) == 1
+        assert history[0].outcome == "callback_requested_unconfirmed"
+        assert history[0].intents == ["callback"]
+        deal = isolated_repos.deals.get_by_id(deal_id)
+        assert deal.callback_at is None
+        assert deal.status == DealStatus.NEW.value
+        assert queue.current_item is None
 
-        # 2. Dequeue (simulating dialer picking it up)
-        call = await db.dequeue_call()
-        assert call is not None
-        assert call.phone == "79001234567"
-
-        # 3. Update to ringing
-        await db.update_call_status(call_id, "ringing")
-
-        # 4. Run scenario
-        engine = ScenarioEngine(cold_call_scenario)
-        assert engine.current_state == "greeting"
-
-        # Simulate conversation
-        classifier = IntentClassifier()
-
-        # Turn 1: User says it's convenient
-        intent1 = classifier.classify("[INTENT:удобно] Да, удобно говорить")
-        engine.process_intent(intent1.tag)
-        assert engine.current_state == "offer"
-
-        # Turn 2: User is interested
-        intent2 = classifier.classify("[INTENT:интересно] Расскажите подробнее")
-        engine.process_intent(intent2.tag)
-        assert engine.current_state == "appointment"
-
-        # 5. Save call result
-        result = CallResult(
-            call_id=call_id,
-            phone="79001234567",
-            scenario="cold_call",
-            status=CallStatus.COMPLETED,
-            duration_sec=120,
-            intents=[intent1.tag, intent2.tag],
-            result_state="appointment",
-        )
-        saved = await db.save_call_result(result)
-        assert saved is True
-
-        # 6. Verify history
-        history = await db.get_call_history("79001234567")
-        assert len(history) >= 1
-        assert history[0]["result_state"] == "appointment"
-
-    @pytest.mark.asyncio
-    async def test_rejected_call_lifecycle(self, db, cold_call_scenario):
-        """Test: enqueue → start → rejection → save result."""
-        call_id = await db.enqueue_call("79001111111", scenario="cold_call")
-        await db.dequeue_call()
-        await db.update_call_status(call_id, "ringing")
-
-        engine = ScenarioEngine(cold_call_scenario)
-        intent = IntentClassifier().classify("[INTENT:неудобно] Нет, неудобно")
-        engine.process_intent(intent.tag)
-        assert engine.current_state == "callback"
-
-        result = CallResult(
-            call_id=call_id,
-            phone="79001111111",
-            scenario="cold_call",
-            status=CallStatus.COMPLETED,
-            duration_sec=30,
-            intents=["неудобно"],
-            result_state="callback",
-        )
-        await db.save_call_result(result)
-
-        history = await db.get_call_history("79001111111")
-        assert len(history) >= 1
-
-
-# ══════════════════════════════════════════════════════════════════════
-#  Test: scenario state transitions during call
-# ══════════════════════════════════════════════════════════════════════
 
 class TestScenarioTransitionsDuringCall:
-    """Test scenario engine transitions during a live call."""
+    def test_keyword_intent_transitions(self):
+        classified = TextClassifier().classify("Да, согласен")
+        assert isinstance(classified, ClassificationResult)
+        assert classified.intent is TextIntent.CONFIRMATION
+        assert classified.confidence == 1.0
+        assert classified.suggested_action == "escalate"
+        # Text classification and voice tags are distinct contracts. Neither a
+        # text agreement nor a voice agreement creates a confirmed appointment.
+        result = IntentResult(intent="agree", text="Да, согласен")
+        assert evaluate(result) is ScenarioAction.CONTINUE
 
-    def test_keyword_intent_transitions(self, cold_call_scenario):
-        """Test using keyword-based (non-explicit) intent classification."""
-        engine = ScenarioEngine(cold_call_scenario)
-        classifier = IntentClassifier()
+    def test_explicit_intent_transitions(self):
+        question = voice("question", "Расскажите")
+        refusal = voice("refusal", "Нет, спасибо")
+        assert question.intent == "question"
+        assert refusal.intent == "refusal"
+        assert evaluate(question) is ScenarioAction.CONTINUE
+        assert evaluate(refusal) is ScenarioAction.HANGUP
 
-        # Keyword "да" → "согласен", but greeting expects "удобно"
-        intent = classifier.classify("Да, удобно")
-        assert intent.tag == "согласен"  # keyword match
-        # "согласен" doesn't match any transition from greeting
-        state = engine.process_intent(intent.tag)
-        # Should stay in greeting (no matching transition)
-        assert engine.current_state == "greeting"
-
-    def test_explicit_intent_transitions(self, cold_call_scenario):
-        """Test using explicit [INTENT:tag] for precise routing."""
-        engine = ScenarioEngine(cold_call_scenario)
-
-        engine.process_intent("удобно")
-        assert engine.current_state == "offer"
-
-        engine.process_intent("отказ")
-        assert engine.current_state == "farewell"
-
-
-# ══════════════════════════════════════════════════════════════════════
-#  Test: intent routing through middleware
-# ══════════════════════════════════════════════════════════════════════
 
 class TestIntentRouting:
-    """Test intent classification and routing."""
-
     def test_classify_and_route_explicit(self):
-        classifier = IntentClassifier()
-        result = classifier.classify("[INTENT:возражение_цена] Это дорого")
-        assert result.tag == "возражение_цена"
-        assert result.confidence == 1.0
+        result = voice("expensive", "Это дорого")
+        assert isinstance(result, IntentResult)
+        assert result.intent == "expensive"
+        assert result.text == "Это дорого"
+        assert evaluate(result) is ScenarioAction.PUSH
+        assert evaluate(result, attempts=1) is ScenarioAction.CONTINUE
+        untagged = YandexRealtimeClient._parse_intent("Это дорого")
+        assert untagged.intent == "unknown"
+        assert untagged.text == "Это дорого"
 
     def test_classify_and_route_keyword(self):
-        classifier = IntentClassifier()
-        result = classifier.classify("Дорого!")
-        assert result.tag == "возражение_цена"
-        assert result.confidence == 0.7
+        result = TextClassifier().classify("Дорого!")
+        assert isinstance(result, ClassificationResult)
+        assert result.intent is TextIntent.PRICE_INQUIRY
+        assert result.confidence == 1.0
+        assert result.keywords_matched == ["дорого"]
+        assert result.suggested_action == "auto_reply"
 
-
-# ══════════════════════════════════════════════════════════════════════
-#  Test: call result saving
-# ══════════════════════════════════════════════════════════════════════
 
 class TestCallResultSaving:
-    """Test that call results are correctly saved and retrievable."""
+    def test_result_with_intents_saved(self, isolated_repos):
+        record = CallRecord(call_id="intent-test-1", phone="79001234567",
+                            scenario="cold_call", status="completed",
+                            outcome="appointment_requested_unconfirmed", duration_s=90)
+        record.intents = ["question", "agree", "appointment"]
+        assert isolated_repos.calls.create(record) > 0
+        history = isolated_repos.calls.get_by_phone(record.phone)
+        assert len(history) == 1
+        assert isinstance(history[0].intents, list)
+        assert history[0].intents == record.intents
+        assert history[0].outcome == record.outcome
+        assert history[0].duration_s == 90
 
-    @pytest.mark.asyncio
-    async def test_result_with_intents_saved(self, db):
-        result = CallResult(
-            call_id="intent-test-1",
-            phone="79001234567",
-            scenario="cold_call",
-            status=CallStatus.COMPLETED,
-            duration_sec=90,
-            intents=["удобно", "интересно", "подтвердил"],
-            result_state="appointment",
-        )
-        await db.save_call_result(result)
-        history = await db.get_call_history("79001234567")
-        assert len(history) >= 1
-        assert isinstance(history[0]["intents"], list)
-        assert "удобно" in history[0]["intents"]
-
-    @pytest.mark.asyncio
-    async def test_failed_call_result(self, db):
-        result = CallResult(
-            call_id="failed-test-1",
-            phone="79009999999",
-            scenario="cold_call",
-            status=CallStatus.NO_ANSWER,
-            duration_sec=0,
-            intents=[],
-            result_state="",
-        )
-        saved = await db.save_call_result(result)
-        assert saved is True
+    def test_failed_call_result(self, isolated_repos):
+        record = CallRecord(call_id="failed-test-1", phone="79009999999",
+                            scenario="cold_call", status="failed",
+                            outcome=CallOutcome.NO_ANSWER.value, duration_s=0)
+        assert isolated_repos.calls.create(record) > 0
+        saved = isolated_repos.calls.get_by_call_id(record.call_id)
+        assert saved is not None
+        assert saved.status == "failed"
+        assert saved.outcome == "no_answer"
+        assert saved.duration_s == 0
+        assert saved.intents == []

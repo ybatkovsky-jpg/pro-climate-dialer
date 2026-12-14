@@ -73,6 +73,8 @@ class Bitrix24Client:
         Bitrix24 sends auth tokens when the app is first installed.
         We store these tokens for future API calls.
         """
+        if not params.get("AUTH_ID") or not params.get("REFRESH_ID"):
+            raise ValueError("Missing Bitrix24 access or refresh token")
         tokens = B24Tokens(
             access_token=params.get("AUTH_ID", ""),
             refresh_token=params.get("REFRESH_ID", ""),
@@ -315,8 +317,9 @@ class Bitrix24Client:
         """
         Sync call results back to Bitrix24.
 
-        Updates the deal stage, adds a timeline comment, and
-        (optionally) uploads the recording to Disk.
+        Adds a timeline comment and updates the deal stage when appropriate.
+        Recording delivery to Bitrix24 Disk is NOT IMPLEMENTED and is not
+        connected to this production result path.
         """
         if not call_metrics.deal_id:
             return False
@@ -375,9 +378,10 @@ class Bitrix24Client:
     async def upload_recording(self, deal_id: str, file_path: str,
                                file_name: Optional[str] = None) -> bool:
         """
-        Upload a call recording to Bitrix24 Disk.
+        INCOMPLETE: legacy recording-reference helper, not a Disk upload.
 
-        The recording is stored in a folder linked to the deal.
+        True only confirms the reference comment. No file is transferred,
+        no file_id exists, and sync_call_result does not invoke this helper.
         """
         if not os.path.exists(file_path):
             logger.error("Recording file not found: %s", file_path)
@@ -388,9 +392,10 @@ class Bitrix24Client:
         # 1. disk.storage.uploadfile
         # 2. Upload file to returned URL
         name = file_name or os.path.basename(file_path)
-        comment = f"🎙 Запись звонка: {name} (сервер: {file_path})"
-        await self.add_deal_comment(deal_id, comment)
-        logger.info("Recording reference added to B24 deal %s", deal_id)
+        comment = f"🎙 Запись звонка: {name} (файл не загружен в Bitrix24 Disk)"
+        if not await self.add_deal_comment(deal_id, comment):
+            return False
+        logger.info("Recording reference added to B24 deal %s (Disk upload incomplete)", deal_id)
         return True
 
 

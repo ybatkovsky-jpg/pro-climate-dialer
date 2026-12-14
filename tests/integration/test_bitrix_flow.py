@@ -1,198 +1,213 @@
-"""
-Integration tests for Bitrix24 integration.
-
-Tests cover:
-- Webhook handling
-- Deal update flow
-- Recording upload flow
-"""
+"""Offline integration of the active Bitrix24 client and inbound webhook routes."""
+import time
+from unittest.mock import AsyncMock
 
 import pytest
-from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, MagicMock, patch
 
-from middleware.bitrix import BitrixClient, BitrixWebhookHandler
-from middleware.models import BitrixToken, DealData
+from middleware.models import Deal, DealStatus
+from middleware.classifier import ClassificationResult, TextIntent, TextClassifier
+from middleware.whatcrm import WhatCRMClient
+import middleware.api as api
 
 
-# ══════════════════════════════════════════════════════════════════════
-#  Fixtures
-# ══════════════════════════════════════════════════════════════════════
-
-@pytest.fixture
-def sample_token():
-    return BitrixToken(
-        access_token="test_access_token",
-        refresh_token="test_refresh_token",
-        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
-        client_id="test_client_id",
-        client_secret="test_client_secret",
-        portal="test.bitrix24.ru",
+def assert_rest_call(transport, method, params):
+    transport.session.post.assert_called_once_with(
+        f"https://test.bitrix24.ru/rest/{method}",
+        json={**params, "auth": "offline-access"},
     )
 
-
-@pytest.fixture
-def mock_bitrix_client(sample_token):
-    """BitrixClient with mocked HTTP client."""
-    client = BitrixClient(
-        portal="test.bitrix24.ru",
-        client_id="test_client_id",
-        client_secret="test_client_secret",
-        tokens=sample_token,
-    )
-    # Mock the HTTP client
-    client._http = AsyncMock()
-    return client
-
-
-@pytest.fixture
-def webhook_handler():
-    return BitrixWebhookHandler(client=None)
-
-
-# ══════════════════════════════════════════════════════════════════════
-#  Test: webhook handling
-# ══════════════════════════════════════════════════════════════════════
 
 class TestWebhookHandling:
-    """Tests for Bitrix24 webhook event processing."""
-
-    def test_install_handler_extracts_tokens(self, webhook_handler):
-        request_data = {
-            "auth": {
-                "access_token": "new_access",
-                "refresh_token": "new_refresh",
-                "expires_in": 3600,
-                "client_id": "app_id",
-                "client_secret": "app_secret",
-                "domain": "mycompany.bitrix24.ru",
-            }
-        }
-        token = webhook_handler.handle_install(request_data)
+    def test_install_handler_extracts_tokens(self, crm_transport):
+        before = time.time()
+        token = crm_transport.client.handle_install({
+            "AUTH_ID": "new_access", "REFRESH_ID": "new_refresh",
+            "AUTH_EXPIRES": 3600, "DOMAIN": "mycompany.bitrix24.ru",
+            "member_id": "member-1",
+        })
         assert token.access_token == "new_access"
         assert token.refresh_token == "new_refresh"
-        assert token.portal == "mycompany.bitrix24.ru"
+        assert token.domain == "mycompany.bitrix24.ru"
+        assert token.member_id == "member-1"
+        assert before + 3600 <= token.expires_at <= time.time() + 3600
+        assert crm_transport.store.load_tokens() == token
+        crm_transport.session.post.assert_not_called()
 
-    def test_install_handler_missing_token_raises(self, webhook_handler):
-        request_data = {
-            "auth": {
-                "access_token": "",  # Missing
-                "refresh_token": "new_refresh",
-            }
-        }
+    def test_install_handler_missing_token_raises(self, crm_transport):
+        original = crm_transport.store.load_tokens()
         with pytest.raises(ValueError, match="Missing"):
-            webhook_handler.handle_install(request_data)
+            crm_transport.client.handle_install({
+                "AUTH_ID": "", "REFRESH_ID": "new_refresh",
+                "DOMAIN": "mycompany.bitrix24.ru",
+            })
+        assert crm_transport.store.load_tokens() == original
+        crm_transport.session.post.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_handle_event_without_client(self, webhook_handler):
-        """Events should be handled gracefully when no client is configured."""
-        # Should not raise
-        await webhook_handler.handle_event("ONCRMDEAL_UPDATE", {
-            "FIELDS": {"ID": "123"}
-        })
+    async def test_handle_event_without_client(self, crm_transport, isolated_repos):
+        # The old separate webhook-handler class is gone. An incomplete deal
+        # event must be ignored before any external client or DB is touched.
+        assert await crm_transport.client.handle_event(
+            "onCrmDealUpdate", {"data": {"FIELDS": {}}}
+        ) is None
+        crm_transport.session.post.assert_not_called()
+        assert isolated_repos.deals.get_by_status("new") == []
 
     @pytest.mark.asyncio
-    async def test_handle_non_deal_event(self, mock_bitrix_client):
-        handler = BitrixWebhookHandler(client=mock_bitrix_client)
-        result = await mock_bitrix_client.handle_webhook({
-            "event": "UNKNOWN_EVENT",
-            "data": {},
+    async def test_handle_non_deal_event(self, crm_transport, api_client, monkeypatch):
+        monkeypatch.setattr(api, "bitrix_client", crm_transport.client)
+        assert await crm_transport.client.handle_event("UNKNOWN_EVENT", {}) is None
+        response = await api_client.post("/b24/handler", json={
+            "event": "UNKNOWN_EVENT", "data": {},
         })
-        assert result is None
+        assert response.status_code == 200
+        assert response.json() == {"status": "ok"}
+        crm_transport.session.post.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_whatcrm_webhook_persists_and_classifies(self, isolated_repos, api_client, monkeypatch):
+        phone = "79001234567"
+        deal_id = isolated_repos.deals.create(Deal(phone=phone))
+        client = WhatCRMClient()
+        send = AsyncMock(return_value="offline-message")
+        monkeypatch.setattr(client, "send_message", send)
+        monkeypatch.setattr(api, "whatcrm_client", client)
+        message = "Сколько стоит кондиционер?"
+        classified = TextClassifier().classify(message)
+        assert isinstance(classified, ClassificationResult)
+        assert classified.intent is TextIntent.PRICE_INQUIRY
+        assert classified.confidence == 1.0
+        response = await api_client.post("/webhook/whatcrm", json={
+            "event": "message.received",
+            "data": {"sender_phone": phone, "text": message,
+                     "channel": "telegram", "message_id": "incoming-1"},
+        })
+        assert response.status_code == 200
+        assert response.json() == {"status": "processed", "intent": "price", "requires_review": False}
+        records = isolated_repos.messages.get_by_deal(deal_id)
+        assert len(records) == 1
+        assert (records[0].phone, records[0].text, records[0].channel, records[0].direction) == (
+            phone, message, "telegram", "inbound"
+        )
+        send.assert_awaited_once()
+        reply = send.await_args.args[0]
+        assert reply.phone == phone and reply.channel == "telegram"
+        assert reply.text == TextClassifier().get_auto_reply(TextIntent.PRICE_INQUIRY)
+        assert isolated_repos.deals.get_by_id(deal_id).status == DealStatus.NEW.value
 
-# ══════════════════════════════════════════════════════════════════════
-#  Test: deal update flow
-# ══════════════════════════════════════════════════════════════════════
+    @pytest.mark.asyncio
+    async def test_whatcrm_callback_is_not_confirmed(self, isolated_repos, api_client, monkeypatch):
+        phone = "79001234568"
+        deal_id = isolated_repos.deals.create(Deal(phone=phone))
+        client = WhatCRMClient()
+        send = AsyncMock(return_value="offline-message")
+        monkeypatch.setattr(client, "send_message", send)
+        monkeypatch.setattr(api, "whatcrm_client", client)
+        response = await api_client.post("/webhook/whatcrm", json={
+            "event": "message.received", "data": {
+                "sender_phone": phone, "text": "Перезвоните позже",
+                "channel": "max", "message_id": "incoming-2",
+            },
+        })
+        assert response.status_code == 200
+        assert response.json() == {"status": "processed", "intent": "callback", "requires_review": True}
+        deal = isolated_repos.deals.get_by_id(deal_id)
+        assert deal.status == DealStatus.NEW.value
+        assert deal.callback_at is None
+        assert len(isolated_repos.messages.get_by_deal(deal_id)) == 1
+        send.assert_not_awaited()
+        ignored = await api_client.post("/webhook/whatcrm", json={"event": "message.delivered"})
+        assert ignored.status_code == 200
+        assert ignored.json() == {"status": "ignored"}
+        assert len(isolated_repos.messages.get_by_deal(deal_id)) == 1
+
 
 class TestDealUpdateFlow:
-    """Tests for deal update operations via Bitrix24 API."""
+    @pytest.mark.asyncio
+    async def test_get_deal_parses_response(self, crm_transport):
+        raw = {"ID": "42", "TITLE": "Кондиционер для офиса", "STAGE_ID": "NEW",
+               "ASSIGNED_BY_ID": "1", "PHONE": [{"VALUE": "79001234567"}]}
+        crm_transport.response.json.return_value = {"result": raw}
+        deal = await crm_transport.client.get_deal("42")
+        assert deal == raw
+        assert deal["ID"] == "42"
+        assert deal["TITLE"] == "Кондиционер для офиса"
+        assert deal["STAGE_ID"] == "NEW"
+        assert deal["PHONE"][0]["VALUE"] == "79001234567"
+        assert_rest_call(crm_transport, "crm.deal.get", {"id": "42"})
 
     @pytest.mark.asyncio
-    async def test_get_deal_parses_response(self, mock_bitrix_client):
-        """Test that get_deal correctly parses the Bitrix24 API response."""
-        mock_response = MagicMock()
-        mock_response.raise_for_status = MagicMock()
-        mock_response.json.return_value = {
-            "result": {
-                "ID": "42",
-                "TITLE": "Кондиционер для офиса",
-                "STAGE_ID": "NEW",
-                "ASSIGNED_BY_ID": "1",
-                "PHONE": [{"VALUE": "79001234567"}],
-            }
-        }
-        mock_bitrix_client._http.get = AsyncMock(return_value=mock_response)
+    async def test_parse_deal_with_contact_name(self, crm_transport):
+        # get_deal now returns the raw CRM mapping, not a deleted DealData DTO.
+        raw = {"ID": "55", "TITLE": "Test", "STAGE_ID": "WON",
+               "CONTACT_NAME": "Иван Петров", "PHONE": [{"VALUE": "79123456789"}]}
+        crm_transport.response.json.return_value = {"result": raw}
+        deal = await crm_transport.client.get_deal("55")
+        assert deal == raw
+        assert deal["CONTACT_NAME"] == "Иван Петров"
+        assert deal["PHONE"][0]["VALUE"] == "79123456789"
+        assert_rest_call(crm_transport, "crm.deal.get", {"id": "55"})
 
-        deal = await mock_bitrix_client.get_deal("42")
+    @pytest.mark.asyncio
+    async def test_parse_deal_with_custom_fields(self, crm_transport):
+        raw = {"ID": "66", "TITLE": "Test", "STAGE_ID": "NEW",
+               "UF_CRM_CUSTOM_FIELD": "custom_value"}
+        crm_transport.response.json.return_value = {"result": raw}
+        deal = await crm_transport.client.get_deal("66")
+        assert deal == raw
+        assert "UF_CRM_CUSTOM_FIELD" in deal
+        assert deal["UF_CRM_CUSTOM_FIELD"] == "custom_value"
+        assert_rest_call(crm_transport, "crm.deal.get", {"id": "66"})
+
+    @pytest.mark.asyncio
+    async def test_deal_event_synchronizes_real_repository(self, crm_transport, isolated_repos, api_client, monkeypatch):
+        monkeypatch.setattr(api, "bitrix_client", crm_transport.client)
+        raw = {"ID": "77", "TITLE": "Тест", "STAGE_ID": "NEW",
+               "PHONE": [{"VALUE": "79000000077"}]}
+        crm_transport.response.json.return_value = {"result": raw}
+        # Current handler expects the event data envelope within its data argument.
+        payload = {"event": "onCrmDealUpdate", "data": {"data": {"FIELDS": {"ID": "77"}}}}
+        response = await api_client.post("/b24/handler", json=payload)
+        assert response.status_code == 200
+        assert response.json() == {"status": "ok"}
+        deal = isolated_repos.deals.get_by_bitrix_id("77")
         assert deal is not None
-        assert deal.deal_id == "42"
-        assert deal.title == "Кондиционер для офиса"
-        assert deal.stage == "NEW"
-        assert deal.contact_phone == "79001234567"
+        assert deal.phone == "79000000077"
+        assert deal.source == "bitrix"
+        assert deal.status == DealStatus.NEW.value
+        raw["STAGE_ID"] = "WON"
+        response = await api_client.post("/b24/handler", json=payload)
+        assert response.status_code == 200
+        updated = isolated_repos.deals.get_by_bitrix_id("77")
+        assert updated.id == deal.id
+        assert updated.status == DealStatus.CLOSED_WON.value
+        assert crm_transport.session.post.call_count == 2
 
-    @pytest.mark.asyncio
-    async def test_parse_deal_with_contact_name(self, mock_bitrix_client):
-        raw = {
-            "ID": "55",
-            "TITLE": "Test",
-            "STAGE_ID": "WON",
-            "CONTACT_NAME": "Иван Петров",
-            "PHONE": [{"VALUE": "79123456789"}],
-        }
-        deal = BitrixClient._parse_deal(raw)
-        assert deal.contact_name == "Иван Петров"
-        assert deal.contact_phone == "79123456789"
-
-    @pytest.mark.asyncio
-    async def test_parse_deal_with_custom_fields(self, mock_bitrix_client):
-        raw = {
-            "ID": "66",
-            "TITLE": "Test",
-            "STAGE_ID": "NEW",
-            "UF_CRM_CUSTOM_FIELD": "custom_value",
-        }
-        deal = BitrixClient._parse_deal(raw)
-        assert "UF_CRM_CUSTOM_FIELD" in deal.custom_fields
-        assert deal.custom_fields["UF_CRM_CUSTOM_FIELD"] == "custom_value"
-
-
-# ══════════════════════════════════════════════════════════════════════
-#  Test: recording upload flow
-# ══════════════════════════════════════════════════════════════════════
 
 class TestRecordingUpload:
-    """Tests for call recording upload to Bitrix24."""
+    @pytest.mark.asyncio
+    async def test_upload_nonexistent_file_fails(self, crm_transport, tmp_path):
+        assert await crm_transport.client.upload_recording(
+            deal_id="42", file_path=str(tmp_path / "missing.wav")
+        ) is False
+        crm_transport.session.post.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_upload_nonexistent_file_fails(self, mock_bitrix_client):
-        result = await mock_bitrix_client.upload_recording(
-            deal_id="42",
-            file_path="/nonexistent/file.wav",
-        )
-        assert result is False
+    async def test_upload_recording_with_file(self, crm_transport, tmp_path):
+        """Legacy method only adds a reference comment, NOT a Disk upload."""
+        wav = tmp_path / "recording.wav"
+        wav.write_bytes(b"RIFF" + b"\x00" * 100)
+        assert await crm_transport.client.upload_recording("42", str(wav)) is True
+        assert_rest_call(crm_transport, "crm.timeline.comment.add", {"fields": {
+            "ENTITY_ID": "42", "ENTITY_TYPE": "deal",
+            "COMMENT": "🎙 Запись звонка: recording.wav (файл не загружен в Bitrix24 Disk)",
+        }})
+        assert "disk.storage.uploadfile" not in repr(crm_transport.session.post.call_args)
 
     @pytest.mark.asyncio
-    async def test_upload_recording_with_file(self, mock_bitrix_client, tmp_path):
-        """Test uploading a real file (mocking the HTTP calls)."""
-        # Create a dummy WAV file
-        wav_file = tmp_path / "recording.wav"
-        wav_file.write_bytes(b"RIFF" + b"\x00" * 100)
-
-        # Mock the internal API calls
-        mock_bitrix_client._call_api = AsyncMock(side_effect=[
-            {"ID": "1"},  # deal.get response
-            [{"ID": "1", "NAME": "CRM"}],  # storage list
-        ])
-
-        # Mock the file upload POST
-        mock_response = MagicMock()
-        mock_response.raise_for_status = MagicMock()
-        mock_response.json.return_value = {"result": {"ID": "file_1"}}
-        mock_bitrix_client._http.post = AsyncMock(return_value=mock_response)
-
-        result = await mock_bitrix_client.upload_recording(
-            deal_id="42",
-            file_path=str(wav_file),
-        )
-        assert result is True
+    async def test_recording_reference_failure_is_not_success(self, crm_transport, tmp_path):
+        wav = tmp_path / "recording.wav"
+        wav.write_bytes(b"RIFF" + b"\x00" * 100)
+        crm_transport.response.json.return_value = {"result": False}
+        assert await crm_transport.client.upload_recording("42", str(wav)) is False
+        assert crm_transport.session.post.call_count == 1
