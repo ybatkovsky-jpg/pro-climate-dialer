@@ -36,6 +36,7 @@ class MediaBridge:
         self._failure = None
         self._started = False
         self._start_attempted = False
+        self._terminal_confirmed = False
         self._last_send = None
         self.frames_in = self.frames_out = 0
 
@@ -153,10 +154,17 @@ class MediaBridge:
             self.frames_out += 1
             self._last_send = asyncio.get_running_loop().time() + len(pcm) / 16000
 
+    def mark_terminal(self):
+        """Only called after a correlated terminal ESL event."""
+        self._terminal_confirmed = True
+        self.closed.set()
+
     async def flush(self):
         # Command ACK proves acceptance, not audible stop or TCP ordering.
         # Callers must cancel the producer first; no subsequent PCM until ACK.
         async with self._send_lock:
+            if self._terminal_confirmed:
+                return
             if self.closed.is_set() or not self._started:
                 raise ConnectionError("cannot confirm playback flush")
             try:
@@ -169,7 +177,7 @@ class MediaBridge:
     async def close(self, *, terminal_confirmed=False):
         self.closed.set()
         try:
-            if self._start_attempted and not terminal_confirmed:
+            if self._start_attempted and not (terminal_confirmed or self._terminal_confirmed):
                 await self._command(f"uuid_audio_stream {self.uuid} stop")
         finally:
             try:
