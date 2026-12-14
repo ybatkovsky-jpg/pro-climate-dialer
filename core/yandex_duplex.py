@@ -1,0 +1,209 @@
+"""Yandex Realtime audio-in/audio-out staging profile.
+
+Protocol: official /v1/realtime/openai session.update, server VAD and
+response.output_audio.delta. No separate text/TTS request or tool execution.
+A fresh, confirmed 8 kHz session is required before accepting telephone audio.
+"""
+import asyncio
+import base64
+import json
+import re
+from contextlib import asynccontextmanager
+from urllib.parse import urlencode
+
+import aiohttp
+
+from .audio_playback import AudioPlayback
+from .streaming_contracts import TELEPHONY_PCM
+
+
+class YandexDuplex:
+    input_format = output_format = TELEPHONY_PCM
+
+    def __init__(self, folder, key, model, voice):
+        if not isinstance(folder, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", folder):
+            raise ValueError("explicit Yandex folder required")
+        if not isinstance(key, str) or not key or any(c in key for c in "\r\n"):
+            raise ValueError("Yandex API key required")
+        if not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)?", model):
+            raise ValueError("explicit model identifier required")
+        if not isinstance(voice, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", voice):
+            raise ValueError("explicit compatible voice required")
+        self.url = "wss://ai.api.cloud.yandex.net/v1/realtime/openai?" + urlencode({
+            "model": f"gpt://{folder}/{model}"})
+        self._key = key
+        self.model = model
+        self.voice = voice
+
+    def config(self):
+        session = {
+            "type": "realtime",
+            "instructions": (
+                "Ты автоматический голосовой помощник компании Про Климат. "
+                "Начни с короткого приветствия, говори по-русски естественно. "
+                "Один вопрос за раз. Уточняй потребность клиента. "
+                "Это испытание: не называй неподтверждённые цены, скидки, наличие, "
+                "не принимай заказы, не обещай звонок. Не произноси служебные теги."
+            ),
+            "output_modalities": ["audio"],
+            "audio": {
+                "input": {"format": {"type": "audio/pcm", "rate": 8000},
+                          "languages": ["ru-RU"],
+                          "turn_detection": {"type": "server_vad",
+                                             "threshold": 0.5, "silence_duration_ms": 400}},
+                "output": {"format": {"type": "audio/pcm", "rate": 8000},
+                           "voice": self.voice},
+            },
+            "max_output_tokens": 160,
+            "tools": [],
+        }
+        if self.model.split("/")[0] == "speech-realtime-max-tts-live":
+            session["reasoning"] = {"effort": "none"}
+        return {"type": "session.update", "session": session}
+
+    @staticmethod
+    async def event(ws):
+        msg = await ws.receive()
+        if msg.type != aiohttp.WSMsgType.TEXT:
+            raise ConnectionError("Yandex realtime connection closed or non-JSON event")
+        event = json.loads(msg.data)
+        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+            raise ValueError("invalid Yandex event")
+        if event["type"] == "error":
+            # Never include raw provider messages, which may contain secrets or speech.
+            raise ConnectionError("Yandex realtime error")
+        return event
+
+    async def configure(self, ws):
+        await ws.send_json(self.config())
+        async with asyncio.timeout(10):
+            while True:
+                event = await self.event(ws)
+                if event["type"] == "session.updated":
+                    session = event["session"]
+                    for direction in ("input", "output"):
+                        fmt = session["audio"][direction]["format"]
+                        if fmt.get("type") != "audio/pcm" or fmt.get("rate") != 8000:
+                            raise ValueError("Yandex did not confirm telephone PCM format")
+                    if session.get("output_modalities") != ["audio"]:
+                        raise ValueError("Yandex did not confirm audio output")
+                    return
+
+    @asynccontextmanager
+    async def connect(self):
+        timeout = aiohttp.ClientTimeout(total=None, connect=10, sock_connect=10)
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=False,
+                                         headers={"Authorization": "Api-Key " + self._key}) as http:
+            async with http.ws_connect(self.url, heartbeat=20, max_msg_size=1024*1024) as ws:
+                await self.configure(ws)
+                yield ws
+
+    async def converse(self, ws, media):
+        """One session; provider VAD interrupts audio, not inbound capture."""
+        playback = AudioPlayback(media.write, max_bytes=128000, timeout=2)
+        playback.start()
+        active_id = None
+        interrupted = 0
+        responses = 0
+        input_bytes = 0
+        output_bytes = 0
+        discard_bytes = 0
+        tail = b""
+
+        async def send_input():
+            nonlocal input_bytes
+            while True:
+                pcm = await media.receive()
+                if not isinstance(pcm, bytes) or len(pcm) != 320:
+                    raise ValueError("invalid telephone PCM frame")
+                await asyncio.wait_for(ws.send_json({
+                    "type": "input_audio_buffer.append",
+                    "audio": base64.b64encode(pcm).decode("ascii"),
+                }), 2)
+                input_bytes += len(pcm)
+
+        async def clear():
+            nonlocal active_id, interrupted, tail
+            active_id = None
+            tail = b""
+            await playback.interrupt()
+            if playback.failed:
+                raise ConnectionError("Yandex playback failed")
+            await asyncio.wait_for(media.flush(), 2)
+            interrupted += 1
+
+        async def receive_output():
+            nonlocal active_id, responses, output_bytes, discard_bytes, tail
+            while True:
+                event = await self.event(ws)
+                kind = event["type"]
+                if kind == "input_audio_buffer.speech_started":
+                    # Server VAD owns response cancellation. Do not send an
+                    # additional cancel for a response it has already cancelled.
+                    if active_id is not None or playback.pending_bytes:
+                        await clear()
+                elif kind == "response.created":
+                    identifier = event.get("response", {}).get("id")
+                    if not isinstance(identifier, str) or not identifier or active_id is not None:
+                        raise ValueError("invalid or overlapping realtime response")
+                    active_id = identifier
+                    tail = b""
+                    responses += 1
+                elif kind == "response.output_audio.delta":
+                    encoded = event.get("delta")
+                    if not isinstance(encoded, str) or len(encoded) > 262144:
+                        raise ValueError("invalid Yandex audio delta")
+                    raw = base64.b64decode(encoded, validate=True)
+                    if active_id is None or event.get("response_id") != active_id:
+                        discard_bytes += len(raw)
+                        continue
+                    data = tail + raw
+                    size = len(data) - len(data) % 320
+                    for offset in range(0, size, 320):
+                        playback.submit(data[offset:offset+320])
+                    tail = data[size:]
+                    output_bytes += len(raw)
+                elif kind == "response.done":
+                    response = event.get("response", {})
+                    if response.get("status") in ("failed", "incomplete"):
+                        raise ConnectionError("Yandex response did not complete")
+                    if active_id is not None and response.get("id") == active_id:
+                        if response.get("status") == "cancelled":
+                            await clear()
+                        elif response.get("status") == "completed":
+                            if len(tail) % 2:
+                                raise ValueError("truncated Yandex PCM sample")
+                            if tail:
+                                playback.submit(tail)
+                            tail = b""
+                            active_id = None
+                        else:
+                            raise ValueError("unknown Yandex terminal status")
+                elif kind.startswith("response.function_call") or kind.startswith("response.mcp_call"):
+                    raise ValueError("tools are not enabled in staging")
+                elif kind == "response.output_item.done":
+                    if event.get("item", {}).get("type") in ("function_call", "mcp_call"):
+                        raise ValueError("tools are not enabled in staging")
+
+        async def watch_playback():
+            while True:
+                await asyncio.sleep(.02)
+                if playback.failed or playback.task.done():
+                    raise ConnectionError("Yandex playback failed")
+
+        try:
+            # Request initial greeting; then server VAD handles following turns.
+            await asyncio.wait_for(ws.send_json({"type": "response.create"}), 2)
+            async with asyncio.TaskGroup() as group:
+                group.create_task(send_input())
+                group.create_task(receive_output())
+                group.create_task(watch_playback())
+        finally:
+            await playback.close()
+            # Close paths in the caller stop the media bridge; an actual
+            # terminal ESL event is needed to release the durable reservation.
+            self.last_metrics = {
+                "input_pcm_bytes": input_bytes, "output_pcm_bytes": output_bytes,
+                "discarded_provider_bytes": discard_bytes, "responses": responses,
+                "interruptions": interrupted, "playback": playback.metrics_summary(),
+            }
