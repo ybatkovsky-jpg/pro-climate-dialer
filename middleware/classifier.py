@@ -168,7 +168,7 @@ class TextClassifier:
         stop = re.search(r"\b(?:не звоните|не надо звонить|не звонить|не беспокойте|не связывайтесь|не пишите|не надо писать|удалите мой номер|не присылайте)\b", text_lower)
         if stop:
             return ClassificationResult(TextIntent.DO_NOT_CONTACT, 1.0, [stop.group()], "escalate")
-        refusal = re.search(r"\b(?:не нужн\w*|не интерес\w*|отказыва\w*|не хочу|передумал\w*|не актуальн\w*|нет[ ,]+спасибо)\b", text_lower)
+        refusal = re.search(r"\b(?:не нуж(?:ен|н\w*)|не интерес\w*|отказыва\w*|не хочу|передумал\w*|не актуальн\w*|нет[ ,]+спасибо)\b", text_lower)
         if refusal:
             return ClassificationResult(TextIntent.REFUSAL, 1.0, [refusal.group()], "escalate")
         price = re.search(r"\b(?:цен[аеуы]|стоимост\w*|сколько\s+стоит|дорого|дешев\w*)\b", text_lower)
