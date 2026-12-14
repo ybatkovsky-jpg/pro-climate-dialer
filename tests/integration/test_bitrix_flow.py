@@ -211,3 +211,25 @@ class TestRecordingUpload:
         crm_transport.response.json.return_value = {"result": False}
         assert await crm_transport.client.upload_recording("42", str(wav)) is False
         assert crm_transport.session.post.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["query", "event"])
+async def test_invalid_install_returns_400_without_token_overwrite(
+    route, crm_transport, api_client, monkeypatch, caplog
+):
+    monkeypatch.setattr(api, "bitrix_client", crm_transport.client)
+    original = crm_transport.store.load_tokens()
+    params = {"REFRESH_ID": "offline-new-refresh", "DOMAIN": "test.bitrix24.ru"}
+    if route == "query":
+        response = await api_client.get("/b24/install", params=params)
+    else:
+        response = await api_client.post("/b24/handler", json={
+            "event": "onAppInstall", "data": {"auth": params},
+        })
+    assert response.status_code == 400
+    assert response.json() == {"detail": "Invalid Bitrix24 installation parameters"}
+    assert crm_transport.store.load_tokens() == original
+    assert "Rejected invalid Bitrix24 installation" in caplog.text
+    assert "offline-new-refresh" not in caplog.text
+    crm_transport.session.post.assert_not_called()

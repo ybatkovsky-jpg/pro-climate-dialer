@@ -440,7 +440,11 @@ async def send_message(req: SendMessageRequest, request: Request):
 async def b24_install(request: Request):
     """Handle Bitrix24 app installation."""
     params = dict(request.query_params)
-    tokens = bitrix_client.handle_install(params)
+    try:
+        tokens = bitrix_client.handle_install(params)
+    except ValueError:
+        logger.warning("Rejected invalid Bitrix24 installation parameters")
+        raise HTTPException(status_code=400, detail="Invalid Bitrix24 installation parameters") from None
     return {"status": "installed", "domain": tokens.domain}
 
 
@@ -450,7 +454,13 @@ async def b24_handler(request: Request):
     body = await request.json()
     event = body.get("event", "")
     data = body.get("data", {})
-    await bitrix_client.handle_event(event, data)
+    try:
+        await bitrix_client.handle_event(event, data)
+    except ValueError:
+        if event != "onAppInstall":
+            raise
+        logger.warning("Rejected invalid Bitrix24 installation event")
+        raise HTTPException(status_code=400, detail="Invalid Bitrix24 installation parameters") from None
     return {"status": "ok"}
 
 

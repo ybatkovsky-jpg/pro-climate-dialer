@@ -73,7 +73,7 @@ class Bitrix24Client:
         Bitrix24 sends auth tokens when the app is first installed.
         We store these tokens for future API calls.
         """
-        if not params.get("AUTH_ID") or not params.get("REFRESH_ID"):
+        if not isinstance(params, dict) or not params.get("AUTH_ID") or not params.get("REFRESH_ID"):
             raise ValueError("Missing Bitrix24 access or refresh token")
         tokens = B24Tokens(
             access_token=params.get("AUTH_ID", ""),
