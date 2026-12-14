@@ -106,7 +106,11 @@ async def run(args):
                     if providers is None:
                         result = await audio_probe(self.media)
                     else:
-                        result = await duplex_conversation(self.media, *providers)
+                        dialogue = None
+                        if args.scenario == "qualification":
+                            from core.sales_dialogue import QualificationDialogue
+                            dialogue = QualificationDialogue()
+                        result = await duplex_conversation(self.media, *providers, dialogue=dialogue)
                         result["usage"] = usage.snapshot()
                     print(json.dumps(result, ensure_ascii=False), flush=True)
             finally:
@@ -149,6 +153,8 @@ def main():
     parser.add_argument("--confirm-internal-test", action="store_true")
     parser.add_argument("--confirm-commercial-module", action="store_true")
     parser.add_argument("--mode", choices=["probe", "local", "yandex"], default="probe")
+    parser.add_argument("--scenario", choices=["free", "qualification"], default="free",
+                        help="local speech benchmark or conservative scripted qualification")
     parser.add_argument("--caller-id")
     parser.add_argument("--gateway")
     parser.add_argument("--esl-port", type=int, default=8021)
@@ -172,6 +178,8 @@ def main():
         parser.error("explicit internal test, licensed commercial module, caller ID and gateway required")
     if not 1 <= args.esl_port <= 65535:
         parser.error("invalid ESL port")
+    if args.scenario != "free" and args.mode != "local":
+        parser.error("qualification is only wired for the local profile")
     if args.mode == "yandex" and not all((args.yandex_model, args.yandex_voice, args.confirm_paid_cloud)):
         parser.error("Yandex requires explicit model, compatible voice and --confirm-paid-cloud")
     if args.mode == "local" and not all((args.tone_dir, args.llm_model, args.tts_model)):
