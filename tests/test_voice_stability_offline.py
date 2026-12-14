@@ -2838,5 +2838,103 @@ class StagingCRMDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.crm.mutations, 0)
 
 
+class IntegratedStagingBudgetTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import tempfile
+        from pathlib import Path
+        from core.provider_state_store import ProviderStateStore
+        from core.voice_budget import VoiceBudget
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "staging.sqlite"
+        self.store = ProviderStateStore(self.path)
+        self.store.initialize()
+        self.budget = VoiceBudget(self.path)
+        self.budget.configure_period("test", 10_000_000)
+        self.hold = ("test", "approved-v1", 6_000_000)
+
+    async def test_budget_rejects_before_provider_or_originate(self):
+        from core.legacy_call_session import run_one_call
+        from core.voice_budget import BudgetExceeded
+        self.budget.reserve("previous", "test", "approved-v1", 5_000_000)
+        class ESL:
+            async def api(self, command):
+                raise AssertionError("originate after budget denial")
+        async def prepare(uid):
+            raise AssertionError("paid setup after budget denial")
+        with self.assertRaises(BudgetExceeded):
+            await run_one_call(ESL(), self.store, "79000000000", "74210000000",
+                               "test", lambda _: None, budget_hold=self.hold, prepare=prepare)
+        with self.store.transaction() as state:
+            self.assertIsNone(state.active)
+        self.assertEqual(self.budget.summary("test")["reserved_micro"], 5_000_000)
+
+    async def test_prepare_failure_retains_both_holds_after_restart(self):
+        from core.legacy_call_session import run_one_call
+        from core.provider_state_store import ProviderStateStore
+        from core.voice_budget import VoiceBudget
+        owner = self
+        class ESL:
+            async def api(self, command):
+                raise AssertionError("originate after failed preparation")
+        async def prepare(uid):
+            with owner.store.transaction() as state:
+                self.assertEqual(state.active[0], uid)
+            self.assertEqual(owner.budget.summary("test")["reserved_micro"], 6_000_000)
+            raise ConnectionError("cloud unavailable")
+        with self.assertRaises(ConnectionError):
+            await run_one_call(ESL(), self.store, "79000000000", "74210000000",
+                               "test", lambda _: None, budget_hold=self.hold, prepare=prepare)
+        with ProviderStateStore(self.path).transaction() as state:
+            uid = state.active[0]
+        self.assertEqual(VoiceBudget(self.path).summary("test")["unresolved"], 1)
+        with self.assertRaisesRegex(RuntimeError, "terminal"):
+            self.budget.settle(uid, "approved-v1", 0, require_terminal=True)
+
+    async def test_terminal_call_retains_estimated_hold_until_reconciled(self):
+        from core.legacy_call_session import run_one_call
+        import re
+        events = asyncio.Queue()
+        class ESL:
+            async def api(self, command):
+                uid = re.search(r"origination_uuid=([0-9a-f-]+)", command).group(1)
+                await events.put({"Event-Name": "CHANNEL_HANGUP", "Unique-ID": uid})
+                return "+OK " + uid
+            async def read_event(self, timeout=1):
+                try:
+                    return await asyncio.wait_for(events.get(), timeout)
+                except asyncio.TimeoutError:
+                    return None
+        uid = await run_one_call(ESL(), self.store, "79000000000", "74210000000",
+                                 "test", lambda _: None, budget_hold=self.hold, timeout_s=2)
+        with self.store.transaction() as state:
+            self.assertIsNone(state.active)
+        self.assertEqual(self.budget.summary("test")["reserved_micro"], 6_000_000)
+        self.budget.settle(uid, "approved-v1", 7_000_000, require_terminal=True)
+        result = self.budget.summary("test")
+        self.assertEqual(result["settled_micro"], 7_000_000)
+        self.assertEqual(result["available_micro"], 3_000_000)
+        self.assertEqual(result["unresolved"], 0)
+
+    async def test_concurrent_budgeted_reservations_cannot_leave_orphan_hold(self):
+        from uuid import uuid4
+        def attempt():
+            try:
+                with self.store.transaction(contact_phone="79000000000",
+                                            budget_hold=self.hold) as state:
+                    if state.active is not None:
+                        raise RuntimeError("slot occupied")
+                    state.active = (str(uuid4()), "local", "v1")
+                return True
+            except RuntimeError as exc:
+                if str(exc) != "slot occupied":
+                    raise
+                return False
+        results = await asyncio.gather(asyncio.to_thread(attempt), asyncio.to_thread(attempt))
+        self.assertEqual(sum(results), 1)
+        self.assertEqual(self.budget.summary("test")["unresolved"], 1)
+        self.assertEqual(self.budget.summary("test")["reserved_micro"], 6_000_000)
+
+
 if __name__ == "__main__":
     unittest.main()
