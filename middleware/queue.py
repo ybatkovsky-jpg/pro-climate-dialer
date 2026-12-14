@@ -19,7 +19,8 @@ from typing import Optional
 from collections import deque
 
 from .database import deal_repo, call_repo
-from .models import Deal, CallRecord, DealStatus
+from .models import Deal, CallRecord, DealStatus, DB_PATH
+from .circuit_store import CircuitStore
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +70,7 @@ class CallQueue:
     on startup.
     """
 
-    def __init__(self):
+    def __init__(self, circuit_store=None):
         self._queue: deque[QueueItem] = deque()
         self._current_item: Optional[QueueItem] = None
         self._completed_count = 0
@@ -80,26 +81,56 @@ class CallQueue:
         self._technical_failures = 0
         self._paused_reason: Optional[str] = None
         self._failure_threshold = 3
+        self._circuit_store = circuit_store
+        if circuit_store is not None:
+            self._paused_reason = "circuit_not_initialized"
 
     @property
     def paused(self) -> bool:
         return self._paused_reason is not None
+
+    def restore_circuit(self):
+        if self._circuit_store is None:
+            return
+        try:
+            failures, reason = self._circuit_store.load()
+            self._technical_failures = failures
+            self._paused_reason = reason or (
+                "consecutive_technical_failures" if failures >= self._failure_threshold else None)
+        except Exception:
+            self._paused_reason = "circuit_storage_unavailable"
+            logger.exception("Unable to restore outbound circuit")
+
+    def _persist_circuit(self):
+        if self._circuit_store is None:
+            return True
+        try:
+            self._circuit_store.save(self._technical_failures, self._paused_reason)
+            return True
+        except Exception:
+            self._paused_reason = "circuit_storage_unavailable"
+            logger.exception("Unable to persist outbound circuit; calling paused")
+            return False
 
     def record_technical_failure(self):
         self._technical_failures += 1
         if self._technical_failures >= self._failure_threshold:
             self._paused_reason = "consecutive_technical_failures"
             logger.error("Outbound calling paused: consecutive technical failures")
+        self._persist_circuit()
 
     def record_healthy_call(self):
-        if not self.paused:
+        if not self.paused and self._technical_failures:
             self._technical_failures = 0
+            self._persist_circuit()
 
     def resume_after_operator_check(self):
         if self._current_item is not None:
             raise RuntimeError("Call still in progress")
         self._technical_failures = 0
         self._paused_reason = None
+        if not self._persist_circuit():
+            raise RuntimeError("Cannot persist circuit reset")
         logger.info("Outbound calling pause reset by operator")
 
     # ------------------------------------------------------------------
@@ -344,4 +375,4 @@ class CallQueue:
 
 
 # Singleton
-call_queue = CallQueue()
+call_queue = CallQueue(CircuitStore(DB_PATH))
