@@ -591,12 +591,12 @@ class ESLClient:
     async def hangup(self, uuid: str, cause: str = "NORMAL_CLEARING") -> bool:
         """Hang up a session."""
         result = await self._send_api(f"uuid_kill {uuid} {cause}")
-        return result is not None
+        return result is not None and result.body.strip().startswith("+OK")
 
     async def transfer(self, uuid: str, dest: str) -> bool:
         """Transfer a session."""
         result = await self._send_api(f"uuid_transfer {uuid} {dest}")
-        return result is not None
+        return result is not None and result.body.strip().startswith("+OK")
 
     async def send_dtmf(self, uuid: str, dtmf: str) -> bool:
         """Send DTMF to a session."""
