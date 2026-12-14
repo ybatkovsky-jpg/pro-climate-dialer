@@ -40,6 +40,14 @@ async def run(args):
         if state.active:
             raise RuntimeError("unreconciled session")
     providers = None
+    yandex = None
+    if args.mode == "yandex":
+        from core.yandex_duplex import YandexDuplex
+        yandex = YandexDuplex(
+            os.environ.get("YC_REALTIME_FOLDER_ID") or os.environ.get("YC_FOLDER_ID"),
+            os.environ.get("YC_REALTIME_API_KEY"),
+            args.yandex_model, args.yandex_voice,
+        )
     if args.mode == "local":
         from tone.pipeline import StreamingCTCPipeline
         from core.tone_streaming import ToneStreamingSTT
@@ -79,14 +87,26 @@ async def run(args):
 
         async def run(self):
             try:
-                await self.media.listen()
-                await self.media.start()
-                if providers is None:
-                    result = await audio_probe(self.media)
+                if yandex is not None:
+                    # Configure the provider before opening media ingress.
+                    # Never send caller audio until session.updated confirms format.
+                    async with yandex.connect() as ws:
+                        await self.media.listen()
+                        await self.media.start()
+                        try:
+                            await yandex.converse(ws, self.media)
+                        finally:
+                            print(json.dumps(getattr(yandex, "last_metrics", {}),
+                                             ensure_ascii=False), flush=True)
                 else:
-                    result = await duplex_conversation(self.media, *providers)
-                    result["usage"] = usage.snapshot()
-                print(json.dumps(result, ensure_ascii=False), flush=True)
+                    await self.media.listen()
+                    await self.media.start()
+                    if providers is None:
+                        result = await audio_probe(self.media)
+                    else:
+                        result = await duplex_conversation(self.media, *providers)
+                        result["usage"] = usage.snapshot()
+                    print(json.dumps(result, ensure_ascii=False), flush=True)
             finally:
                 try:
                     await self.media.close(terminal_confirmed=self.terminal)
@@ -121,7 +141,7 @@ def main():
     parser.add_argument("--state", required=True)
     parser.add_argument("--confirm-internal-test", action="store_true")
     parser.add_argument("--confirm-commercial-module", action="store_true")
-    parser.add_argument("--mode", choices=["probe", "local"], default="probe")
+    parser.add_argument("--mode", choices=["probe", "local", "yandex"], default="probe")
     parser.add_argument("--caller-id")
     parser.add_argument("--gateway")
     parser.add_argument("--esl-port", type=int, default=8021)
@@ -129,6 +149,9 @@ def main():
     parser.add_argument("--llm-model")
     parser.add_argument("--tts-model")
     parser.add_argument("--voice", default="vivian")
+    parser.add_argument("--yandex-model", help="explicit Realtime model, e.g. speech-realtime-max-tts-live/latest")
+    parser.add_argument("--yandex-voice", help="voice compatible with selected Yandex model")
+    parser.add_argument("--confirm-paid-cloud", action="store_true", help="authorize paid Yandex session with test audio")
     args = parser.parse_args()
     store = ProviderStateStore(args.state)
     if args.init_state:
@@ -142,6 +165,8 @@ def main():
         parser.error("explicit internal test, licensed commercial module, caller ID and gateway required")
     if not 1 <= args.esl_port <= 65535:
         parser.error("invalid ESL port")
+    if args.mode == "yandex" and not all((args.yandex_model, args.yandex_voice, args.confirm_paid_cloud)):
+        parser.error("Yandex requires explicit model, compatible voice and --confirm-paid-cloud")
     if args.mode == "local" and not all((args.tone_dir, args.llm_model, args.tts_model)):
         parser.error("local mode requires all three installed models")
     try:
