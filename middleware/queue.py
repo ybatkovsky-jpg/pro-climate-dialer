@@ -111,7 +111,10 @@ class CallQueue:
 
     @property
     def durable(self):
-        return self._circuit_store is not None
+        if self._circuit_store is None:
+            return False
+        path = getattr(self._circuit_store, "path", None)
+        return isinstance(path, (str, os.PathLike))
 
     @contextmanager
     def _db(self):
