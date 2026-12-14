@@ -1318,5 +1318,158 @@ class ToneStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pipeline.finalized, 1)
 
 
+class PCMResamplerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_exact_chunk_independence_and_duration(self):
+        import numpy as np
+        from core.pcm_resampler import PCM24To8
+        rng = np.random.default_rng(42)
+        raw = rng.integers(-30000, 30000, 24000, dtype=np.int16).astype("<i2").tobytes()
+        whole = PCM24To8()
+        expected = whole.feed(raw) + whole.finish()
+        split = PCM24To8()
+        actual = b"".join(split.feed(raw[i:i+317]) for i in range(0, len(raw), 317))
+        actual += split.finish()
+        self.assertEqual(len(actual), 16000)
+        self.assertEqual(actual, expected)
+
+    async def test_filter_passband_and_alias_rejection(self):
+        import numpy as np
+        from core.pcm_resampler import PCM24To8
+        def rms(freq):
+            t = np.arange(24000) / 24000
+            raw = (12000 * np.sin(2*np.pi*freq*t)).astype("<i2").tobytes()
+            result = np.frombuffer(PCM24To8().feed(raw), dtype="<i2")[100:].astype(float)
+            return np.sqrt(np.mean(result**2))
+        self.assertGreater(rms(1000), 8000)
+        self.assertLess(rms(6000), rms(1000) * 0.01)
+
+    async def test_partial_sample_and_finish_validation(self):
+        from core.pcm_resampler import PCM24To8
+        converter = PCM24To8()
+        self.assertEqual(converter.feed(b"a"), b"")
+        with self.assertRaisesRegex(ValueError, "truncated PCM"):
+            converter.finish()
+        with self.assertRaises(RuntimeError):
+            converter.feed(b"bc")
+
+    async def test_dc_and_output_range(self):
+        import numpy as np
+        from core.pcm_resampler import PCM24To8
+        raw = np.full(2400, 32767, dtype="<i2").tobytes()
+        result = np.frombuffer(PCM24To8().feed(raw), dtype="<i2")
+        self.assertEqual(len(result), 800)
+        self.assertTrue(np.all(result[100:] == 32767))
+        self.assertGreaterEqual(result.min(), -32768)
+
+    async def test_wrapper_delivers_before_provider_finishes(self):
+        from contextlib import aclosing
+        from core.pcm_resampler import TelephoneTTS
+        from core.streaming_contracts import PCMFormat, TELEPHONY_PCM
+        release = asyncio.Event()
+        class Native:
+            output_format = PCMFormat(sample_rate=24000)
+            async def synthesize(self, text):
+                yield bytes(960)
+                await asyncio.wait_for(release.wait(), 1)
+                yield bytes(960)
+        async def text():
+            yield "test"
+        adapter = TelephoneTTS(Native())
+        self.assertEqual(adapter.output_format, TELEPHONY_PCM)
+        async with aclosing(adapter.synthesize(text())) as audio:
+            self.assertEqual(len(await asyncio.wait_for(anext(audio), 1)), 320)
+            release.set()
+            self.assertEqual(len(b"".join([x async for x in audio])), 320)
+
+    async def test_wrong_native_rate_rejected(self):
+        from core.pcm_resampler import TelephoneTTS
+        from core.streaming_contracts import TELEPHONY_PCM
+        class Native:
+            output_format = TELEPHONY_PCM
+        with self.assertRaises(ValueError):
+            TelephoneTTS(Native())
+
+
+class QwenOmniStreamingTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from aiohttp import web
+        from core.qwen_omni_tts import QwenOmniStreamingTTS
+        self.requests = []
+        self.chunks = [b"a", b"bc", b"def"]
+        self.content_type = "audio/pcm"
+        self.status = 200
+        self.release = None
+
+        async def handler(request):
+            self.requests.append(await request.json())
+            if self.status != 200:
+                return web.Response(status=self.status)
+            response = web.StreamResponse(headers={"Content-Type": self.content_type})
+            await response.prepare(request)
+            for i, chunk in enumerate(self.chunks):
+                await response.write(chunk)
+                if i == 0 and self.release is not None:
+                    await asyncio.wait_for(self.release.wait(), 2)
+            await response.write_eof()
+            return response
+
+        app = web.Application()
+        app.router.add_post("/v1/audio/speech", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        self.tts = QwenOmniStreamingTTS("test-model", "test-voice",
+                                       base_url=f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}")
+
+    async def text(self):
+        yield "Здравствуйте."
+
+    async def test_streaming_http_and_sample_integrity(self):
+        from contextlib import aclosing
+        self.chunks = [b"ab", b"c", b"def"]
+        self.release = asyncio.Event()
+        async with aclosing(self.tts.synthesize(self.text())) as stream:
+            try:
+                self.assertEqual(await asyncio.wait_for(anext(stream), 1), b"ab")
+            finally:
+                self.release.set()
+            self.assertEqual(b"".join([x async for x in stream]), b"cdef")
+        self.assertTrue(self.requests[0]["stream"])
+        self.assertEqual(self.requests[0]["response_format"], "pcm")
+
+    async def test_phrase_boundary_before_llm_finishes(self):
+        from core.qwen_omni_tts import phrases
+        release = asyncio.Event()
+        async def text():
+            yield "Добрый день. "
+            await asyncio.wait_for(release.wait(), 1)
+            yield "Следующий вопрос."
+        stream = phrases(text())
+        try:
+            self.assertEqual(await asyncio.wait_for(anext(stream), 1), "Добрый день.")
+            release.set()
+            self.assertEqual([x async for x in stream], ["Следующий вопрос."])
+        finally:
+            await stream.aclose()
+
+    async def test_odd_pcm_and_empty_output_rejected(self):
+        for chunks in ([b"a"], []):
+            self.chunks = chunks
+            with self.assertRaisesRegex(ValueError, "invalid or empty"):
+                _ = [x async for x in self.tts.synthesize(self.text())]
+
+    async def test_http_error_rejected(self):
+        self.status = 503
+        with self.assertRaisesRegex(ConnectionError, "tts_http_503"):
+            _ = [x async for x in self.tts.synthesize(self.text())]
+
+    async def test_non_pcm_rejected(self):
+        self.content_type = "audio/wav"
+        with self.assertRaisesRegex(ValueError, "unexpected TTS response"):
+            _ = [x async for x in self.tts.synthesize(self.text())]
+
+
 if __name__ == "__main__":
     unittest.main()
