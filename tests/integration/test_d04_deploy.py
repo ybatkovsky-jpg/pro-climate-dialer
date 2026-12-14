@@ -4,6 +4,7 @@ Only disposable SQLite files and synthetic values are used; no production state,
 network or providers are touched.
 """
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -135,6 +136,7 @@ def test_d04_diagnostics_is_sanitized(deploy_env):
     state, records = deploy_env
     _seed(state)
     report = deploy_diagnostics.collect(str(state), str(records))
+    assert report["ok"] is True
     assert report["tables"]["calls"] == 1
     assert report["integrity"] == "ok"
     assert report["secrets_present"] == {
@@ -143,6 +145,67 @@ def test_d04_diagnostics_is_sanitized(deploy_env):
     for value in SECRETS.values():
         assert value not in text
     assert "79000000001" not in text
+
+
+def test_d04_diagnostics_bad_state_is_not_ok(tmp_path, capsys):
+    report = deploy_diagnostics.collect(str(tmp_path / "missing.sqlite"), str(tmp_path))
+    assert report["ok"] is False
+    code = deploy_diagnostics.main(["--state", str(tmp_path / "missing.sqlite"),
+                                    "--record-dir", str(tmp_path)])
+    assert code == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+def test_d04_backup_refuses_source_and_existing_target(deploy_env, tmp_path):
+    state, _ = deploy_env
+    _seed(state)
+    with pytest.raises(ValueError):
+        db_backup.backup(str(state), str(state))
+    target = tmp_path / "backup.sqlite"
+    db_backup.backup(str(state), str(target))
+    with pytest.raises(FileExistsError):
+        db_backup.backup(str(state), str(target))
+    again = db_backup.backup(str(state), str(target), overwrite=True)
+    assert again["tables"]["calls"] == 1
+    assert db_backup.verify(str(target))["ok"] is True
+
+
+def test_d04_restore_verify_detects_manifest_tamper(deploy_env, tmp_path):
+    state, _ = deploy_env
+    _seed(state)
+    backup_file = tmp_path / "backup.sqlite"
+    db_backup.backup(str(state), str(backup_file))
+    manifest_file = tmp_path / "backup.sqlite.json"
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    manifest["tables"]["calls"] = 99
+    manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
+    verified = db_backup.verify(str(backup_file))
+    assert verified["ok"] is False and "table counts mismatch" in verified["problems"]
+    restored = db_backup.restore_verify(str(backup_file))
+    assert restored["ok"] is False
+
+
+def test_d04_preflight_rejects_db_missing_required_table(deploy_env):
+    state, records = deploy_env
+    conn = sqlite3.connect(str(state))
+    conn.execute("DROP TABLE crm_outbox")
+    conn.commit()
+    conn.close()
+    report = deploy_checks.preflight(state_db=str(state), record_dir=str(records))
+    assert report["ok"] is False
+    check = next(c for c in report["checks"] if c["name"] == "state_db")
+    assert "crm_outbox" in check["detail"]
+
+
+def test_d04_preflight_rejects_public_db_mode_on_posix(deploy_env):
+    if os.name != "posix":
+        return
+    state, records = deploy_env
+    os.chmod(state, 0o644)
+    report = deploy_checks.preflight(state_db=str(state), record_dir=str(records))
+    assert report["ok"] is False
+    check = next(c for c in report["checks"] if c["name"] == "state_db")
+    assert "0600" in check["detail"]
 
 
 def test_d04_rollback_is_documented():

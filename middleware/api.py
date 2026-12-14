@@ -198,22 +198,31 @@ async def health_check():
             "outbound_ready": False, "outbound_blocker": "media_route_not_verified"}
 
 
+def _readiness_probe():
+    """Lightweight readiness probe: state reachable and required schema present.
+
+    The expensive PRAGMA integrity_check belongs to preflight/diagnostics, not
+    to a health endpoint polled under load.
+    """
+    from core.deploy_checks import REQUIRED_TABLES
+    with get_connection() as conn:
+        conn.execute("SELECT 1").fetchone()
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+    return sorted(REQUIRED_TABLES - tables)
+
+
 @router.get("/api/ready")
 async def readiness_check():
     """D04 readiness: local state and schema usable; outbound stays gated."""
     checks = {"database": False, "schema": False}
     detail = {}
     try:
-        with get_connection() as conn:
-            row = conn.execute("PRAGMA integrity_check").fetchone()
-            integrity = row[0] if row else None
-            checks["database"] = integrity == "ok"
-            tables = {r[0] for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'")}
-            missing = sorted({"calls", "deals", "messages", "def_codes"} - tables)
-            checks["schema"] = not missing
-            detail["database"] = "ok" if checks["database"] else f"integrity={integrity}"
-            detail["schema"] = "ok" if checks["schema"] else "missing=" + ",".join(missing)
+        # SQLite I/O runs in a worker thread; the event loop is never blocked.
+        missing = await asyncio.to_thread(_readiness_probe)
+        checks = {"database": True, "schema": not missing}
+        detail["database"] = "ok"
+        detail["schema"] = "ok" if not missing else "missing=" + ",".join(missing)
     except Exception as exc:
         detail["database"] = type(exc).__name__
     ready = all(checks.values())

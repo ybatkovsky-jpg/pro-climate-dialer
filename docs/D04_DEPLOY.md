@@ -24,14 +24,21 @@
 1. **Preflight.** Остановить сервис и выполнить:
    `python -m core.deploy_checks --state <db> --record-dir <dir>`
    Проверки: Python >= 3.12; секреты `ESL_PASSWORD`, `API_KEY`, `YANDEX_API_KEY`
-   заданы и не дефолтные; `ESL_HOST` — числовой loopback; БД существует,
-   `PRAGMA integrity_check == ok`, таблицы `calls/deals/messages/def_codes` на
-   месте; каталог записей существует, записываем и (POSIX) имеет режим 0700;
+   заданы и не дефолтные; `ESL_HOST` — числовой loopback; БД существует и
+   приватна (путь без симлинков, для POSIX — владелец и режим 0600, родитель
+   0700), `PRAGMA integrity_check == ok`, присутствует обязательная схема
+   (17 таблиц middleware: `calls`, `deals`, `messages`, `def_codes`,
+   `crm_outbox`, `crm_recordings`, `contact_opt_out`, очередь, бюджет, `voice_*`,
+   `recording_health` и др. — список в `core/deploy_checks.py`);
+   каталог записей существует, записываем и (POSIX) имеет режим 0700;
    свободно >= 256 МиБ. Ожидаемый результат — `"ok": true`, код 0.
 2. **Бэкап перед изменениями.** Каталог бэкапа должен быть приватным (0700):
    `python -m scripts.db_backup backup --state <db> --out <backup.sqlite>`.
    Скрипт использует SQLite backup API, проверяет `integrity_check`, пишет
    манифест `<backup>.json` с sha256, размером и числом строк по таблицам.
+   Временные файлы и манифест создаются по контракту D02 (0600, без симлинков,
+   атомарная публикация). Цель не может совпадать с исходной БД (включая
+   hardlink); существующая цель не перезаписывается без `--overwrite`.
    Сохранить sha256 в журнал релиза.
 3. **Проверка бэкапа.** `python -m scripts.db_backup verify --backup <backup.sqlite>`
    — `"ok": true` (sha256, integrity, counts). Тампер с файлом или манифестом
@@ -52,18 +59,30 @@
 
 Rollback выполняется в той же изолированной среде, production не затрагивается.
 
-1. Остановить middleware; убедиться, что активного звонка нет
-   (`GET /api/health`, при необходимости `GET /api/call/status`).
+1. Остановить **все** процессы middleware и убедиться, что активного звонка
+   нет не по `/api/health` (он этого не подтверждает), а по durable-состоянию:
+   пустой слот `outbound_session` (проверка `ProviderStateStore.transaction()` →
+   `state.active is None`) и, при наличии незавершённой сессии, штатная
+   реконсиляция по процедуре A02 из `OFFLINE_EXECUTION_PLAN.md`
+   (`GET /api/call/reconciliation` → `POST /api/call/reconcile/{uuid}`), а не
+   ручная правка SQLite. Пока исход неизвестен — откат не начинать.
 2. Вернуть предыдущую версию кода: `git checkout <previous_sha>` (или
    `git revert <deploy_commit>`), при необходимости
    `pip install -r requirements-test.txt`.
 3. Восстановить БД из бэкапа шага 2: при остановленном процессе удалить
    `<db>-wal` и `<db>-shm`, скопировать `backup.sqlite` на место БД, для POSIX
    выставить владельца и режим 0600. Исходный бэкап не перезаписывать.
-4. Проверить восстановленную БД: `python -m scripts.db_backup verify --backup <backup.sqlite>`
-   (или `integrity_check`) и повторить preflight шага 1.
+   **После восстановления старой БД не открывать outbound** до сверки: в
+   откате теряются более свежие opt-out, бюджетные начисления, сведения о
+   CRM-доставке и незавершённые сессии; их нужно сверить/перепроверить по
+   логам, очереди и отчётам, прежде чем снова разрешать звонки.
+4. Проверить сам восстановленный файл, а не только исходный бэкап:
+   `python -m scripts.db_backup verify --backup <backup.sqlite>` (исходный
+   артефакт), затем `PRAGMA integrity_check`/`python -m scripts.deploy_diagnostics
+   --state <db>` на восстановленной БД и повторить preflight шага 1.
 5. Запустить приложение, проверить `GET /api/health` и `GET /api/ready`.
-6. Записать в журнал: SHA до/после, sha256 бэкапа, время, результат проверок.
+6. Записать в журнал: SHA до/после, sha256 бэкапа, время, результат проверок,
+   а также какие изменения (opt-out/бюджет/CRM) могли быть потеряны откатом.
 
 ## Границы
 

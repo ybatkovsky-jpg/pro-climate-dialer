@@ -14,10 +14,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import secret_config
+from .private_storage import checked_path, private_parent
 
 APP_VERSION = "8.0.0"
 REQUIRED_SECRETS = ("ESL_PASSWORD", "API_KEY", "YANDEX_API_KEY")
 DEFAULT_MIN_DISK_MB = 256
+REQUIRED_TABLES = frozenset({
+    "calls", "contact_opt_out", "crm_outbox", "crm_recordings", "deals",
+    "def_codes", "messages", "outbound_phone_attempts", "outbound_queue_jobs",
+    "outbound_queue_runtime", "outbound_reconciliation_audit", "outbound_session",
+    "recording_health", "voice_budget_call", "voice_budget_period",
+    "voice_cost_session", "voice_tariff",
+})
 
 
 def _check(checks, name, ok, detail):
@@ -26,8 +34,17 @@ def _check(checks, name, ok, detail):
 
 
 def _database_check(path):
+    try:
+        checked_path(path)
+        private_parent(path)
+    except (PermissionError, FileNotFoundError):
+        return False, "private state path rejected (symlink, traversal or permissions)"
     if not path.is_file():
         return False, "state database file not found"
+    if os.name == "posix":
+        info = path.stat()
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            return False, "state database must be owned and mode 0600"
     conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=10)
     try:
         row = conn.execute("PRAGMA integrity_check").fetchone()
@@ -37,10 +54,10 @@ def _database_check(path):
             "SELECT name FROM sqlite_master WHERE type='table'")}
     finally:
         conn.close()
-    missing = sorted({"calls", "deals", "messages", "def_codes"} - tables)
+    missing = sorted(REQUIRED_TABLES - tables)
     if missing:
         return False, "missing tables: " + ",".join(missing)
-    return True, "integrity ok, tables present"
+    return True, "integrity ok, required schema present"
 
 
 def _record_dir_check(path):

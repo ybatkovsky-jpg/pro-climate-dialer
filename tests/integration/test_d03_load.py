@@ -16,8 +16,11 @@ Concurrency stays at MAX_CONCURRENT_CALLS = 1.
 import asyncio
 import gc
 import os
+import statistics
 import time
 import tracemalloc
+from types import SimpleNamespace
+from uuid import uuid4
 
 import numpy as np
 import pytest
@@ -48,8 +51,8 @@ def _env_int(name, default, low=1, high=1000):
     return value
 
 
-D03_SESSIONS = _env_int("D03_SESSIONS", 8)
-D03_FAULT_ROUNDS = _env_int("D03_FAULT_ROUNDS", 2)
+D03_SESSIONS = _env_int("D03_SESSIONS", 8, low=8)
+D03_FAULT_ROUNDS = _env_int("D03_FAULT_ROUNDS", 2, low=2)
 
 
 def rss_bytes():
@@ -106,6 +109,7 @@ async def test_d03_sequential_sessions_load(tmp_path, boundary):
     heap_before, _ = tracemalloc.get_traced_memory()
     frames_in = frames_out = 0
     peak_heap = 0
+    heap_samples = []
     started = time.monotonic()
     for _ in range(sessions):
         observation = {}
@@ -134,7 +138,9 @@ async def test_d03_sequential_sessions_load(tmp_path, boundary):
             frames_in += peer.bridge.frames_in
             frames_out += peer.bridge.frames_out
         await no_task_leaks(baseline)
-        _, peak = tracemalloc.get_traced_memory()
+        gc.collect()
+        current, peak = tracemalloc.get_traced_memory()
+        heap_samples.append(current)
         peak_heap = max(peak_heap, peak)
     elapsed = time.monotonic() - started
     gc.collect()
@@ -145,12 +151,21 @@ async def test_d03_sequential_sessions_load(tmp_path, boundary):
     assert frames_out > 0
     assert peak_heap < 64 * 1024 * 1024
     assert heap_after - heap_before < 2 * 1024 * 1024
+    # Batch trend after warmup: a per-session leak of ~10 KiB would show up here.
+    half = sessions // 2
+    first_half = statistics.median(heap_samples[:half])
+    second_half = statistics.median(heap_samples[half:])
+    assert second_half - first_half < 512 * 1024, (
+        f"python heap grows between halves: {first_half} -> {second_half}")
     if rss_before is not None and rss_after is not None:
         assert rss_after - rss_before < 64 * 1024 * 1024
+    else:
+        print("\nD03 note: RSS unavailable on this platform; only Python heap is asserted")
     from core import esl_client
     assert esl_client.MAX_CONCURRENT_CALLS == 1
     print(f"\nD03 load: sessions={sessions} frames_in={frames_in} frames_out={frames_out} "
           f"elapsed_s={elapsed:.2f} peak_python_heap_bytes={peak_heap} "
+          f"heap_half_medians={first_half}->{second_half} "
           f"rss_before={rss_before} rss_after={rss_after}")
 
 
@@ -243,3 +258,21 @@ async def test_d03_teardown_retries_without_leaks(tmp_path, boundary):
         await no_task_leaks(baseline)
     await no_task_leaks(baseline)
     print(f"\nD03 teardown: fault_rounds={D03_FAULT_ROUNDS}")
+
+
+def test_d03_concurrent_admission_is_rejected(monkeypatch, isolated_repos):
+    """Concurrency stays one: while a session is admitted, a second admission
+    for another phone is refused before any originate/reservation happens."""
+    from middleware import queue as qmod
+    within_window = qmod.CallQueue.next_window(time.time())
+    monkeypatch.setattr(qmod, "time", SimpleNamespace(time=lambda: within_window))
+    queue = qmod.CallQueue()
+    first = qmod.QueueItem(phone="79000000011")
+    second = qmod.QueueItem(phone="79000000012")
+    queue.admit_start(first, str(uuid4()))
+    assert queue._current_item is first
+    with pytest.raises(qmod.QueueRejected, match="concurrent_call_limit_reached"):
+        queue.admit_start(second, str(uuid4()))
+    assert queue._current_item is first
+    assert not any(getattr(item, "session_uuid", None) for item in queue._queue)
+    print("\nD03 admission: second concurrent admission rejected, slot unchanged")

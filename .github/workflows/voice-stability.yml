@@ -76,7 +76,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements-test.txt
-      - run: python -m pytest -q tests/integration/test_staging_smoke.py tests/integration/test_a05_recording.py tests/integration/test_d01_smoke.py tests/integration/test_d02_security.py tests/integration/test_d04_deploy.py
+      - run: python -m pytest -q tests/integration/test_staging_smoke.py tests/integration/test_a05_recording.py tests/integration/test_d01_smoke.py tests/integration/test_d02_security.py tests/integration/test_d04_deploy.py tests/integration/test_d05_audit.py
 
 
   windows-b06:

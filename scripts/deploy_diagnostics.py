@@ -57,6 +57,7 @@ def collect(state_db=None, record_dir=None, environ=None):
                 conn.close()
         except sqlite3.Error as exc:
             report["db_error"] = type(exc).__name__
+    report["ok"] = bool(state.is_file()) and report.get("integrity") == "ok" and "db_error" not in report
     return report
 
 
@@ -65,9 +66,9 @@ def main(argv=None):
     parser.add_argument("--state")
     parser.add_argument("--record-dir")
     args = parser.parse_args(argv)
-    print(json.dumps(collect(args.state, args.record_dir), ensure_ascii=False,
-                     indent=2, sort_keys=True))
-    return 0
+    report = collect(args.state, args.record_dir)
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0 if report["ok"] else 1
 
 
 if __name__ == "__main__":
