@@ -2471,5 +2471,83 @@ class QualificationDialogueTests(unittest.TestCase):
         self.assertFalse(d.contact_consent)
 
 
+class PersistentSalesTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import tempfile
+        from pathlib import Path
+        from uuid import uuid4
+        from core.provider_state_store import ProviderStateStore
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "staging.sqlite"
+        self.store = ProviderStateStore(self.path)
+        self.store.initialize()
+        self.uuid = str(uuid4())
+        self.phone = "+79000000000"
+        with self.store.transaction(contact_phone=self.phone) as state:
+            state.active = (self.uuid, "local", "v1")
+
+    async def test_opt_out_is_committed_before_speech_and_survives_restart(self):
+        from core.sales_dialogue import QualificationDialogue
+        from core.provider_state_store import ProviderStateStore
+        async def persist(payload):
+            await asyncio.to_thread(self.store.save_sales_snapshot, self.uuid, self.phone, payload)
+        dialogue = QualificationDialogue(persist=persist)
+        await dialogue.save()
+        async for _ in dialogue.generate("Больше не звоните"):
+            reopened = ProviderStateStore(self.path)
+            self.assertTrue(reopened.sales_result(self.uuid)["snapshot"]["opt_out_requested"])
+            with self.assertRaisesRegex(RuntimeError, "suppressed"):
+                with reopened.transaction(contact_phone="89000000000"):
+                    pass
+        with self.store.transaction() as state:
+            state.active = None
+        self.assertTrue(self.store.sales_result(self.uuid)["terminal_confirmed"])
+        with self.assertRaisesRegex(RuntimeError, "suppressed"):
+            self.store.assert_contact_allowed(self.phone)
+
+    async def test_failed_or_unowned_session_cannot_write_result(self):
+        from uuid import uuid4
+        with self.assertRaisesRegex(RuntimeError, "not reserved"):
+            self.store.save_sales_snapshot(str(uuid4()), self.phone, {"opt_out_requested": False})
+        self.store.save_sales_snapshot(self.uuid, self.phone, {"opt_out_requested": True})
+        with self.assertRaisesRegex(RuntimeError, "invalid sales state"):
+            self.store.save_sales_snapshot(self.uuid, self.phone, {"opt_out_requested": False})
+        self.assertFalse(self.store.sales_result(self.uuid)["terminal_confirmed"])
+
+    async def test_suppressed_number_never_reaches_originate(self):
+        from core.legacy_call_session import run_one_call
+        self.store.save_sales_snapshot(self.uuid, self.phone, {"opt_out_requested": True})
+        with self.store.transaction() as state:
+            state.active = None
+        class ESL:
+            async def api(self, command):
+                raise AssertionError("suppressed contact reached originate")
+        with self.assertRaisesRegex(RuntimeError, "suppressed"):
+            await run_one_call(ESL(), self.store, "89000000000", "74210000000",
+                               "test", lambda _: None)
+
+    async def test_cancellation_waits_for_inflight_snapshot(self):
+        from core.sales_dialogue import QualificationDialogue
+        started = asyncio.Event()
+        release = asyncio.Event()
+        async def persist(payload):
+            started.set()
+            await release.wait()
+            self.store.save_sales_snapshot(self.uuid, self.phone, payload)
+        dialogue = QualificationDialogue(persist=persist)
+        async def turn():
+            return [x async for x in dialogue.generate("Не звоните")]
+        task = asyncio.create_task(turn())
+        await asyncio.wait_for(started.wait(), 1)
+        task.cancel()
+        await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(self.store.sales_result(self.uuid)["snapshot"]["opt_out_requested"])
+
+
 if __name__ == "__main__":
     unittest.main()
