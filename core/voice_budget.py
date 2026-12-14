@@ -56,30 +56,37 @@ class VoiceBudget:
         with self._transaction() as db:
             db.execute("INSERT INTO voice_budget_period VALUES (?,?)", (period, limit_micro))
 
-    def reserve(self, session_id, period, tariff_revision, ceiling_micro):
+    @staticmethod
+    def reserve_in_transaction(db, session_id, period, tariff_revision, ceiling_micro):
+        """Reuse the accounting invariant inside the caller's SQLite transaction."""
         if any(not isinstance(v, str) or not v for v in (session_id, period, tariff_revision)):
             raise ValueError("session, period and tariff revision required")
         amount(ceiling_micro)
-        with self._transaction() as db:
-            row = db.execute("SELECT limit_micro FROM voice_budget_period WHERE period=?", (period,)).fetchone()
-            if row is None:
-                raise BudgetExceeded("budget not configured")
-            # Sum in Python to avoid SQLite integer overflow.
-            spent = sum(row[0] for row in db.execute(
-                "SELECT coalesce(settled_micro,reserved_micro) FROM voice_budget_call WHERE period=?", (period,)
-            ))
-            if spent + ceiling_micro > row[0]:
-                raise BudgetExceeded("insufficient estimated budget")
-            db.execute("INSERT INTO voice_budget_call VALUES (?,?,?,?,NULL)",
-                       (session_id, period, tariff_revision, ceiling_micro))
+        row = db.execute("SELECT limit_micro FROM voice_budget_period WHERE period=?", (period,)).fetchone()
+        if row is None:
+            raise BudgetExceeded("budget not configured")
+        spent = sum(row[0] for row in db.execute(
+            "SELECT coalesce(settled_micro,reserved_micro) FROM voice_budget_call WHERE period=?", (period,)
+        ))
+        if spent + ceiling_micro > row[0]:
+            raise BudgetExceeded("insufficient estimated budget")
+        db.execute("INSERT INTO voice_budget_call VALUES (?,?,?,?,NULL)",
+                   (session_id, period, tariff_revision, ceiling_micro))
 
-    def settle(self, session_id, tariff_revision, final_micro):
+    def reserve(self, session_id, period, tariff_revision, ceiling_micro):
+        with self._transaction() as db:
+            self.reserve_in_transaction(db, session_id, period, tariff_revision, ceiling_micro)
+
+    def settle(self, session_id, tariff_revision, final_micro, *, require_terminal=False):
         """Only settle after independently confirmed terminal usage.
         Unknown usage is rejected and leaves the reservation intact.
         Actual estimates above the reservation are recorded, not clipped.
         """
         amount(final_micro)
         with self._transaction() as db:
+            if require_terminal and not db.execute(
+                    "SELECT 1 FROM staging_budget_terminal WHERE session_id=?", (session_id,)).fetchone():
+                raise RuntimeError("confirmed terminal session required for settlement")
             row = db.execute("SELECT tariff_revision,settled_micro FROM voice_budget_call WHERE session_id=?",
                              (session_id,)).fetchone()
             if row is None or row[0] != tariff_revision:
