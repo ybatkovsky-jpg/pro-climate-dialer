@@ -197,3 +197,49 @@ class TestCompleteFailedFlow:
         assert queue.size == 0
         assert queue.stats["consecutive_technical_failures"] == 1
         assert call_module.get_active_handler() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome,stage,stop_ok", [
+    ("appointment", "PREPAYMENT_INVOICE", False),
+    ("callback", "NEW", True),
+])
+async def test_recording_failure_preserves_commercial_result(
+    isolated_repos, api_client, harness, crm_transport, monkeypatch, tmp_path,
+    outcome, stage, stop_ok,
+):
+    queue, _ = harness
+    phone = "79009999998"
+    handler, item, deal_id = await start_simulated_call(
+        api_client, harness, isolated_repos, monkeypatch, phone=phone, bitrix_id="400"
+    )
+    handler.metrics.outcome = outcome
+    handler.metrics.turns = 2
+    handler._recording_started = True
+    handler._session_uuid = "recording-test"
+    handler._recording_path = str(tmp_path / "invalid.wav")
+    (tmp_path / "invalid.wav").write_bytes(b"not a wav")
+    stop = AsyncMock(return_value=stop_ok)
+    monkeypatch.setattr(call_module.esl_client, "stop_record", stop)
+    await handler.handle_hangup_event("NORMAL_CLEARING")
+    await handler._cleanup()
+    assert handler.state is CallState.COMPLETED
+    assert handler.metrics.outcome == outcome
+    assert handler.metrics.recording_error
+    assert handler.metrics.diagnostics["recording_error"] == handler.metrics.recording_error
+    assert handler.metrics.recording_path == ""
+    stop.assert_awaited_once_with("recording-test")
+    saved = isolated_repos.calls.get_by_call_id(handler.call_id)
+    assert saved.outcome == outcome
+    assert saved.status == "completed"
+    assert saved.recording_path == ""
+    assert saved.recording_error == handler.metrics.recording_error
+    assert isolated_repos.deals.get_by_id(deal_id).last_call_outcome == outcome
+    calls = assert_crm_comment(crm_transport, bitrix_id="400", outcome=outcome)
+    assert len(calls) == 2
+    assert "аудиофайл не доставлен" in calls[0].kwargs["json"]["fields"]["COMMENT"]
+    assert calls[1].kwargs["json"]["fields"]["STAGE_ID"] == stage
+    assert queue.current_item is None
+    assert queue.size == 0
+    assert item.status is QueueItemStatus.COMPLETED
+    assert queue.stats["consecutive_technical_failures"] == 1

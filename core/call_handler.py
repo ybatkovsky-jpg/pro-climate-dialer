@@ -117,6 +117,7 @@ class CallMetrics:
     outcome: str = ""  # "appointment", "callback", "refusal", "no_answer", "error"
     deal_id: Optional[int] = None
     recording_path: str = ""
+    recording_error: str = ""
 
 
 @dataclass
@@ -556,8 +557,10 @@ class CallHandler:
                 duration = await asyncio.to_thread(wav_duration, self._recording_path)
                 self._metrics.recording_path = self._recording_path
                 self._metrics.diagnostics["recording_duration_s"] = duration
-            except Exception:
-                self._metrics.outcome = "technical_failure"
+            except Exception as exc:
+                self._metrics.recording_path = ""
+                self._metrics.recording_error = type(exc).__name__
+                self._metrics.diagnostics["recording_error"] = self._metrics.recording_error
                 logger.exception("Recording cleanup failed")
 
         # Clean up FIFO

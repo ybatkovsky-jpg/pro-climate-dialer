@@ -351,6 +351,9 @@ class Bitrix24Client:
         if call_metrics.hangup_cause:
             comment += f"Причина завершения: {call_metrics.hangup_cause}\n"
 
+        if getattr(call_metrics, "recording_error", ""):
+            comment += "Запись: технический сбой, аудиофайл не доставлен.\n"
+
         # Add timeline comment
         if not await self.add_deal_comment(b24_deal_id, comment):
             return False

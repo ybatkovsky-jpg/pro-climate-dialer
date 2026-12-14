@@ -72,6 +72,7 @@ class CallRecord:
     intents_json: str = "[]"       # JSON array of intent strings
     hangup_cause: str = ""
     recording_path: str = ""
+    recording_error: str = ""
     started_at: float = 0.0
     answered_at: float = 0.0
     ended_at: float = 0.0
@@ -152,6 +153,7 @@ CREATE TABLE IF NOT EXISTS calls (
     intents_json TEXT NOT NULL DEFAULT '[]',
     hangup_cause TEXT NOT NULL DEFAULT '',
     recording_path TEXT NOT NULL DEFAULT '',
+    recording_error TEXT NOT NULL DEFAULT '',
     started_at REAL NOT NULL DEFAULT 0.0,
     answered_at REAL NOT NULL DEFAULT 0.0,
     ended_at REAL NOT NULL DEFAULT 0.0,
@@ -216,10 +218,19 @@ def init_db(db_path: Optional[str] = None):
     path = db_path or DB_PATH
     os.makedirs(os.path.dirname(path), exist_ok=True)
 
-    conn = sqlite3.connect(path)
-    conn.execute("PRAGMA journal_mode=WAL")  # WAL mode for better concurrency
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.executescript(SCHEMA_SQL)
-    conn.commit()
-    conn.close()
+    conn = sqlite3.connect(path, timeout=30)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA_SQL)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(calls)")}
+        for name in ("recording_path", "recording_error"):
+            if name not in columns:
+                conn.execute(f"ALTER TABLE calls ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
     logger.info("Database initialized at %s", path)

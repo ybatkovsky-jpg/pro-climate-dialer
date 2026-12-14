@@ -135,3 +135,38 @@ def test_messages_are_linked_only_to_requested_deal(repos):
     assert result[0].id == mid
     assert result[0].text == "Нужен кондиционер"
     assert result[0].direction == "inbound"
+
+
+def test_migrate_previous_schema_preserves_data_and_is_idempotent(tmp_path, monkeypatch):
+    from middleware.models import SCHEMA_SQL
+    path = str(tmp_path / "previous.sqlite")
+    previous = SCHEMA_SQL.replace("    recording_path TEXT NOT NULL DEFAULT '',\n", "").replace(
+        "    recording_error TEXT NOT NULL DEFAULT '',\n", "")
+    with sqlite3.connect(path) as conn:
+        conn.executescript(previous)
+        conn.execute("INSERT INTO deals(id,phone,notes) VALUES(7,'79000000001','old deal')")
+        conn.execute("INSERT INTO calls(id,call_id,phone,deal_id,outcome) VALUES(11,'old','79000000001',7,'appointment')")
+        conn.execute("INSERT INTO messages(id,deal_id,text) VALUES(13,7,'old message')")
+        assert "recording_path" not in {r[1] for r in conn.execute("PRAGMA table_info(calls)")}
+    monkeypatch.setattr(database, "DB_PATH", path)
+    init_db(path)
+    repo = database.CallRepository()
+    old = repo.get_by_call_id("old")
+    assert (old.id, old.deal_id, old.outcome, old.recording_path, old.recording_error) == (11, 7, "appointment", "", "")
+    new = CallRecord(call_id="new", phone=old.phone, deal_id=7, recording_path="/private/new.wav")
+    assert repo.create(new) > old.id
+    new.recording_error = "RuntimeError"
+    repo.update(new)
+    with sqlite3.connect(path) as conn:
+        version = conn.execute("PRAGMA schema_version").fetchone()[0]
+        assert {r[1] for r in conn.execute("PRAGMA table_info(calls)")} >= {"recording_path", "recording_error"}
+    init_db(path)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA schema_version").fetchone()[0] == version
+        assert conn.execute("SELECT notes FROM deals WHERE id=7").fetchone() == ("old deal",)
+        assert conn.execute("SELECT text FROM messages WHERE id=13").fetchone() == ("old message",)
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert repo.get_by_call_id("old") == old
+    saved = repo.get_by_call_id("new")
+    assert saved.recording_path == "/private/new.wav"
+    assert saved.recording_error == "RuntimeError"

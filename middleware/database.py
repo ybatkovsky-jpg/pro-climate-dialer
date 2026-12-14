@@ -54,16 +54,16 @@ class CallRepository:
                 INSERT INTO calls (
                     call_id, phone, scenario, deal_id, status, outcome,
                     duration_s, ttfa_ms, turns, push_attempts, barge_ins,
-                    reprompts, intents_json, hangup_cause, recording_path,
+                    reprompts, intents_json, hangup_cause, recording_path, recording_error,
                     started_at, answered_at, ended_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 record.call_id, record.phone, record.scenario,
                 record.deal_id, record.status, record.outcome,
                 record.duration_s, record.ttfa_ms, record.turns,
                 record.push_attempts, record.barge_ins, record.reprompts,
                 record.intents_json, record.hangup_cause,
-                record.recording_path, record.started_at,
+                record.recording_path, record.recording_error, record.started_at,
                 record.answered_at, record.ended_at,
             ))
             conn.commit()
@@ -77,14 +77,14 @@ class CallRepository:
                     phone=?, scenario=?, deal_id=?, status=?, outcome=?,
                     duration_s=?, ttfa_ms=?, turns=?, push_attempts=?,
                     barge_ins=?, reprompts=?, intents_json=?, hangup_cause=?,
-                    recording_path=?, started_at=?, answered_at=?, ended_at=?
+                    recording_path=?, recording_error=?, started_at=?, answered_at=?, ended_at=?
                 WHERE call_id=?
             """, (
                 record.phone, record.scenario, record.deal_id,
                 record.status, record.outcome, record.duration_s,
                 record.ttfa_ms, record.turns, record.push_attempts,
                 record.barge_ins, record.reprompts, record.intents_json,
-                record.hangup_cause, record.recording_path,
+                record.hangup_cause, record.recording_path, record.recording_error,
                 record.started_at, record.answered_at, record.ended_at,
                 record.call_id,
             ))
@@ -169,6 +169,7 @@ class CallRepository:
             intents_json=row["intents_json"],
             hangup_cause=row["hangup_cause"],
             recording_path=row["recording_path"],
+            recording_error=row["recording_error"],
             started_at=row["started_at"],
             answered_at=row["answered_at"],
             ended_at=row["ended_at"],

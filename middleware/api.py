@@ -171,6 +171,7 @@ async def start_call(req: StartCallRequest, request: Request):
                 intents_json=json.dumps(metrics.intents, ensure_ascii=False),
                 hangup_cause=metrics.hangup_cause,
                 recording_path=metrics.recording_path,
+                recording_error=metrics.recording_error,
                 started_at=metrics.started_at,
                 answered_at=metrics.answered_at,
                 ended_at=metrics.ended_at,
@@ -191,7 +192,9 @@ async def start_call(req: StartCallRequest, request: Request):
                     call_queue.record_technical_failure()
                     call_queue.mark_failed(metrics.phone, reason=metrics.hangup_cause, retry=False)
                 else:
-                    if metrics.turns > 0:
+                    if metrics.recording_error:
+                        call_queue.record_technical_failure()
+                    elif metrics.turns > 0:
                         call_queue.record_healthy_call()
                     call_queue.mark_completed(metrics.phone, outcome)
             finally:
