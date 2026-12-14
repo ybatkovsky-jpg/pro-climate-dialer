@@ -65,6 +65,14 @@ class ProviderStateStore:
                 )
             """)
 
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS staging_sales_quote (
+                    session_uuid TEXT PRIMARY KEY REFERENCES staging_sales_result(session_uuid),
+                    payload TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+            """)
+
     @staticmethod
     def normalize_phone(phone):
         if not isinstance(phone, str) or not re.fullmatch(r"\+?[0-9]{10,15}", phone):
@@ -125,6 +133,54 @@ class ProviderStateStore:
                 return None
             return {"snapshot": json.loads(row[0]), "terminal_confirmed": bool(row[1])}
 
+
+    @staticmethod
+    def _require_quote_target(db, session_uuid):
+        row = db.execute("SELECT phone,payload,terminal_confirmed FROM staging_sales_result WHERE session_uuid=?",
+                         (session_uuid,)).fetchone()
+        if row is None or row[2] != 1:
+            raise RuntimeError("confirmed terminal sales session required")
+        snapshot = json.loads(row[1])
+        if (snapshot.get("outcome") != "qualified_draft"
+                or snapshot.get("contact_consent_observed") is not True
+                or snapshot.get("opt_out_requested") is not False
+                or snapshot.get("dialogue_terminal") is not True):
+            raise RuntimeError("qualified consented draft required")
+        if db.execute("SELECT 1 FROM staging_do_not_contact WHERE phone=?", (row[0],)).fetchone():
+            raise RuntimeError("contact suppressed")
+
+    def require_quote_target(self, session_uuid):
+        with self._db() as db:
+            self._require_quote_target(db, str(UUID(session_uuid)))
+
+    def save_preliminary_total(self, session_uuid, quote, parameters):
+        from .commercial_sources import rub
+        session_uuid = str(UUID(session_uuid))
+        if (quote.get("schema") != "dialer-preliminary-total-v1"
+                or quote.get("status") != "review_required"
+                or quote.get("currency") != "RUB"
+                or any(quote.get(flag) is not False for flag in (
+                    "margin_checked", "final_price_confirmed", "auto_send_allowed"))
+                or rub(quote["equipment"]["price"]) + rub(quote["installation"]["total"]) != rub(quote["total"])):
+            raise ValueError("invalid preliminary total")
+        encoded = json.dumps({"quote": quote, "operator_confirmed_parameters": parameters},
+                             ensure_ascii=False, allow_nan=False, sort_keys=True)
+        if len(encoded.encode("utf-8")) > 262144:
+            raise ValueError("quote snapshot too large")
+        with self._db() as db:
+            # Recheck after network requests: consent/suppression may have changed.
+            self._require_quote_target(db, session_uuid)
+            db.execute("""INSERT INTO staging_sales_quote VALUES (?,?,?)
+                ON CONFLICT(session_uuid) DO UPDATE SET payload=excluded.payload,updated_at=excluded.updated_at""",
+                (session_uuid, encoded, int(time.time())))
+
+    def preliminary_total(self, session_uuid):
+        with self._db() as db:
+            session_uuid = str(UUID(session_uuid))
+            self._require_quote_target(db, session_uuid)
+            row = db.execute("SELECT payload FROM staging_sales_quote WHERE session_uuid=?",
+                             (session_uuid,)).fetchone()
+            return json.loads(row[0]) if row else None
 
     @contextmanager
     def transaction(self, *, contact_phone=None):
