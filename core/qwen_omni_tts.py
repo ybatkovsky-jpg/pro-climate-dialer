@@ -44,7 +44,7 @@ class QwenOmniStreamingTTS:
     output_format = PCMFormat(sample_rate=24000)
 
     def __init__(self, model, voice, base_url="http://127.0.0.1:8091",
-                 timeout_s=30.0, api_key=None):
+                 timeout_s=30.0, api_key=None, usage=None):
         url = urlsplit(base_url)
         if (url.scheme != "http" or url.hostname not in ("127.0.0.1", "::1")
                 or url.username or url.password or url.path not in ("", "/")
@@ -56,6 +56,7 @@ class QwenOmniStreamingTTS:
         self.model = model
         self.voice = voice
         self.timeout_s = timeout_s
+        self.usage = usage
         self.headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
     async def synthesize(self, text):
@@ -63,6 +64,9 @@ class QwenOmniStreamingTTS:
         async with aiohttp.ClientSession(timeout=timeout, trust_env=False,
                                          headers=self.headers) as session:
             async for phrase in phrases(text):
+                operation = self.usage.begin("qwen_tts") if self.usage is not None else None
+                if operation is not None:
+                    operation.set("submitted_characters", len(phrase))
                 payload = {
                     "model": self.model,
                     "voice": self.voice,
@@ -87,6 +91,8 @@ class QwenOmniStreamingTTS:
                     received = 0
                     async for chunk in response.content.iter_chunked(4096):
                         received += len(chunk)
+                        if operation is not None:
+                            operation.add("received_pcm_bytes", len(chunk))
                         if received > 24000 * 2 * 120:
                             raise ValueError("TTS phrase exceeds audio limit")
                         data = tail + chunk
@@ -96,3 +102,7 @@ class QwenOmniStreamingTTS:
                             yield data[:even]
                     if tail or not received:
                         raise ValueError("invalid or empty TTS PCM stream")
+                    if operation is not None:
+                        operation.set("received_audio_samples", received // 2)
+                        operation.set("sample_rate_hz", 24000)
+                        operation.finish()
