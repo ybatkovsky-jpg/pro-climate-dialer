@@ -672,5 +672,107 @@ class TransportFailureTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await client.transfer("test-call", "100"), accepted)
 
 
+class CommandChannelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_late_reply_cannot_acknowledge_next_command(self):
+        client = ESLClient()
+        client._command_timeout_s = 0.02
+        client._connected = client._authenticated = True
+        client._send_command = AsyncMock()
+        self.assertIsNone(await client._send_api("first"))
+        late = ESLMessage()
+        late.content_type = "api/response"
+        late.body = "+OK"
+        await client._reply_queue.put(late)
+        self.assertIsNone(await client._send_api("second"))
+        self.assertIsNone(await client._send_bgapi("third"))
+        client._send_command.assert_awaited_once_with("api first")
+        self.assertFalse(client.is_connected)
+
+    async def test_cancelled_command_invalidates_channel(self):
+        client = ESLClient()
+        sent = asyncio.Event()
+        async def send(command):
+            sent.set()
+        client._send_command = send
+        task = asyncio.create_task(client._send_api("first"))
+        await asyncio.wait_for(sent.wait(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(client._command_channel_valid)
+        self.assertIsNone(await client._send_api("second"))
+
+    async def test_send_timeout_invalidates_channel(self):
+        client = ESLClient()
+        client._command_timeout_s = 0.02
+        async def blocked(command):
+            await asyncio.Event().wait()
+        client._send_command = blocked
+        self.assertIsNone(await asyncio.wait_for(client._send_api("first"), 1))
+        self.assertFalse(client._command_channel_valid)
+
+    async def test_wrong_reply_type_invalidates_channel(self):
+        client = ESLClient()
+        client._send_command = AsyncMock()
+        reply = ESLMessage()
+        reply.content_type = "command/reply"
+        reply.body = "+OK"
+        await client._reply_queue.put(reply)
+        self.assertIsNone(await client._send_api("first"))
+        self.assertFalse(client._command_channel_valid)
+
+    async def test_bgapi_accepts_only_positive_reply(self):
+        client = ESLClient()
+        client._send_command = AsyncMock()
+        for body, expected in [("-ERR", None), ("+OK job-test", "job-test")]:
+            reply = ESLMessage()
+            reply.content_type = "command/reply"
+            reply.body = body
+            await client._reply_queue.put(reply)
+            self.assertEqual(await client._send_bgapi("test"), expected)
+        self.assertTrue(client._command_channel_valid)
+
+
+class AudioSendFailureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disconnected_audio_send_is_not_silent(self):
+        client = YandexRealtimeClient()
+        with self.assertRaises(ConnectionError):
+            await client.send_audio(b"ab")
+        self.assertEqual(client.state.audio_chunks_sent, 0)
+
+    async def test_failed_audio_send_is_not_counted(self):
+        from unittest.mock import MagicMock
+        client = YandexRealtimeClient()
+        client._ws = MagicMock(closed=False)
+        client._ws.send_bytes = AsyncMock(side_effect=OSError("test"))
+        client.state.is_connected = True
+        with self.assertRaises(ConnectionError):
+            await client.send_audio(b"ab")
+        self.assertFalse(client.is_connected)
+        self.assertEqual(client.state.audio_chunks_sent, 0)
+
+    async def test_audio_send_failure_finishes_conversation(self):
+        call = CallHandler(CallConfig(record=False))
+        call._realtime = AsyncMock()
+        call._realtime.is_connected = True
+        call._realtime.send_audio.side_effect = ConnectionError("test")
+        call._session_uuid = "test-call"
+        call._running = True
+        call._state = CallState.ACTIVE
+        with patch("core.call_handler.esl_client.hangup", new=AsyncMock(return_value=True)) as hangup:
+            await call.feed_caller_audio(b"ab")
+            hangup.assert_awaited_once_with("test-call")
+        self.assertEqual(call.metrics.outcome, "technical_failure")
+        self.assertFalse(call._running)
+
+    async def test_audio_during_transfer_is_ignored(self):
+        call = CallHandler(CallConfig(record=False))
+        call._realtime = AsyncMock()
+        call._running = True
+        call._state = CallState.TRANSFERRING
+        await call.feed_caller_audio(b"ab")
+        call._realtime.send_audio.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()
