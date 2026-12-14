@@ -1,6 +1,7 @@
 """Bounded asynchronous PCM playback. No telephony-specific assumptions."""
 import asyncio
 import time
+from .latency_metrics import LatencySamples
 
 
 class PlaybackOverflow(RuntimeError):
@@ -26,6 +27,9 @@ class AudioPlayback:
         self._cancelled_frame = None
         self._interrupt_lock = asyncio.Lock()
         self.discarded_bytes = 0
+        self.queue_wait = LatencySamples()
+        self.sink_duration = LatencySamples()
+        self.interrupt_duration = LatencySamples()
 
     def start(self):
         if self.task is None:
@@ -53,11 +57,15 @@ class AudioPlayback:
             while True:
                 queued, pcm = await self.queue.get()
                 try:
-                    self.max_wait_ms = max(self.max_wait_ms, (time.monotonic()-queued)*1000)
+                    started = time.monotonic()
+                    wait_ms = (started - queued) * 1000
+                    self.queue_wait.add(wait_ms)
+                    self.max_wait_ms = max(self.max_wait_ms, wait_ms)
                     self._active = asyncio.create_task(self.sink(pcm))
                     try:
                         await asyncio.wait_for(self._active, self.timeout)
                         self.delivered_bytes += len(pcm)
+                        self.sink_duration.add((time.monotonic() - started) * 1000)
                     except asyncio.CancelledError:
                         if self._cancelled_frame is not self._active or asyncio.current_task().cancelling():
                             raise
@@ -84,6 +92,7 @@ class AudioPlayback:
 
     async def interrupt(self):
         """Cancel the cooperative sink and discard pending frames."""
+        started = time.monotonic()
         async with self._interrupt_lock:
             self.interruptions += 1
             self._interrupting = True
@@ -97,6 +106,19 @@ class AudioPlayback:
                 self.clear()
             finally:
                 self._interrupting = False
+                self.interrupt_duration.add((time.monotonic() - started) * 1000)
+
+    def metrics_summary(self):
+        return {
+            'queue_wait': self.queue_wait.summary(),
+            'sink_duration': self.sink_duration.summary(),
+            'interrupt_duration': self.interrupt_duration.summary(),
+            'peak_pending_bytes': self.peak_bytes,
+            'completed_frame_bytes': self.delivered_bytes,
+            'discarded_frame_bytes': self.discarded_bytes,
+            'overflows': self.overflows,
+            'failed': self.failed,
+        }
 
     async def close(self):
         if self.task is not None:
