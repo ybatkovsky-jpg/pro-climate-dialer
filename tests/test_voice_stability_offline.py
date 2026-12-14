@@ -1205,6 +1205,38 @@ class OllamaStreamingTests(unittest.IsolatedAsyncioTestCase):
             OllamaStreamingLLM("model", "prompt", base_url="http://example.com:11434")
 
 
+    async def test_observed_tokens_and_missing_provider_counts(self):
+        from core.voice_usage import UsageLedger
+        ledger = UsageLedger()
+        self.llm.usage = ledger
+        self.events = [
+            {"message": {"content": "first"}, "done": False},
+            {"message": {"content": " second"}, "done": True,
+             "prompt_eval_count": 35, "eval_count": 4},
+        ]
+        self.assertEqual("".join([x.text async for x in self.llm.generate("question")]), "first second")
+        self.events = [{"message": {"content": "another"}, "done": True}]
+        _ = [x async for x in self.llm.generate("question")]
+        first, second = ledger.snapshot()["operations"]
+        self.assertEqual(first["observed"]["input_tokens"], 35)
+        self.assertEqual(first["observed"]["output_tokens"], 4)
+        self.assertEqual(first["observed"]["output_characters"], 12)
+        self.assertTrue(first["transport_complete"])
+        self.assertTrue(second["transport_complete"])
+        self.assertNotIn("input_tokens", second["observed"])
+
+    async def test_interrupted_stream_usage_remains_unconfirmed(self):
+        from core.voice_usage import UsageLedger
+        ledger = UsageLedger()
+        self.llm.usage = ledger
+        self.events = [{"message": {"content": "partial"}, "done": False}]
+        with self.assertRaises(ConnectionError):
+            _ = [x async for x in self.llm.generate("question")]
+        snapshot = ledger.snapshot()
+        self.assertEqual(snapshot["unconfirmed_operations"], 1)
+        self.assertEqual(snapshot["operations"][0]["observed"], {"output_characters": 7})
+
+
 class ToneStreamingTests(unittest.IsolatedAsyncioTestCase):
     def make_pipeline(self):
         from types import SimpleNamespace
@@ -1316,6 +1348,21 @@ class ToneStreamingTests(unittest.IsolatedAsyncioTestCase):
         result = [x async for x in ToneStreamingSTT(pipeline).recognize(audio())]
         self.assertEqual([x.text for x in result], ["last"])
         self.assertEqual(pipeline.finalized, 1)
+
+
+    async def test_usage_distinguishes_input_and_padded_inference(self):
+        from core.tone_streaming import ToneStreamingSTT
+        from core.voice_usage import UsageLedger
+        ledger = UsageLedger()
+        async def audio():
+            yield bytes(4800)
+            yield bytes(2)
+        _ = [x async for x in ToneStreamingSTT(self.make_pipeline(), usage=ledger).recognize(audio())]
+        event = ledger.snapshot()["operations"][0]
+        self.assertTrue(event["transport_complete"])
+        self.assertEqual(event["observed"]["input_pcm_bytes"], 4802)
+        self.assertEqual(event["observed"]["successful_inference_chunks"], 4)
+        self.assertEqual(event["observed"]["sample_rate_hz"], 8000)
 
 
 class PCMResamplerTests(unittest.IsolatedAsyncioTestCase):
@@ -1469,6 +1516,35 @@ class QwenOmniStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.content_type = "audio/wav"
         with self.assertRaisesRegex(ValueError, "unexpected TTS response"):
             _ = [x async for x in self.tts.synthesize(self.text())]
+
+
+    async def test_usage_per_phrase_before_resampling(self):
+        from core.voice_usage import UsageLedger
+        ledger = UsageLedger()
+        self.tts.usage = ledger
+        async def text():
+            yield "Первый. Второй."
+        data = b"".join([x async for x in self.tts.synthesize(text())])
+        events = ledger.snapshot()["operations"]
+        self.assertEqual(len(data), 12)
+        self.assertEqual(len(events), 2)
+        for event in events:
+            self.assertTrue(event["transport_complete"])
+            self.assertEqual(event["observed"]["submitted_characters"], 7)
+            self.assertEqual(event["observed"]["received_audio_samples"], 3)
+            self.assertEqual(event["observed"]["sample_rate_hz"], 24000)
+
+    async def test_invalid_audio_leaves_usage_unconfirmed(self):
+        from core.voice_usage import UsageLedger
+        ledger = UsageLedger()
+        self.tts.usage = ledger
+        self.chunks = [b"a"]
+        with self.assertRaises(ValueError):
+            _ = [x async for x in self.tts.synthesize(self.text())]
+        event = ledger.snapshot()["operations"][0]
+        self.assertFalse(event["transport_complete"])
+        self.assertEqual(event["observed"]["received_pcm_bytes"], 1)
+        self.assertNotIn("received_audio_samples", event["observed"])
 
 
 class VoiceBenchmarkTests(unittest.IsolatedAsyncioTestCase):
@@ -1899,6 +1975,30 @@ class VoiceBudgetTests(unittest.TestCase):
         from core.voice_budget import BudgetExceeded
         with self.assertRaises(BudgetExceeded):
             self.budget.reserve("call1", "unknown", "v1", 100)
+
+
+class UsageLedgerTests(unittest.TestCase):
+    def test_limit_and_snapshot_isolation(self):
+        from core.voice_usage import UsageLedger
+        ledger = UsageLedger(max_operations=1)
+        event = ledger.begin("ollama_llm")
+        event.add("output_characters", 3)
+        snapshot = ledger.snapshot()
+        snapshot["operations"][0]["observed"]["output_characters"] = 100
+        self.assertEqual(ledger.snapshot()["operations"][0]["observed"]["output_characters"], 3)
+        with self.assertRaises(RuntimeError):
+            ledger.begin("qwen_tts")
+        event.finish()
+        with self.assertRaises(RuntimeError):
+            event.add("output_characters", 1)
+        self.assertEqual(ledger.snapshot()["unconfirmed_operations"], 0)
+
+    def test_reject_invalid_counters(self):
+        from core.voice_usage import UsageLedger
+        event = UsageLedger().begin("tone_stt")
+        for value in (True, -1, 0.5):
+            with self.assertRaises(ValueError):
+                event.add("input_pcm_bytes", value)
 
 
 if __name__ == "__main__":
