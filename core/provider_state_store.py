@@ -73,6 +73,18 @@ class ProviderStateStore:
                 )
             """)
 
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS staging_crm_delivery (
+                    session_uuid TEXT PRIMARY KEY REFERENCES staging_sales_result(session_uuid),
+                    portal TEXT NOT NULL,
+                    deal_id TEXT NOT NULL,
+                    comment TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('sending','confirmed')),
+                    comment_id TEXT,
+                    updated_at INTEGER NOT NULL
+                )
+            """)
+
     @staticmethod
     def normalize_phone(phone):
         if not isinstance(phone, str) or not re.fullmatch(r"\+?[0-9]{10,15}", phone):
@@ -181,6 +193,52 @@ class ProviderStateStore:
             row = db.execute("SELECT payload FROM staging_sales_quote WHERE session_uuid=?",
                              (session_uuid,)).fetchone()
             return json.loads(row[0]) if row else None
+
+    def _crm_material(self, db, session_uuid):
+        self._require_quote_target(db, session_uuid)
+        phone, payload = db.execute(
+            "SELECT phone,payload FROM staging_sales_result WHERE session_uuid=?",
+            (session_uuid,)).fetchone()
+        row = db.execute("SELECT payload FROM staging_sales_quote WHERE session_uuid=?",
+                         (session_uuid,)).fetchone()
+        return {"phone": phone, "snapshot": json.loads(payload),
+                "draft": json.loads(row[0]) if row else None}
+
+    def crm_material(self, session_uuid):
+        with self._db() as db:
+            return self._crm_material(db, str(UUID(session_uuid)))
+
+    def claim_crm_delivery(self, session_uuid, portal, deal_id, comment, material):
+        session_uuid = str(UUID(session_uuid))
+        if (not isinstance(comment, str) or not comment or len(comment) > 8000
+                or not isinstance(deal_id, str) or not re.fullmatch(r"[1-9][0-9]{0,15}", deal_id)):
+            raise ValueError("invalid delivery")
+        with self._db() as db:
+            if db.execute("SELECT 1 FROM staging_crm_delivery WHERE session_uuid=?",
+                          (session_uuid,)).fetchone():
+                raise RuntimeError("CRM delivery already claimed; reconcile, do not resend")
+            if self._crm_material(db, session_uuid) != material:
+                raise RuntimeError("sales material changed; review again")
+            db.execute("INSERT INTO staging_crm_delivery VALUES (?,?,?,?,'sending',NULL,?)",
+                       (session_uuid, portal, deal_id, comment, int(time.time())))
+
+    def crm_delivery(self, session_uuid):
+        with self._db() as db:
+            row = db.execute("""SELECT portal,deal_id,comment,status,comment_id
+                FROM staging_crm_delivery WHERE session_uuid=?""",
+                (str(UUID(session_uuid)),)).fetchone()
+            return dict(zip(("portal","deal_id","comment","status","comment_id"),row)) if row else None
+
+    def confirm_crm_delivery(self, session_uuid, portal, deal_id, comment_id):
+        if not isinstance(comment_id, str) or not re.fullmatch(r"[1-9][0-9]{0,15}", comment_id):
+            raise ValueError("valid comment ID required")
+        with self._db() as db:
+            cursor = db.execute("""UPDATE staging_crm_delivery
+                SET status='confirmed',comment_id=?,updated_at=?
+                WHERE session_uuid=? AND portal=? AND deal_id=? AND status='sending'""",
+                (comment_id, int(time.time()), str(UUID(session_uuid)), portal, deal_id))
+            if cursor.rowcount != 1:
+                raise RuntimeError("no matching unresolved delivery")
 
     @contextmanager
     def transaction(self, *, contact_phone=None):
