@@ -7,6 +7,7 @@ slot occupied. This is not a production queue or a verified media route.
 import asyncio
 import re
 from uuid import uuid4, UUID
+from .telephony_contract import originate_command, parse_originate
 
 PROFILE = "legacy_v8"
 REVISION = "isolated-staging-v1"
@@ -50,13 +51,7 @@ async def run_one_call(esl, store, phone, caller_id, gateway, handler_factory,
             await prepare(session_uuid)
     if queue_job is not None:
         await asyncio.to_thread(store.verify_queued_originate, queue_job, session_uuid)
-    command = (
-        "originate "
-        f"{{origination_uuid={session_uuid},AI_Call=1,"
-        f"origination_caller_id_number={caller_id},"
-        "origination_caller_id_name=ProKlimat,return_ring_ready=true,originate_timeout=25}"
-        f"sofia/gateway/{gateway}/{phone} &park()"
-    )
+    command = originate_command(session_uuid, phone, caller_id, gateway)
     originate = asyncio.create_task(esl.api(command))
     handler = None
     task = None
@@ -67,15 +62,7 @@ async def run_one_call(esl, store, phone, caller_id, gateway, handler_factory,
         async with asyncio.timeout(timeout_s):
             while True:
                 if not acknowledged and originate.done():
-                    response = originate.result().strip().split()
-                    if len(response) != 2 or response[0] != "+OK":
-                        raise ConnectionError("originate not confirmed")
-                    try:
-                        actual_uuid = str(UUID(response[1]))
-                    except ValueError:
-                        raise ConnectionError("originate UUID missing") from None
-                    if actual_uuid != session_uuid:
-                        raise ConnectionError("originate UUID mismatch")
+                    parse_originate(originate.result(), session_uuid)
                     acknowledged = True
 
                 if task is not None and task.done():

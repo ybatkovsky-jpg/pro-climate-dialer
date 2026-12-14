@@ -18,6 +18,7 @@ from core.freeswitch_media import MediaBridge
 from core.legacy_call_session import run_one_call
 from core.legacy_esl import LegacyESLClient
 from core.provider_state_store import ProviderStateStore
+from core.telephony_contract import validate_staging_config
 from core.staging_budget_args import add_budget_arguments, budget_from_args
 
 
@@ -36,9 +37,8 @@ async def audio_probe(media):
 
 async def run(args):
     budget_hold = budget_from_args(args)
-    password = os.environ.get("ESL_PASSWORD")
-    if not password:
-        raise ValueError("ESL_PASSWORD required")
+    password = validate_staging_config(os.environ, caller_id=args.caller_id,
+                                       gateway=args.gateway, esl_port=args.esl_port)
     store = ProviderStateStore(args.state)
     # Preflight before dialing. Missing database is an explicit error.
     with store.transaction() as state:

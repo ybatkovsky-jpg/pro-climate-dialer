@@ -269,6 +269,14 @@ class CallHandler:
 
             # Wait until _running becomes False
             while self._running:
+                if not esl_client.is_connected:
+                    self._metrics.outcome = "technical_failure"
+                    await self._initiate_hangup("esl_disconnected")
+                    break
+                if self._realtime is not None and not self._realtime.is_connected:
+                    self._metrics.outcome = "technical_failure"
+                    await self._initiate_hangup("websocket_disconnected")
+                    break
                 await asyncio.sleep(0.1)
 
         except asyncio.CancelledError:
