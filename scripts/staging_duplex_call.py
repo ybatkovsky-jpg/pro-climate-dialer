@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from contextlib import AsyncExitStack
 
 from core.duplex_conversation import duplex_conversation
 from core.freeswitch_media import MediaBridge
@@ -41,6 +42,7 @@ async def run(args):
             raise RuntimeError("unreconciled session")
     providers = None
     yandex = None
+    yandex_ws = None
     if args.mode == "yandex":
         from core.yandex_duplex import YandexDuplex
         yandex = YandexDuplex(
@@ -88,16 +90,16 @@ async def run(args):
         async def run(self):
             try:
                 if yandex is not None:
-                    # Configure the provider before opening media ingress.
-                    # Never send caller audio until session.updated confirms format.
-                    async with yandex.connect() as ws:
-                        await self.media.listen()
-                        await self.media.start()
-                        try:
-                            await yandex.converse(ws, self.media)
-                        finally:
-                            print(json.dumps(getattr(yandex, "last_metrics", {}),
-                                             ensure_ascii=False), flush=True)
+                    # Cloud session is already configured before originate.
+                    if yandex_ws is None or yandex_ws.closed:
+                        raise ConnectionError("preconfigured Yandex session unavailable")
+                    await self.media.listen()
+                    await self.media.start()
+                    try:
+                        await yandex.converse(yandex_ws, self.media)
+                    finally:
+                        print(json.dumps(getattr(yandex, "last_metrics", {}),
+                                         ensure_ascii=False), flush=True)
                 else:
                     await self.media.listen()
                     await self.media.start()
@@ -123,11 +125,16 @@ async def run(args):
             raise RuntimeError("mod_audio_stream not loaded")
         # Presence does not prove edition, licensing or actual playback.
         await esl.subscribe_events()
-        session = await run_one_call(
-            esl, store, args.call, args.caller_id, args.gateway, Handler,
-            timeout_s=180, profile_id="duplex_" + args.mode, revision="mod-audio-stream-1.1.0-staging",
-        )
-        print("confirmed_terminal_session=" + session)
+        async with AsyncExitStack() as stack:
+            if yandex is not None:
+                # A rejected key/model/format fails before dialing. No customer
+                # audio is sent until the correlated channel is answered.
+                yandex_ws = await stack.enter_async_context(yandex.connect())
+            session = await run_one_call(
+                esl, store, args.call, args.caller_id, args.gateway, Handler,
+                timeout_s=180, profile_id="duplex_" + args.mode, revision="mod-audio-stream-1.1.0-staging",
+            )
+            print("confirmed_terminal_session=" + session)
     finally:
         esl.close()
 
