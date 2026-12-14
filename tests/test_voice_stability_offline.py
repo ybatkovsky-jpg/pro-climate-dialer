@@ -2634,5 +2634,86 @@ class CommercialSourcesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests, [])
 
 
+    async def test_combined_estimate_reuses_existing_services_and_stays_unapproved(self):
+        from core.commercial_sources import preliminary_total
+        self.item.update(technical_verified=True,
+                         technical_attributes={"model": "12", "inverter": False, "cooling_kw": 3.5})
+        self.params["ours"] = True
+        result = await preliminary_total(self.catalog, self.calculator, "AC-12", self.params)
+        self.assertEqual(result["total"], "37000.00")
+        self.assertEqual(result["installation"]["tariff_version"], "test-version")
+        self.assertEqual(self.requests, ["AC-12", self.params, "AC-12"])
+        for flag in ("auto_send_allowed", "final_price_confirmed", "margin_checked"):
+            self.assertIs(result[flag], False)
+
+    async def test_combined_incompatible_or_unverified_equipment_no_calculation(self):
+        from core.commercial_sources import preliminary_total, CommercialUnavailable
+        self.params["ours"] = True
+        self.item.update(technical_verified=True,
+                         technical_attributes={"model": "09", "inverter": False})
+        with self.assertRaisesRegex(CommercialUnavailable, "compatibility"):
+            await preliminary_total(self.catalog, self.calculator, "AC-12", self.params)
+        self.assertEqual(self.requests, ["AC-12"])
+        self.item["technical_verified"] = False
+        with self.assertRaises(CommercialUnavailable):
+            await preliminary_total(self.catalog, self.calculator, "AC-12", self.params)
+        self.assertEqual(self.requests, ["AC-12", "AC-12"])
+
+    async def test_combined_rejects_price_change_and_other_equipment_tariff(self):
+        from core.commercial_sources import preliminary_total, CommercialUnavailable
+        with self.assertRaisesRegex(ValueError, "our equipment"):
+            await preliminary_total(self.catalog, self.calculator, "AC-12", self.params)
+        self.assertEqual(self.requests, [])
+        self.params["ours"] = True
+        self.item.update(technical_verified=True,
+                         technical_attributes={"model": "12", "inverter": False})
+        owner = self
+        class PriceChangingCalculator:
+            async def calculate(self, data):
+                result = await owner.calculator.calculate(data)
+                owner.item["price"] = "26000.00"
+                return result
+        with self.assertRaisesRegex(CommercialUnavailable, "catalog changed"):
+            await preliminary_total(self.catalog, PriceChangingCalculator(), "AC-12", self.params)
+
+    async def test_combined_estimate_attached_only_to_confirmed_qualified_call(self):
+        import tempfile
+        from pathlib import Path
+        from uuid import uuid4
+        from core.commercial_sources import preliminary_total
+        from core.provider_state_store import ProviderStateStore
+        self.params["ours"] = True
+        self.item.update(technical_verified=True,
+                         technical_attributes={"model": "12", "inverter": False})
+        quote = await preliminary_total(self.catalog, self.calculator, "AC-12", self.params)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "staging.sqlite"
+            store = ProviderStateStore(path)
+            store.initialize()
+            uid = str(uuid4())
+            phone = "+79000000000"
+            with store.transaction(contact_phone=phone) as state:
+                state.active = (uid, "local", "v1")
+            store.save_sales_snapshot(uid, phone, {
+                "outcome": "qualified_draft", "contact_consent_observed": True,
+                "opt_out_requested": False, "dialogue_terminal": True})
+            with self.assertRaisesRegex(RuntimeError, "terminal"):
+                store.save_preliminary_total(uid, quote, self.params)
+            with store.transaction() as state:
+                state.active = None
+            store.save_preliminary_total(uid, quote, self.params)
+            saved = ProviderStateStore(path).preliminary_total(uid)
+            self.assertEqual(saved["quote"]["total"], "37000.00")
+            self.assertEqual(saved["operator_confirmed_parameters"], self.params)
+            another = str(uuid4())
+            with store.transaction(contact_phone=phone) as state:
+                state.active = (another, "local", "v1")
+            store.save_sales_snapshot(another, phone, {"opt_out_requested": True})
+            with self.assertRaisesRegex(RuntimeError, "suppressed"):
+                store.save_preliminary_total(uid, quote, self.params)
+            with self.assertRaisesRegex(RuntimeError, "suppressed"):
+                store.preliminary_total(uid)
+
+
 if __name__ == "__main__":
     unittest.main()
