@@ -10,19 +10,19 @@ max_turns: 8
 max_duration_s: 60
 push_attempts: 0
 
-greeting: "Здравствуйте! Это Женя, Про Климат. Звоню подтвердить нашу встречу на завтра. Вы готовы?"
+greeting: "Здравствуйте! Это автоматический помощник компании Про Климат. Вам удобно говорить?"
 reprompt_phrase: "Вас не слышно. Подскажите, вы на линии?"
-farewell_positive: "Отлично, до завтра! Будем ждать."
-farewell_negative: "Жаль. Перенесём на другое время — наш специалист свяжется с вами."
-transfer_phrase: "Переключаю на специалиста для уточнения деталей."
+farewell_positive: "Спасибо за разговор. До свидания!"
+farewell_negative: "Понимаю. Спасибо за ваше время. До свидания!"
+transfer_phrase: "Попробую соединить со специалистом."
 
 system_prompt_template: ""
 
 intent_actions:
-  confirm: schedule
-  agree: schedule
-  appointment: schedule
-  reschedule: callback
+  confirm: continue
+  agree: continue
+  appointment: continue
+  reschedule: hangup
   cancel: hangup
   refusal: hangup
   question: continue
@@ -48,4 +48,4 @@ keywords:
     - "отказ"
     - "не приду"
 
-objections: []  # No objections in confirmation — keep it simple
+objections: []
