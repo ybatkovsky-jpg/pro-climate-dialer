@@ -22,6 +22,7 @@ Constraints:
 """
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -112,6 +113,7 @@ class CallMetrics:
     reprompts: int = 0
     hangup_cause: str = ""
     caller_speech_ratio: float = 0.0
+    diagnostics: dict = field(default_factory=dict)
     outcome: str = ""  # "appointment", "callback", "refusal", "no_answer", "error"
     deal_id: Optional[int] = None
 
@@ -500,6 +502,9 @@ class CallHandler:
         if self._realtime:
             try:
                 await self._realtime.disconnect()
+                if isinstance(self._realtime, YandexRealtimeClient):
+                    self._metrics.diagnostics = self._realtime.metrics_summary()
+                    self._metrics.ttfa_ms = self._realtime.state.ttfa_ms
             except Exception:
                 logger.exception("Realtime cleanup failed")
             finally:
@@ -533,6 +538,12 @@ class CallHandler:
             await self._set_state(CallState.FAILED)
         else:
             await self._set_state(CallState.COMPLETED)
+
+        logger.info("Call diagnostics: %s", json.dumps({
+            'call_id': self._call_id,
+            'state': self._state.value,
+            'metrics': self._metrics.diagnostics,
+        }, ensure_ascii=False))
 
         # Notify callback
         if self._on_complete:
