@@ -55,7 +55,7 @@ def verify_api_key(key: str) -> bool:
         require_secret("API_KEY", API_KEY)
     except RuntimeError:
         return False
-    return hmac.compare_digest(key, API_KEY)
+    return isinstance(key, str) and hmac.compare_digest(key.encode("utf-8"), API_KEY.encode("utf-8"))
 
 
 def verify_bitrix_signature(params: dict, token: str) -> bool:
@@ -88,8 +88,7 @@ class B24TokenManager:
 
     def save_tokens(self, tokens: B24Tokens):
         """Save tokens to file."""
-        import json
-        os.makedirs(os.path.dirname(self._store_path), exist_ok=True)
+        from core.private_storage import write_json
         data = {
             "access_token": tokens.access_token,
             "refresh_token": tokens.refresh_token,
@@ -97,18 +96,14 @@ class B24TokenManager:
             "member_id": tokens.member_id,
             "domain": tokens.domain,
         }
-        with open(self._store_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        logger.info("B24 tokens saved (domain: %s)", tokens.domain)
+        write_json(self._store_path, data, replace=True)
+        logger.info("B24 tokens saved")
 
     def load_tokens(self) -> Optional[B24Tokens]:
         """Load tokens from file."""
-        import json
-        if not os.path.exists(self._store_path):
-            return None
+        from core.private_storage import read_json
         try:
-            with open(self._store_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            data = read_json(self._store_path)
             return B24Tokens(
                 access_token=data.get("access_token", ""),
                 refresh_token=data.get("refresh_token", ""),
@@ -116,8 +111,10 @@ class B24TokenManager:
                 member_id=data.get("member_id", ""),
                 domain=data.get("domain", ""),
             )
+        except FileNotFoundError:
+            return None
         except Exception:
-            logger.exception("Error loading B24 tokens")
+            logger.error("Error loading B24 tokens")
             return None
 
     async def refresh_tokens(self) -> Optional[B24Tokens]:
@@ -141,7 +138,8 @@ class B24TokenManager:
                     "client_secret": B24_CLIENT_SECRET,
                     "refresh_token": tokens.refresh_token,
                 }
-                async with session.get(url, params=params) as resp:
+                async with session.post(url, data=params, allow_redirects=False,
+                                        timeout=aiohttp.ClientTimeout(total=10)) as resp:
                     if resp.status == 200:
                         data = await resp.json()
                         new_tokens = B24Tokens(
@@ -155,11 +153,10 @@ class B24TokenManager:
                         logger.info("B24 tokens refreshed successfully")
                         return new_tokens
                     else:
-                        error = await resp.text()
-                        logger.error("B24 token refresh failed: %s", error)
+                        logger.error("B24 token refresh failed: HTTP %d", resp.status)
                         return None
         except Exception:
-            logger.exception("Error refreshing B24 tokens")
+            logger.error("Error refreshing B24 tokens")
             return None
 
     def get_valid_token(self) -> Optional[str]:

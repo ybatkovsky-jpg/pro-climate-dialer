@@ -304,6 +304,8 @@ class ESLClient:
 
     async def _handshake(self):
         require_secret("ESL_PASSWORD", ESL_PASSWORD)
+        from .secret_config import require_loopback
+        require_loopback(ESL_HOST)
         self._reader, self._writer = await asyncio.open_connection(ESL_HOST, ESL_PORT)
         msg = await _read_esl_message(self._reader)
         if not msg or msg.content_type != "auth/request":
@@ -413,7 +415,7 @@ class ESLClient:
             except asyncio.CancelledError:
                 break
             except Exception:
-                logger.exception("Error in ESL reader loop")
+                logger.error("Error in ESL reader loop")
                 self._invalidate_command_channel()
                 break
 
@@ -422,7 +424,7 @@ class ESLClient:
     def _event_done(self, task: asyncio.Task):
         self._event_tasks.discard(task)
         if not task.cancelled() and task.exception() is not None:
-            logger.error("ESL event dispatch failed", exc_info=(type(task.exception()), task.exception(), task.exception().__traceback__))
+            logger.error("ESL event dispatch failed: %s", type(task.exception()).__name__)
 
     def set_event_scope(self, predicate):
         self._event_scope = predicate
@@ -477,7 +479,7 @@ class ESLClient:
             try:
                 await handler(event_data)
             except Exception:
-                logger.exception("Error in event handler for %s", event_name)
+                logger.error("Error in event handler for %s", event_name)
 
     # ------------------------------------------------------------------
     # Low-level send/receive (ALL reads go through reply_queue)

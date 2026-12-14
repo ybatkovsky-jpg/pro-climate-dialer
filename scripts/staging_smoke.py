@@ -29,7 +29,8 @@ def parser():
         p.add_argument("--" + name, required=True)
     p.add_argument("--esl-port", type=int, default=8021)
     p.add_argument("--voice", default="vivian")
-    p.add_argument("--session-artifact", help="new JSON file; defaults to a unique file alongside state DB")
+    p.add_argument("--session-artifact", default=os.getenv("ARTIFACT"), help="new JSON file; defaults to a unique file alongside state DB")
+    p.add_argument("--output-report", default=os.getenv("REPORT"), help="new private JSON report file; optional stdout copy")
     p.add_argument("--confirm-internal-test", action="store_true")
     p.add_argument("--confirm-commercial-module", action="store_true")
     p.add_argument("--confirm-recording", action="store_true")
@@ -91,7 +92,8 @@ def report(state, session, observed, *, failed=False):
     crm = "unconfirmed" if failed else "not_sent"
     if session:
         try:
-            with closing(sqlite3.connect(Path(state).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            from core.private_storage import private_database
+            with closing(sqlite3.connect(private_database(state).as_uri() + "?mode=ro", uri=True)) as db:
                 row = db.execute("""SELECT c.confirmed_micro,c.duration_ms,c.evidence_json
                     FROM voice_cost_session c JOIN voice_budget_call b ON b.session_id=c.session_id
                     WHERE c.session_id=? AND c.terminal=1 AND c.status='confirmed'
@@ -148,12 +150,8 @@ def require_supported_live_host():
 def persist_session(path, session):
     """Exclusive durable creation before the originate command; never overwrite."""
     session = str(UUID(session))
-    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as file:
-        json.dump({"session_uuid": session}, file)
-        file.write("\n")
-        file.flush()
-        os.fsync(file.fileno())
+    from core.private_storage import write_json
+    write_json(path, {"session_uuid": session})
 
 
 class SmokeFailure(RuntimeError):
@@ -173,7 +171,7 @@ async def run(args):
             "smoke-" + observed["session_uuid"] + ".json")
         persist_session(destination, observed["session_uuid"])
         smoke_crm.authorize_session(ProviderStateStore(args.state), session, args, os.environ)
-        print("Session artifact: " + str(destination), file=sys.stderr)
+        print("Session artifact saved", file=sys.stderr)
     observed["on_session"] = remember
     try:
         session = await run_duplex(args, observation=observed)
@@ -200,6 +198,12 @@ def main():
     status = 0
     try:
         require_supported_live_host()
+        os.umask(0o077)
+        if args.output_report:
+            from core.private_storage import private_parent
+            target = private_parent(args.output_report, create=True)
+            if target.exists():
+                raise ValueError("report path already exists")
         result = asyncio.run(run(args))
     except SmokeFailure as exc:
         result = exc.result
@@ -210,6 +214,13 @@ def main():
         print("Smoke stopped: " + str(exc) if isinstance(exc, RuntimeError) and
               str(exc).startswith("Live smoke requires") else "Smoke stopped: " + type(exc).__name__, file=sys.stderr)
         status = 2
+    if args.output_report:
+        from core.private_storage import write_json
+        try:
+            write_json(args.output_report, result)
+        except (OSError, ValueError):
+            print("Private report write failed", file=sys.stderr)
+            status = 2
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))
     if status:
         raise SystemExit(status)

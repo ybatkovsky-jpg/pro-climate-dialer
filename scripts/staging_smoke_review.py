@@ -20,6 +20,7 @@ def parser():
     p.add_argument("--state", required=True)
     p.add_argument("--session-artifact", required=True)
     p.add_argument("--report-file", required=True)
+    p.add_argument("--output-report", default=os.getenv("RECONCILED_REPORT"))
     p.add_argument("--crm-portal")
     p.add_argument("--crm-deal-id")
     p.add_argument("--confirm-test-crm", action="store_true")
@@ -28,11 +29,12 @@ def parser():
 
 
 async def run(args):
-    artifact = json.loads(Path(args.session_artifact).read_text(encoding="utf-8"))
+    from core.private_storage import read_json
+    artifact = read_json(args.session_artifact)
     if not isinstance(artifact, dict) or set(artifact) != {"session_uuid"}:
         raise ValueError("invalid smoke session artifact")
     uid = str(UUID(artifact["session_uuid"]))
-    previous = json.loads(Path(args.report_file).read_text(encoding="utf-8"))
+    previous = read_json(args.report_file)
     if not isinstance(previous, dict) or set(previous) != set(report(None, None, {})):
         raise ValueError("exact nine-field smoke report required")
     for key in ("ttfa_p50_ms", "ttfa_max_ms", "duration_s"):
@@ -70,6 +72,7 @@ async def run(args):
 def main():
     try:
         args = parser().parse_args()
+        os.umask(0o077)
         result = asyncio.run(run(args))
         status = 0
     except SystemExit as exc:
@@ -80,6 +83,13 @@ def main():
         print("Smoke review stopped: " + type(exc).__name__, file=sys.stderr)
         result = report(None, None, {}, failed=True)
         status = 2
+    if getattr(locals().get("args"), "output_report", None):
+        from core.private_storage import write_json
+        try:
+            write_json(args.output_report, result)
+        except (OSError, ValueError):
+            print("Private report write failed", file=sys.stderr)
+            status = 2
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))
     if status:
         raise SystemExit(status)

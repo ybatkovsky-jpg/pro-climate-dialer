@@ -27,6 +27,7 @@ from collections import deque
 from .database import deal_repo, call_repo
 from .models import Deal, CallRecord, DealStatus, DB_PATH
 from .circuit_store import CircuitStore
+from core.private_storage import private_database
 
 logger = logging.getLogger(__name__)
 
@@ -118,7 +119,7 @@ class CallQueue:
 
     @contextmanager
     def _db(self):
-        with closing(sqlite3.connect(self._circuit_store.path, timeout=5)) as db, db:
+        with closing(sqlite3.connect(private_database(self._circuit_store.path), timeout=5)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
@@ -338,14 +339,13 @@ class CallQueue:
                 # Update priority if higher
                 if item.priority > existing.priority:
                     existing.priority = item.priority
-                logger.debug("Phone %s already in queue, updated priority", item.phone)
+                logger.debug("Existing queue item: updated priority")
                 return
 
         self._queue.append(item)
         # Sort by priority (highest first), then by scheduled_at (soonest first)
         self._sort_queue()
-        logger.info("Added to queue: %s (priority=%d, scenario=%s)",
-                     item.phone, item.priority, item.scenario)
+        logger.info("Added to queue: priority=%d", item.priority)
 
     def add_batch(self, items: list[QueueItem]):
         """Add multiple items to the queue."""
@@ -574,8 +574,7 @@ class CallQueue:
             status=QueueItemStatus.SCHEDULED,
         )
         self.add(item, confirm_retry=confirm_retry)
-        logger.info("Scheduled callback for %s at %s",
-                     phone, datetime.fromtimestamp(item.next_allowed_at or callback_at,pytz.timezone(CALLING_TZ)).isoformat())
+        logger.info("Scheduled callback")
         return item
 
     def process_due_callbacks(self) -> list[QueueItem]:

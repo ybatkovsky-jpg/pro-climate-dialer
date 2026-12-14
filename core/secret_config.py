@@ -13,7 +13,15 @@ def require_secret(name, value=None):
     return value
 
 
+def require_loopback(host):
+    # No DNS resolution or localhost aliases.
+    if host not in ("127.0.0.1", "::1"):
+        raise ValueError("ESL must use a numeric loopback address")
+    return host
+
+
 def validate_middleware_startup():
+    require_loopback(os.getenv("ESL_HOST", "127.0.0.1"))
     require_secret("ESL_PASSWORD")
     require_secret("API_KEY")
     require_secret("YANDEX_API_KEY")

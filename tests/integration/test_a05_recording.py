@@ -54,7 +54,7 @@ async def test_public_recording_directory_refuses_startup(tmp_path, monkeypatch)
     reconnect = AsyncMock()
     monkeypatch.setattr(esl_client, "reconnect_idle", reconnect)
     app = create_app()
-    error, match = (PermissionError, "0700") if os.name == "posix" else (RuntimeError, "not applicable")
+    error, match = (PermissionError, "0700") if os.name == "posix" else (RuntimeError, "Live middleware requires verified POSIX permissions")
     with pytest.raises(error, match=match):
         await app.router.on_startup[0]()
     reconnect.assert_not_awaited()

@@ -44,3 +44,11 @@ config/b24_tokens.json
 
 # Backups
 *.bak
+
+# D02 private state, credentials and smoke artifacts
+private/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env.*
+!.env.example

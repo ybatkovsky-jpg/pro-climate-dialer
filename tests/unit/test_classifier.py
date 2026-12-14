@@ -84,10 +84,12 @@ def test_sensitive_actions_are_not_automatic():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text", ["Хочу заказать кондиционер", "Перезвоните позже", "Больше не звоните"])
-async def test_webhook_records_request_without_mutating_deal_or_sending_message(monkeypatch, text):
+async def test_webhook_records_request_without_mutating_deal_or_sending_message(monkeypatch, text, isolated_repos):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
-    from middleware import api
+    from starlette.requests import Request
+    from middleware import api, auth
+    monkeypatch.setattr(auth, "API_KEY", "offline-classifier-key")
     deal = SimpleNamespace(id=1, status="new")
     incoming = SimpleNamespace(phone="+79000000000", channel="telegram", text=text)
     monkeypatch.setattr(api.whatcrm_client, "handle_webhook", Mock(return_value=incoming))
@@ -98,8 +100,12 @@ async def test_webhook_records_request_without_mutating_deal_or_sending_message(
     monkeypatch.setattr(api.deal_repo, "update", update)
     record = Mock()
     monkeypatch.setattr(api.message_repo, "create", record)
-    request = SimpleNamespace(json=AsyncMock(return_value={}))
-    result = await api.whatcrm_webhook(request)
+    request = Request({"type": "http", "method": "POST",
+                       "path": "/webhook/whatcrm", "query_string": b"",
+                       "headers": [(b"x-api-key", b"offline-classifier-key")]})
+    event = api.WhatCRMEvent(event="message.received", data=api.WhatCRMData(
+        sender_phone=incoming.phone, text=text, channel=incoming.channel))
+    result = await api.whatcrm_webhook(event, request)
     assert result["requires_review"] is True
     assert deal.status == "new"
     record.assert_called_once()

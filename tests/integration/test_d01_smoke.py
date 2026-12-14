@@ -324,7 +324,8 @@ async def test_real_smoke_boundaries(tmp_path, monkeypatch, environment, case):
                 "charged_micro":2000000,"source_id":"offline-cdr-1"}], "synthetic CDR and charges")
         assert staging_smoke.report(args.state, peer.uuid, {})["cost_per_minute_rub"] == 30
         report_file = tmp_path / "smoke.json"
-        report_file.write_text(json.dumps(result), encoding="utf-8")
+        from core.private_storage import write_json
+        write_json(report_file, result)
         review = staging_smoke_review.parser().parse_args(["--state", args.state,
             "--session-artifact", str(artifact), "--report-file", str(report_file)])
         refreshed = await staging_smoke_review.run(review)

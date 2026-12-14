@@ -294,7 +294,8 @@ CREATE INDEX IF NOT EXISTS idx_def_codes_code ON def_codes(def_code);
 def init_db(db_path: Optional[str] = None):
     """Initialize the database schema."""
     path = db_path or DB_PATH
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    from core.private_storage import private_database
+    path = private_database(path, create=True)
 
     conn = sqlite3.connect(path, timeout=30)
     try:
@@ -338,4 +339,4 @@ def init_db(db_path: Optional[str] = None):
         raise
     finally:
         conn.close()
-    logger.info("Database initialized at %s", path)
+    logger.info("Database initialized")

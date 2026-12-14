@@ -23,9 +23,13 @@ import sqlite3
 import json
 import logging
 import time
-from typing import Optional
+from typing import Annotated, Literal, Optional
+from uuid import UUID
+import re
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, ConfigDict
 
 from .auth import verify_api_key
@@ -40,55 +44,123 @@ from . import crm_outbox
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+class PrivateRoute(APIRoute):
+    """Authorize before body parsing and never echo Pydantic input or raw JSON."""
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def secured(request):
+            if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+                check_api_key(request)
+            try:
+                return await handler(request)
+            except RequestValidationError:
+                raise HTTPException(status_code=422, detail="invalid request") from None
+        return secured
+
+
+router = APIRouter(route_class=PrivateRoute)
 
 
 # ---------------------------------------------------------------------------
 # Request / Response models
 # ---------------------------------------------------------------------------
-class StartCallRequest(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    phone: str
-    scenario: str = "cold_call"
-    deal_id: Optional[int] = None
-    contact_name: Optional[str] = None
+Phone = Annotated[str, Field(strict=True, pattern=r"^\+?[0-9]{10,15}$")]
+Scenario = Annotated[str, Field(strict=True, pattern=r"^[A-Za-z0-9_-]{1,64}$")]
+LocalID = Annotated[int, Field(strict=True, gt=0, le=2**63-1)]
+RemoteID = Annotated[str, Field(strict=True, pattern=r"^[1-9][0-9]{0,15}$")]
+ContactName = Annotated[str, Field(strict=True, max_length=200)]
+Channel = Literal["max", "telegram"]
+Token = Annotated[str, Field(strict=True, min_length=1, max_length=4096, pattern=r"^[!-~]+$")]
+EventName = Annotated[str, Field(strict=True, pattern=r"^[A-Za-z0-9_.-]{1,64}$")]
+
+
+class StrictRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class StartCallRequest(StrictRequest):
+    phone: Phone
+    scenario: Scenario = "cold_call"
+    deal_id: LocalID | None = None
+    contact_name: ContactName | None = None
     confirm_retry: bool = Field(default=False, strict=True)
 
 
-class AddToQueueRequest(BaseModel):
-    phones: list[str]
-    scenario: str = "cold_call"
-    priority: int = 0
-    contact_name: Optional[str] = None
+class AddToQueueRequest(StrictRequest):
+    phones: Annotated[list[Phone], Field(min_length=1, max_length=100)]
+    scenario: Scenario = "cold_call"
+    priority: int = Field(default=0, strict=True, ge=0, le=100)
+    contact_name: ContactName | None = None
     confirm_retry: bool = Field(default=False, strict=True)
 
 
-class ScheduleCallbackRequest(BaseModel):
-    phone: str
-    callback_at: float  # Unix timestamp
-    deal_id: Optional[int] = None
-    scenario: str = "follow_up"
+class ScheduleCallbackRequest(StrictRequest):
+    phone: Phone
+    callback_at: float = Field(ge=0, le=4102444800, allow_inf_nan=False)
+    deal_id: LocalID | None = None
+    scenario: Scenario = "follow_up"
 
 
-class SendMessageRequest(BaseModel):
-    phone: str
-    text: str
-    channel: Optional[str] = None  # Auto-detect if None
+class SendMessageRequest(StrictRequest):
+    phone: Phone
+    text: str = Field(strict=True, min_length=1, max_length=4096)
+    channel: Channel | None = None
 
 
-class QueueCallbackRequest(BaseModel):
-    phone: str
+class QueueCallbackRequest(StrictRequest):
+    phone: Phone
     hours: float = Field(default=2.0, ge=0, le=8760, allow_inf_nan=False)
-    scenario: str = "follow_up"
+    scenario: Scenario = "follow_up"
     confirm_retry: bool = Field(default=False, strict=True)
+
+
+class B24InstallRequest(StrictRequest):
+    AUTH_ID: Token
+    REFRESH_ID: Token
+    AUTH_EXPIRES: int = Field(default=3600, ge=1, le=86400*30)
+    DOMAIN: str = Field(strict=True, max_length=253, pattern=r"^[a-z0-9][a-z0-9-]*\.bitrix24\.(ru|com|de|eu|kz|by)$")
+    member_id: str = Field(default="", strict=True, max_length=128, pattern=r"^[A-Za-z0-9_-]*$")
+
+
+class B24Fields(StrictRequest):
+    ID: RemoteID
+
+
+class B24DealData(StrictRequest):
+    FIELDS: B24Fields
+
+
+class B24EventData(StrictRequest):
+    auth: B24InstallRequest | None = None
+    data: B24DealData | None = None
+
+
+class B24EventRequest(StrictRequest):
+    event: EventName
+    data: B24EventData = Field(default_factory=B24EventData)
+
+
+class WhatCRMData(StrictRequest):
+    sender_phone: Phone
+    text: str = Field(strict=True, min_length=1, max_length=4096)
+    channel: Channel = "max"
+    message_id: str = Field(default="", strict=True, max_length=128, pattern=r"^[A-Za-z0-9_.:-]*$")
+
+
+class WhatCRMEvent(StrictRequest):
+    event: EventName
+    data: WhatCRMData | None = None
 
 
 # ---------------------------------------------------------------------------
 # API Key dependency
 # ---------------------------------------------------------------------------
 def check_api_key(request: Request) -> bool:
-    """Verify API key from header or query param."""
-    key = request.headers.get("X-API-Key", "") or request.query_params.get("api_key", "")
+    """Header-only; URL credentials are never accepted."""
+    key = request.headers.get("X-API-Key", "")
+    if any(name.lower() == "api_key" for name in request.query_params):
+        raise HTTPException(status_code=401, detail="API key must be supplied in header only")
     if not verify_api_key(key):
         raise HTTPException(status_code=401, detail="Invalid API key")
     return True
@@ -325,31 +397,39 @@ async def crm_outbox_dispatch(request: Request):
     return await crm_outbox.dispatch(bitrix_client)
 
 
-class CRMReconcileRequest(BaseModel):
-    operation: str
-    remote_id: str | None = None
+class CRMReconcileRequest(StrictRequest):
+    operation: Literal["comment", "stage"]
+    remote_id: RemoteID | None = None
 
 
 @router.post("/api/crm/outbox/{session_uuid}/reconcile")
 async def crm_outbox_reconcile(session_uuid: str, req: CRMReconcileRequest, request: Request):
     check_api_key(request)
     try:
+        session_uuid = str(UUID(session_uuid))
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=422, detail="invalid session UUID") from None
+    try:
         return await crm_outbox.reconcile(bitrix_client, session_uuid, req.operation, req.remote_id)
     except (RuntimeError, ValueError):
         raise HTTPException(status_code=409, detail="CRM reconciliation not confirmed") from None
 
 
-class RecordingDeliveryRequest(BaseModel):
-    storage_id: str
+class RecordingDeliveryRequest(StrictRequest):
+    storage_id: RemoteID
 
 
-class RecordingReconcileRequest(BaseModel):
-    remote_id: str
+class RecordingReconcileRequest(StrictRequest):
+    remote_id: RemoteID
 
 
 @router.post("/api/crm/recordings/{session_uuid}/dispatch")
 async def recording_dispatch(session_uuid: str, req: RecordingDeliveryRequest, request: Request):
     check_api_key(request)
+    try:
+        session_uuid = str(UUID(session_uuid))
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=422, detail="invalid session UUID") from None
     from . import crm_recording
     try:
         return await crm_recording.dispatch(bitrix_client, session_uuid, req.storage_id)
@@ -360,6 +440,10 @@ async def recording_dispatch(session_uuid: str, req: RecordingDeliveryRequest, r
 @router.post("/api/crm/recordings/{session_uuid}/reconcile")
 async def recording_reconcile(session_uuid: str, req: RecordingReconcileRequest, request: Request):
     check_api_key(request)
+    try:
+        session_uuid = str(UUID(session_uuid))
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=422, detail="invalid session UUID") from None
     from . import crm_recording
     try:
         return await crm_recording.reconcile(bitrix_client, session_uuid, req.remote_id)
@@ -539,7 +623,7 @@ async def schedule_callback(req: QueueCallbackRequest, request: Request):
 # ---------------------------------------------------------------------------
 
 @router.get("/api/metrics/daily")
-async def daily_metrics(date: str = Query(None)):
+async def daily_metrics(date: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$")):
     import time as _time
     stats = call_repo.get_stats()
     return {
@@ -556,7 +640,7 @@ async def daily_metrics(date: str = Query(None)):
 @router.get("/api/stats")
 async def get_stats(
     request: Request,
-    since: float = Query(0, description="Unix timestamp to filter from"),
+    since: float = Query(0, ge=0, le=4102444800, allow_inf_nan=False, description="Unix timestamp to filter from"),
 ):
     """Get call statistics."""
     check_api_key(request)
@@ -571,13 +655,13 @@ async def get_stats(
 @router.get("/api/deals")
 async def list_deals(
     request: Request,
-    status: Optional[str] = Query(None),
-    limit: int = Query(50, le=200),
+    status: Optional[DealStatus] = Query(None),
+    limit: int = Query(50, ge=1, le=200),
 ):
     """List deals."""
     check_api_key(request)
     if status:
-        deals = deal_repo.get_by_status(status, limit=limit)
+        deals = deal_repo.get_by_status(status.value, limit=limit)
     else:
         # Return all recent deals
         deals = deal_repo.get_by_status(DealStatus.NEW.value, limit=limit)
@@ -621,31 +705,33 @@ async def send_message(req: SendMessageRequest, request: Request):
 # ---------------------------------------------------------------------------
 # Bitrix24 endpoints
 # ---------------------------------------------------------------------------
-@router.get("/b24/install")
-async def b24_install(request: Request):
-    """Handle Bitrix24 app installation."""
-    params = dict(request.query_params)
+@router.post("/b24/install")
+async def b24_install(req: B24InstallRequest, request: Request):
+    """Installation secrets belong in a protected JSON body, never in URLs."""
+    check_api_key(request)
     try:
-        tokens = bitrix_client.handle_install(params)
+        tokens = bitrix_client.handle_install(req.model_dump())
     except ValueError:
-        logger.warning("Rejected invalid Bitrix24 installation parameters")
         raise HTTPException(status_code=400, detail="Invalid Bitrix24 installation parameters") from None
+    except OSError:
+        raise HTTPException(status_code=503, detail="OAuth storage unavailable") from None
     return {"status": "installed", "domain": tokens.domain}
 
 
 @router.post("/b24/handler")
-async def b24_handler(request: Request):
-    """Handle Bitrix24 events."""
-    body = await request.json()
-    event = body.get("event", "")
-    data = body.get("data", {})
+async def b24_handler(req: B24EventRequest, request: Request):
+    """Validated envelope; incomplete known events never reach external clients."""
+    check_api_key(request)
+    if req.event == "onAppInstall" and req.data.auth is None:
+        raise HTTPException(status_code=422, detail="missing installation authorization")
+    if req.event in ("onCrmDealUpdate", "onCrmDealDelete") and req.data.data is None:
+        raise HTTPException(status_code=422, detail="missing deal ID")
     try:
-        await bitrix_client.handle_event(event, data)
+        await bitrix_client.handle_event(req.event, req.data.model_dump(exclude_none=True))
     except ValueError:
-        if event != "onAppInstall":
-            raise
-        logger.warning("Rejected invalid Bitrix24 installation event")
-        raise HTTPException(status_code=400, detail="Invalid Bitrix24 installation parameters") from None
+        raise HTTPException(status_code=400, detail="invalid Bitrix24 event") from None
+    except OSError:
+        raise HTTPException(status_code=503, detail="CRM storage unavailable") from None
     return {"status": "ok"}
 
 
@@ -653,10 +739,12 @@ async def b24_handler(request: Request):
 # ЧтоCRM webhook
 # ---------------------------------------------------------------------------
 @router.post("/webhook/whatcrm")
-async def whatcrm_webhook(request: Request):
-    """Handle incoming messages from ЧтоCRM."""
-    body = await request.json()
-    msg = whatcrm_client.handle_webhook(body)
+async def whatcrm_webhook(req: WhatCRMEvent, request: Request):
+    """Handle validated, authenticated incoming messages from ЧтоCRM."""
+    check_api_key(request)
+    if req.event == "message.received" and req.data is None:
+        raise HTTPException(status_code=422, detail="missing message data")
+    msg = whatcrm_client.handle_webhook(req.model_dump(exclude_none=True))
 
     if not msg:
         return {"status": "ignored"}
@@ -664,8 +752,8 @@ async def whatcrm_webhook(request: Request):
     # Classify the message
     result = text_classifier.classify(msg.text)
 
-    logger.info("Incoming message from %s: intent=%s confidence=%.2f",
-                msg.phone, result.intent.value, result.confidence)
+    logger.info("Incoming message: intent=%s confidence=%.2f",
+                result.intent.value, result.confidence)
 
     # Find or create deal
     deal = deal_repo.get_by_phone(msg.phone)

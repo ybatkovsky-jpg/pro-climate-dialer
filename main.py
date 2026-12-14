@@ -52,7 +52,7 @@ def main():
         port=port,
         workers=workers,
         log_level="info",
-        access_log=True,
+        access_log=False,  # URLs may contain attacker-supplied secrets/PII
         reload=False,
     )
 

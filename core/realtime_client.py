@@ -404,14 +404,14 @@ class YandexRealtimeClient:
         try:
             data = json.loads(raw)
         except json.JSONDecodeError:
-            logger.warning("Non-JSON text message: %s", raw[:200])
+            logger.warning("Invalid provider JSON")
             return
 
         msg_type = data.get("type", "")
 
         if msg_type == "session.created":
             self._state.session_id = data.get("data", {}).get("session_id", "")
-            logger.info("Session created: %s", self._state.session_id)
+            logger.info("Provider session created")
 
         elif msg_type == "transcript.partial":
             text = data.get("data", {}).get("text", "")
@@ -461,12 +461,12 @@ class YandexRealtimeClient:
 
         elif msg_type == "error":
             error_msg = data.get("data", {}).get("message", "Unknown error")
-            logger.error("Yandex API error: %s", error_msg)
+            logger.error("Yandex API error")
             if self._on_error:
-                await self._on_error(error_msg)
+                await self._on_error("yandex_error")
 
         else:
-            logger.debug("Unhandled message type: %s", msg_type)
+            logger.debug("Unhandled provider message type")
 
     async def _handle_binary_message(self, data: bytes):
         """

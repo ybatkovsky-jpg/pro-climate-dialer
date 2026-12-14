@@ -31,7 +31,8 @@ logger = logging.getLogger(__name__)
 def get_connection(db_path: Optional[str] = None):
     """Get a database connection with WAL mode."""
     path = db_path or DB_PATH
-    conn = sqlite3.connect(path)
+    from core.private_storage import private_database
+    conn = sqlite3.connect(private_database(path))
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.row_factory = sqlite3.Row

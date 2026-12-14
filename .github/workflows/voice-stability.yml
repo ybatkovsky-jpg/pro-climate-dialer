@@ -53,7 +53,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install -r requirements.txt pytest pytest-asyncio python-dotenv numpy httpx soxr
+      - run: pip install -r requirements-test.txt
       - name: Run restored audio, routing, classifier, repository and scenario tests
         run: python -m pytest -q tests/unit/test_audio_utils.py tests/unit/test_channel_router.py tests/unit/test_classifier.py tests/unit/test_database.py tests/unit/test_scenario_engine.py tests/unit/test_humanizer.py
       - name: Collect existing unit, integration and e2e tests without running calls
@@ -72,8 +72,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install -r requirements.txt pytest pytest-asyncio python-dotenv numpy httpx
-      - run: python -m pytest -q tests/integration/test_staging_smoke.py tests/integration/test_a05_recording.py tests/integration/test_d01_smoke.py
+      - run: pip install -r requirements-test.txt
+      - run: python -m pytest -q tests/integration/test_staging_smoke.py tests/integration/test_a05_recording.py tests/integration/test_d01_smoke.py tests/integration/test_d02_security.py
 
 
   windows-b06:
@@ -83,9 +83,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install -r requirements.txt pytest pytest-asyncio python-dotenv numpy httpx soxr
+      - run: pip install -r requirements-test.txt
       - name: Run full B06 pipeline and 100-cycle invariants on Windows
-        run: python -m pytest -q tests/integration/test_b06_pipeline.py tests/integration/test_b07_providers.py tests/integration/test_b08_dialogue.py tests/integration/test_b09_context.py tests/integration/test_c01_outbox.py tests/integration/test_c02_recording.py tests/integration/test_c03_accounting.py tests/integration/test_c04_queue.py
+        run: python -m pytest -q tests/integration/test_b06_pipeline.py tests/integration/test_b07_providers.py tests/integration/test_b08_dialogue.py tests/integration/test_b09_context.py tests/integration/test_c01_outbox.py tests/integration/test_c02_recording.py tests/integration/test_c03_accounting.py tests/integration/test_c04_queue.py tests/integration/test_d02_security.py
       - name: C01 standalone binding regression
         run: python -m pytest -q tests/integration/test_c01_outbox.py::test_api_foreign_local_deal_rejected_before_originate
       - name: C01 reverse collection order

@@ -2,24 +2,24 @@
 # Tested on Python 3.12+
 
 # Web framework
-fastapi>=0.104.0
-uvicorn[standard]>=0.24.0
-python-multipart>=0.0.6
+fastapi==0.128.2
+uvicorn[standard]==0.48.0
+python-multipart==0.0.29
 
 # HTTP client
-aiohttp>=3.9.0
+aiohttp==3.13.3
 
 # YAML parsing
-PyYAML>=6.0
+PyYAML==6.0.3
 
 # Templates
-Jinja2>=3.1.0
+Jinja2==3.1.6
 
 # Data validation
-pydantic>=2.5.0
+pydantic==2.13.5
 
 # Timezone support
-pytz>=2023.3
+pytz==2026.2
 
 # NOTE: python-ESL is NOT needed — we use pure-Python ESL client (core/esl_client.py)
 # The old SWIG-based python-ESL is incompatible with Python 3.12+

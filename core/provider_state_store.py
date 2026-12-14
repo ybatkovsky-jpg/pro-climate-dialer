@@ -25,13 +25,14 @@ class SelectionState:
 
 class ProviderStateStore:
     def __init__(self, path):
-        self.path = Path(path).resolve()
+        from .private_storage import checked_path
+        self.path = checked_path(path)
 
     def initialize(self):
         """Explicit first-time initialization; never resets existing state."""
         # Create with restrictive permissions before SQLite opens the file.
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
-        os.close(fd)
+        from .private_storage import private_database
+        private_database(self.path, create=True)
         with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
@@ -118,6 +119,8 @@ class ProviderStateStore:
 
     @contextmanager
     def _db(self):
+        from .private_storage import private_database
+        private_database(self.path)
         with closing(sqlite3.connect(self.path.as_uri()+"?mode=rw", uri=True, timeout=1)) as db, db:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
@@ -327,6 +330,8 @@ class ProviderStateStore:
 
     @contextmanager
     def transaction(self, *, contact_phone=None, budget_hold=None, terminal_confirmed=False, queue_job=None, effective_at=None):
+        from .private_storage import private_database
+        private_database(self.path)
         uri = self.path.as_uri() + "?mode=rw"
         with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db, db:
             db.execute("PRAGMA synchronous=FULL")

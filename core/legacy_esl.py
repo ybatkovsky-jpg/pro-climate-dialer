@@ -38,6 +38,8 @@ class LegacyESLClient:
             raise ValueError("invalid ESL transport limits")
         if not password or any(c in password for c in "\r\n"):
             raise ValueError("invalid ESL password")
+        from .secret_config import require_loopback
+        require_loopback(host)
         self.host, self.port, self.password = host, port, password
         self.timeout = timeout
         self._command = None

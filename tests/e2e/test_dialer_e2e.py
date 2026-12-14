@@ -287,7 +287,7 @@ async def test_recording_failure_preserves_commercial_result(
     assert queue.size == 0
 
 
-def test_recording_alert_does_not_pause_or_change_circuit(caplog):
+def test_recording_alert_does_not_pause_or_change_circuit(caplog, isolated_repos):
     queue = CallQueue()
     for _ in range(4):
         queue.record_recording_failure()

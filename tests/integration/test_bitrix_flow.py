@@ -5,6 +5,15 @@ from unittest.mock import AsyncMock
 import pytest
 
 from middleware.models import Deal, DealStatus
+
+
+@pytest.fixture(autouse=True)
+def webhook_auth(monkeypatch):
+    from middleware import auth
+    monkeypatch.setattr(auth, "API_KEY", "offline-webhook-key")
+
+
+HEADERS = {"X-API-Key": "offline-webhook-key"}
 from middleware.classifier import ClassificationResult, TextIntent, TextClassifier
 from middleware.whatcrm import WhatCRMClient
 import middleware.api as api
@@ -13,7 +22,7 @@ import middleware.api as api
 def assert_rest_call(transport, method, params):
     transport.session.post.assert_called_once_with(
         f"https://test.bitrix24.ru/rest/{method}",
-        json={**params, "auth": "offline-access"},
+        json={**params, "auth": "offline-access"}, allow_redirects=False,
     )
 
 
@@ -57,7 +66,7 @@ class TestWebhookHandling:
     async def test_handle_non_deal_event(self, crm_transport, api_client, monkeypatch):
         monkeypatch.setattr(api, "bitrix_client", crm_transport.client)
         assert await crm_transport.client.handle_event("UNKNOWN_EVENT", {}) is None
-        response = await api_client.post("/b24/handler", json={
+        response = await api_client.post("/b24/handler", headers=HEADERS, json={
             "event": "UNKNOWN_EVENT", "data": {},
         })
         assert response.status_code == 200
@@ -77,7 +86,7 @@ class TestWebhookHandling:
         assert isinstance(classified, ClassificationResult)
         assert classified.intent is TextIntent.PRICE_INQUIRY
         assert classified.confidence == 1.0
-        response = await api_client.post("/webhook/whatcrm", json={
+        response = await api_client.post("/webhook/whatcrm", headers=HEADERS, json={
             "event": "message.received",
             "data": {"sender_phone": phone, "text": message,
                      "channel": "telegram", "message_id": "incoming-1"},
@@ -103,7 +112,7 @@ class TestWebhookHandling:
         send = AsyncMock(return_value="offline-message")
         monkeypatch.setattr(client, "send_message", send)
         monkeypatch.setattr(api, "whatcrm_client", client)
-        response = await api_client.post("/webhook/whatcrm", json={
+        response = await api_client.post("/webhook/whatcrm", headers=HEADERS, json={
             "event": "message.received", "data": {
                 "sender_phone": phone, "text": "Перезвоните позже",
                 "channel": "max", "message_id": "incoming-2",
@@ -116,7 +125,7 @@ class TestWebhookHandling:
         assert deal.callback_at is None
         assert len(isolated_repos.messages.get_by_deal(deal_id)) == 1
         send.assert_not_awaited()
-        ignored = await api_client.post("/webhook/whatcrm", json={"event": "message.delivered"})
+        ignored = await api_client.post("/webhook/whatcrm", headers=HEADERS, json={"event": "message.delivered"})
         assert ignored.status_code == 200
         assert ignored.json() == {"status": "ignored"}
         assert len(isolated_repos.messages.get_by_deal(deal_id)) == 1
@@ -167,7 +176,7 @@ class TestDealUpdateFlow:
         crm_transport.response.json.return_value = {"result": raw}
         # Current handler expects the event data envelope within its data argument.
         payload = {"event": "onCrmDealUpdate", "data": {"data": {"FIELDS": {"ID": "77"}}}}
-        response = await api_client.post("/b24/handler", json=payload)
+        response = await api_client.post("/b24/handler", headers=HEADERS, json=payload)
         assert response.status_code == 200
         assert response.json() == {"status": "ok"}
         deal = isolated_repos.deals.get_by_bitrix_id("77")
@@ -176,7 +185,7 @@ class TestDealUpdateFlow:
         assert deal.source == "bitrix"
         assert deal.status == DealStatus.NEW.value
         raw["STAGE_ID"] = "WON"
-        response = await api_client.post("/b24/handler", json=payload)
+        response = await api_client.post("/b24/handler", headers=HEADERS, json=payload)
         assert response.status_code == 200
         updated = isolated_repos.deals.get_by_bitrix_id("77")
         assert updated.id == deal.id
@@ -208,22 +217,21 @@ class TestRecordingUpload:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["query", "event"])
+@pytest.mark.parametrize("route", ["body", "event"])
 async def test_invalid_install_returns_400_without_token_overwrite(
     route, crm_transport, api_client, monkeypatch, caplog
 ):
     monkeypatch.setattr(api, "bitrix_client", crm_transport.client)
     original = crm_transport.store.load_tokens()
     params = {"REFRESH_ID": "offline-new-refresh", "DOMAIN": "test.bitrix24.ru"}
-    if route == "query":
-        response = await api_client.get("/b24/install", params=params)
+    if route == "body":
+        response = await api_client.post("/b24/install", headers=HEADERS, json=params)
     else:
-        response = await api_client.post("/b24/handler", json={
+        response = await api_client.post("/b24/handler", headers=HEADERS, json={
             "event": "onAppInstall", "data": {"auth": params},
         })
-    assert response.status_code == 400
-    assert response.json() == {"detail": "Invalid Bitrix24 installation parameters"}
+    assert response.status_code == 422
+    assert response.json() == {"detail": "invalid request"}
     assert crm_transport.store.load_tokens() == original
-    assert "Rejected invalid Bitrix24 installation" in caplog.text
     assert "offline-new-refresh" not in caplog.text
     crm_transport.session.post.assert_not_called()

@@ -75,6 +75,12 @@ class Bitrix24Client:
         """
         if not isinstance(params, dict) or not params.get("AUTH_ID") or not params.get("REFRESH_ID"):
             raise ValueError("Missing Bitrix24 access or refresh token")
+        from .api import B24InstallRequest
+        from pydantic import ValidationError
+        try:
+            params = B24InstallRequest.model_validate(params).model_dump()
+        except ValidationError:
+            raise ValueError("Invalid installation parameters") from None
         tokens = B24Tokens(
             access_token=params.get("AUTH_ID", ""),
             refresh_token=params.get("REFRESH_ID", ""),
@@ -83,7 +89,7 @@ class Bitrix24Client:
             domain=params.get("DOMAIN", ""),
         )
         b24_token_manager.save_tokens(tokens)
-        logger.info("B24 app installed on domain: %s", tokens.domain)
+        logger.info("B24 app installed")
         return tokens
 
     # ------------------------------------------------------------------
@@ -104,20 +110,22 @@ class Bitrix24Client:
 
         await self._ensure_session()
 
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*\.bitrix24\.(?:ru|com|de|eu|kz|by)", tokens.domain):
+            logger.error("Invalid Bitrix24 portal")
+            return None
         url = f"https://{tokens.domain}/rest/{method}"
         params = params or {}
         params["auth"] = tokens.access_token
 
         try:
-            async with self._session.post(url, json=params) as resp:
+            async with self._session.post(url, json=params, allow_redirects=False) as resp:
                 if resp.status == 200:
                     return await resp.json()
                 else:
-                    error = await resp.text()
-                    logger.error("B24 API error (%s): %s", method, error[:200])
+                    logger.error("B24 API error: HTTP %d", resp.status)
                     return None
         except Exception:
-            logger.exception("B24 API call failed: %s", method)
+            logger.error("B24 API call failed")
             return None
 
     def outbox_portal(self):
@@ -209,7 +217,7 @@ class Bitrix24Client:
         result = await self._api_call("crm.deal.add", {"fields": fields})
         if result and result.get("result"):
             deal_id = str(result["result"])
-            logger.info("Created B24 deal: %s for %s", deal_id, phone)
+            logger.info("Created B24 deal")
             return deal_id
         return None
 
@@ -278,7 +286,7 @@ class Bitrix24Client:
           - onCrmDealUpdate: Deal was updated
           - onCrmDealDelete: Deal was deleted
         """
-        logger.info("B24 event: %s", event)
+        logger.info("B24 event received")
 
         if event == "onAppInstall":
             auth = data.get("auth", {})
@@ -293,7 +301,7 @@ class Bitrix24Client:
         elif event == "onCrmDealDelete":
             deal_data = data.get("data", {})
             deal_id = deal_data.get("FIELDS", {}).get("ID", "")
-            logger.info("Deal %s deleted in B24", deal_id)
+            logger.info("Deal deleted in B24")
 
     async def _sync_deal_from_b24(self, b24_deal_id: str):
         """Sync a deal from Bitrix24 to our local database."""
@@ -323,7 +331,7 @@ class Bitrix24Client:
                 status=self._b24_stage_to_status(stage),
             )
             deal_repo.create(deal)
-            logger.info("Synced new deal from B24: %s", b24_deal_id)
+            logger.info("Synced new deal from B24")
 
     @staticmethod
     def _b24_stage_to_status(stage: str) -> str:

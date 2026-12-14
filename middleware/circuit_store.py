@@ -1,5 +1,6 @@
 """Durable outbound circuit state for the single-worker middleware."""
 import sqlite3
+from core.private_storage import private_database
 from contextlib import closing
 
 
@@ -17,7 +18,7 @@ class CircuitStore:
         self.path = path
 
     def load(self):
-        with closing(sqlite3.connect(self.path, timeout=1)) as conn, conn:
+        with closing(sqlite3.connect(private_database(self.path, create=True), timeout=1)) as conn, conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS outbound_circuit (
                     id INTEGER PRIMARY KEY CHECK(id=1),
@@ -32,14 +33,14 @@ class CircuitStore:
             return row[0], row[1]
 
     def save(self, failures, reason):
-        with closing(sqlite3.connect(self.path, timeout=1)) as conn, conn:
+        with closing(sqlite3.connect(private_database(self.path), timeout=1)) as conn, conn:
             result = conn.execute("UPDATE outbound_circuit SET failures=?, paused_reason=? WHERE id=1", (failures, reason))
             if result.rowcount != 1:
                 raise RuntimeError("missing outbound circuit state")
 
 
     def load_recording(self):
-        with closing(sqlite3.connect(self.path, timeout=1)) as conn, conn:
+        with closing(sqlite3.connect(private_database(self.path), timeout=1)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(RECORDING_HEALTH_SCHEMA)
             conn.execute("INSERT OR IGNORE INTO recording_health VALUES(1,0,0)")
@@ -47,7 +48,7 @@ class CircuitStore:
 
     def record_recording(self, failed):
         """For direct queue use; normal call rows update counters atomically via trigger."""
-        with closing(sqlite3.connect(self.path, timeout=1)) as conn, conn:
+        with closing(sqlite3.connect(private_database(self.path), timeout=1)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(RECORDING_HEALTH_SCHEMA)
             conn.execute("INSERT OR IGNORE INTO recording_health VALUES(1,0,0)")

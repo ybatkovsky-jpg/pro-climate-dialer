@@ -69,6 +69,9 @@ def create_app() -> FastAPI:
     async def startup():
         from core.secret_config import validate_middleware_startup
         validate_middleware_startup()
+        if os.name != "posix":
+            raise RuntimeError("Live middleware requires verified POSIX permissions")
+        os.umask(0o077)
         from core.recording_validation import require_private_directory
         from core.esl_client import RECORD_DIR
         require_private_directory(RECORD_DIR, create=True)

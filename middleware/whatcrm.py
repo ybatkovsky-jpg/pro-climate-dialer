@@ -98,16 +98,14 @@ class WhatCRMClient:
                 if resp.status == 200:
                     data = await resp.json()
                     msg_id = data.get("message_id", "")
-                    logger.info("Message sent to %s via %s: %s",
-                                msg.phone, msg.channel, msg_id)
+                    logger.info("Message sent")
                     return msg_id
                 else:
-                    error = await resp.text()
-                    logger.error("ЧтоCRM send failed: %s", error)
+                    logger.error("ЧтоCRM send failed: HTTP %d", resp.status)
                     return None
 
         except Exception:
-            logger.exception("Error sending message via ЧтоCRM")
+            logger.error("Error sending message via ЧтоCRM")
             return None
 
     async def _mock_send(self, msg: WhatCRMMessage) -> str:
@@ -121,8 +119,7 @@ class WhatCRMClient:
             "sent_at": time.time(),
         }
         self._mock_messages.append(entry)
-        logger.info("[MOCK] Message to %s via %s: %s",
-                     msg.phone, msg.channel, msg.text[:50])
+        logger.info("[MOCK] Message sent")
         return mock_id
 
     async def get_delivery_status(self, message_id: str) -> Optional[str]:
@@ -140,7 +137,7 @@ class WhatCRMClient:
                     return data.get("status", "unknown")
                 return None
         except Exception:
-            logger.exception("Error checking delivery status")
+            logger.error("Error checking delivery status")
             return None
 
     def handle_webhook(self, payload: dict) -> Optional[WhatCRMMessage]:
@@ -161,7 +158,7 @@ class WhatCRMClient:
                 )
             return None
         except Exception:
-            logger.exception("Error parsing ЧтоCRM webhook")
+            logger.error("Error parsing ЧтоCRM webhook")
             return None
 
     @property

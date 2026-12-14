@@ -22,9 +22,12 @@ class BudgetExceeded(RuntimeError):
 
 class VoiceBudget:
     def __init__(self, path):
-        self.path = Path(path).resolve()
+        from .private_storage import checked_path
+        self.path = checked_path(path)
 
     def initialize(self):
+        from .private_storage import private_database
+        private_database(self.path, create=True)
         with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
@@ -45,6 +48,8 @@ class VoiceBudget:
 
     @contextmanager
     def _transaction(self):
+        from .private_storage import private_database
+        private_database(self.path)
         with closing(sqlite3.connect(self.path.as_uri()+"?mode=rw", uri=True, timeout=1)) as db, db:
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA synchronous=FULL")

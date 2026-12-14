@@ -285,7 +285,7 @@ class CallHandler:
                 except Exception as exc:
                     from core.recording_validation import recording_failure_reason
                     self._recording_failed(recording_failure_reason(exc, "start"))
-                    logger.exception("Recording start failed; conversation continues")
+                    logger.error("Recording start failed; conversation continues")
 
             # 4. Start audio relay tasks
             #    - Read from FIFO (caller audio) → Yandex
@@ -314,7 +314,7 @@ class CallHandler:
                 self._metrics.outcome = "technical_failure"
                 self._metrics.hangup_cause = "call_cancelled"
         except Exception:
-            logger.exception("Error in call %s", self._call_id[:8])
+            logger.error("Error in call %s", self._call_id[:8])
             self._metrics.outcome = "technical_failure"
             await self._initiate_hangup("internal_error")
         finally:
@@ -491,15 +491,14 @@ class CallHandler:
             return
 
         await self._set_state(CallState.TRANSFERRING)
-        logger.info("Call %s: Transferring to %s",
-                    self._call_id[:8], self._config.transfer_target)
+        logger.info("Call %s: Transferring", self._call_id[:8])
 
         transferred = False
         if self._session_uuid:
             try:
                 transferred = await esl_client.transfer(self._session_uuid, self._config.transfer_target)
             except Exception:
-                logger.exception("Transfer command failed")
+                logger.error("Transfer command failed")
         if not transferred:
             self._metrics.outcome = "technical_failure"
             await self._initiate_hangup("transfer_failed")
@@ -524,7 +523,7 @@ class CallHandler:
                 logger.error("Call %s: hangup not acknowledged", self._call_id[:8])
         except Exception:
             self._metrics.outcome = "technical_failure"
-            logger.exception("Hangup command failed")
+            logger.error("Hangup command failed")
         finally:
             self._running = False
 
@@ -599,14 +598,14 @@ class CallHandler:
                     self._metrics.diagnostics.update(self._realtime.metrics_summary())
                     self._metrics.ttfa_ms = self._realtime.state.ttfa_ms
             except Exception:
-                logger.exception("Realtime cleanup failed")
+                logger.error("Realtime cleanup failed")
             finally:
                 self._realtime = None
         if self._fifo_writer:
             try:
                 await self._fifo_writer.close()
             except Exception:
-                logger.exception("FIFO writer cleanup failed")
+                logger.error("FIFO writer cleanup failed")
             finally:
                 self._fifo_writer = None
 
@@ -623,7 +622,7 @@ class CallHandler:
             except Exception as exc:
                 from core.recording_validation import recording_failure_reason
                 self._recording_failed(recording_failure_reason(exc, "stop"))
-                logger.exception("Recording cleanup failed")
+                logger.error("Recording cleanup failed")
 
         # Clean up FIFO
         if self._fifo_path:
@@ -640,18 +639,14 @@ class CallHandler:
         else:
             await self._set_state(CallState.COMPLETED)
 
-        logger.info("Call diagnostics: %s", json.dumps({
-            'call_id': self._call_id,
-            'state': self._state.value,
-            'metrics': self._metrics.diagnostics,
-        }, ensure_ascii=False))
+        logger.info("Call diagnostics persisted")
 
         # Notify callback
         if self._on_complete:
             try:
                 await self._on_complete(self._metrics)
             except Exception:
-                logger.exception("Error in on_complete callback")
+                logger.error("Error in on_complete callback")
 
         logger.info(
             "Call %s completed: duration=%.1fs, turns=%d, outcome=%s, ttfa=%s",
