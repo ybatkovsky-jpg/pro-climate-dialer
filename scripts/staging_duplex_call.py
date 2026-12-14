@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Explicit internal-number staging call through commercial mod_audio_stream.
+
+Run on the isolated Linux FreeSWITCH host with providers on the same host.
+No CRM, queue, auto-dial, downloads, or production service changes.
+"""
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+
+from core.duplex_conversation import duplex_conversation
+from core.freeswitch_media import MediaBridge
+from core.legacy_call_session import run_one_call
+from core.legacy_esl import LegacyESLClient
+from core.provider_state_store import ProviderStateStore
+
+
+async def audio_probe(media):
+    # An audible test tone followed by a short echo of the test subscriber.
+    # This proves the path only on real hardware, not model quality.
+    import numpy as np
+    tone = (2500 * np.sin(2 * np.pi * 440 * np.arange(3200) / 8000)).astype("<i2").tobytes()
+    for offset in range(0, len(tone), 320):
+        await media.write(tone[offset:offset+320])
+        await media.receive()
+    for _ in range(200):
+        await media.write(await media.receive())
+    return {"mode": "tone_and_echo", "frames_in": media.frames_in, "frames_out": media.frames_out}
+
+
+async def run(args):
+    password = os.environ.get("ESL_PASSWORD")
+    if not password:
+        raise ValueError("ESL_PASSWORD required")
+    store = ProviderStateStore(args.state)
+    # Preflight before dialing. Missing database is an explicit error.
+    with store.transaction() as state:
+        if state.active:
+            raise RuntimeError("unreconciled session")
+    providers = None
+    if args.mode == "local":
+        from tone.pipeline import StreamingCTCPipeline
+        from core.tone_streaming import ToneStreamingSTT
+        from core.ollama_streaming import OllamaStreamingLLM
+        from core.qwen_omni_tts import QwenOmniStreamingTTS
+        from core.pcm_resampler import TelephoneTTS
+        from core.voice_usage import UsageLedger
+        from types import SimpleNamespace
+        from scripts.local_voice_preflight import preflight
+        # Inventory is necessary, not sufficient, for a real call.
+        check = await preflight(SimpleNamespace(
+            tone_dir=args.tone_dir, llm_model=args.llm_model, tts_model=args.tts_model,
+            ollama_port=11434, tts_port=8091))
+        if not check["prerequisites_present"]:
+            raise RuntimeError("local provider preflight failed")
+        pipeline = await asyncio.to_thread(StreamingCTCPipeline.from_local, Path(args.tone_dir))
+        usage = UsageLedger()
+        providers = (
+            ToneStreamingSTT(pipeline, usage=usage),
+            OllamaStreamingLLM(args.llm_model,
+                "Ты автоматический голосовой помощник Про Климат. "
+                "Говори по-русски кратко, не выдумывай цены, скидки или наличие. "
+                "Это испытание, не принимай заказы.", usage=usage),
+            TelephoneTTS(QwenOmniStreamingTTS(args.tts_model, args.voice, usage=usage)),
+        )
+
+    esl = LegacyESLClient("127.0.0.1", args.esl_port, password, timeout=35)
+    class Handler:
+        def __init__(self, uuid):
+            self.uuid = uuid
+            self.media = MediaBridge(esl, uuid)
+            self.terminal = False
+
+        def mark_ended(self):
+            self.terminal = True
+            self.media.mark_terminal()
+
+        async def run(self):
+            try:
+                await self.media.listen()
+                await self.media.start()
+                if providers is None:
+                    result = await audio_probe(self.media)
+                else:
+                    result = await duplex_conversation(self.media, *providers)
+                    result["usage"] = usage.snapshot()
+                print(json.dumps(result, ensure_ascii=False), flush=True)
+            finally:
+                try:
+                    await self.media.close(terminal_confirmed=self.terminal)
+                finally:
+                    if not self.terminal:
+                        response = await esl.api(f"uuid_kill {self.uuid}")
+                        if not response.strip().startswith("+OK"):
+                            raise ConnectionError("hangup not acknowledged")
+
+    try:
+        await esl.connect()
+        module = await esl.api("module_exists mod_audio_stream")
+        if module.strip() != "true":
+            raise RuntimeError("mod_audio_stream not loaded")
+        # Presence does not prove edition, licensing or actual playback.
+        await esl.subscribe_events()
+        session = await run_one_call(
+            esl, store, args.call, args.caller_id, args.gateway, Handler,
+            timeout_s=180, profile_id="duplex_" + args.mode, revision="mod-audio-stream-1.1.0-staging",
+        )
+        print("confirmed_terminal_session=" + session)
+    finally:
+        esl.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--init-state", action="store_true")
+    action.add_argument("--status", action="store_true")
+    action.add_argument("--call", metavar="AUTHORIZED_TEST_PHONE")
+    parser.add_argument("--state", required=True)
+    parser.add_argument("--confirm-internal-test", action="store_true")
+    parser.add_argument("--confirm-commercial-module", action="store_true")
+    parser.add_argument("--mode", choices=["probe", "local"], default="probe")
+    parser.add_argument("--caller-id")
+    parser.add_argument("--gateway")
+    parser.add_argument("--esl-port", type=int, default=8021)
+    parser.add_argument("--tone-dir")
+    parser.add_argument("--llm-model")
+    parser.add_argument("--tts-model")
+    parser.add_argument("--voice", default="vivian")
+    args = parser.parse_args()
+    store = ProviderStateStore(args.state)
+    if args.init_state:
+        store.initialize()
+        return
+    if args.status:
+        with store.transaction() as state:
+            print("reserved_session=" + (state.active[0] if state.active else "none"))
+        return
+    if not (args.confirm_internal_test and args.confirm_commercial_module and args.caller_id and args.gateway):
+        parser.error("explicit internal test, licensed commercial module, caller ID and gateway required")
+    if not 1 <= args.esl_port <= 65535:
+        parser.error("invalid ESL port")
+    if args.mode == "local" and not all((args.tone_dir, args.llm_model, args.tts_model)):
+        parser.error("local mode requires all three installed models")
+    try:
+        asyncio.run(run(args))
+    except (Exception, KeyboardInterrupt) as exc:
+        print("Staging stopped:", type(exc).__name__, "; check durable state and SIP channel before retry")
+        raise SystemExit(2) from None
+
+
+if __name__ == "__main__":
+    main()
