@@ -14,7 +14,7 @@ from .streaming_contracts import SpokenDelta
 
 class OllamaStreamingLLM:
     def __init__(self, model, system_prompt, base_url="http://127.0.0.1:11434",
-                 max_tokens=160, timeout_s=30.0):
+                 max_tokens=160, timeout_s=30.0, usage=None):
         url = urlsplit(base_url)
         if (url.scheme != "http" or url.hostname not in ("127.0.0.1", "::1", "localhost")
                 or url.username or url.password or url.path not in ("", "/")
@@ -31,6 +31,7 @@ class OllamaStreamingLLM:
         self.system_prompt = system_prompt
         self.max_tokens = max_tokens
         self.timeout_s = timeout_s
+        self.usage = usage
 
     async def generate(self, transcript):
         if not isinstance(transcript, str) or not transcript.strip() or len(transcript) > 4000:
@@ -46,6 +47,7 @@ class OllamaStreamingLLM:
             "options": {"num_predict": self.max_tokens},
             "keep_alive": "5m",
         }
+        operation = self.usage.begin("ollama_llm") if self.usage is not None else None
         timeout = aiohttp.ClientTimeout(total=self.timeout_s, connect=3, sock_read=10)
         async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
             async with session.post(self.endpoint, json=payload, allow_redirects=False) as response:
@@ -68,8 +70,18 @@ class OllamaStreamingLLM:
                     if not isinstance(text, str):
                         raise ValueError("invalid ollama content")
                     # message.thinking is never forwarded to the speech path.
+                    done = event.get("done") is True
+                    if operation is not None:
+                        if text:
+                            operation.add("output_characters", len(text))
+                        if done:
+                            for source, target in (("prompt_eval_count", "input_tokens"), ("eval_count", "output_tokens")):
+                                value = event.get(source)
+                                if type(value) is int and value >= 0:
+                                    operation.set(target, value)
+                            operation.finish()
                     if text:
                         yield SpokenDelta(text)
-                    if event.get("done") is True:
+                    if done:
                         return
                 raise ConnectionError("ollama_incomplete_stream")
