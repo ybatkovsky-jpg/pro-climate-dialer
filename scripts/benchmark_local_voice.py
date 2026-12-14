@@ -18,6 +18,7 @@ from core.qwen_omni_tts import QwenOmniStreamingTTS
 from core.tone_streaming import ToneStreamingSTT
 from core.voice_benchmark import benchmark_turn
 from core.latency_metrics import LatencySamples
+from core.voice_usage import UsageLedger
 
 
 async def wav_audio(path, paced=True):
@@ -49,19 +50,27 @@ async def run(args):
         if not (model_dir / name).is_file():
             raise ValueError(f"T-one artifact missing: {name}")
     pipeline = await asyncio.to_thread(StreamingCTCPipeline.from_local, model_dir)
-    stt = ToneStreamingSTT(pipeline)
-    llm = OllamaStreamingLLM(
-        args.llm_model,
-        "Отвечай кратко, одним или двумя предложениями на русском языке. "
-        "Это испытание голосовой системы. Не называй цены и не обещай услуги.",
-        base_url=args.ollama_url,
-    )
-    tts = TelephoneTTS(QwenOmniStreamingTTS(
-        args.tts_model, args.voice, base_url=args.tts_url,
-    ))
     results = []
     for _ in range(args.runs):
-        result = await benchmark_turn(stt, llm, tts, wav_audio(args.wav, not args.unpaced))
+        usage = UsageLedger()
+        stt = ToneStreamingSTT(pipeline, usage=usage)
+        llm = OllamaStreamingLLM(
+            args.llm_model,
+            "Отвечай кратко, одним или двумя предложениями на русском языке. "
+            "Это испытание голосовой системы. Не называй цены и не обещай услуги.",
+            base_url=args.ollama_url, usage=usage,
+        )
+        tts = TelephoneTTS(QwenOmniStreamingTTS(
+            args.tts_model, args.voice, base_url=args.tts_url, usage=usage,
+        ))
+        try:
+            result = await benchmark_turn(stt, llm, tts, wav_audio(args.wav, not args.unpaced))
+        except Exception as exc:
+            # Retain partial usage even if the run failed, without raw provider errors.
+            print(json.dumps({"mode": "failed_local_run", "error_type": type(exc).__name__,
+                              "usage": usage.snapshot()}, ensure_ascii=False))
+            raise SystemExit(2) from None
+        result["usage"] = usage.snapshot()
         results.append(result)
     aggregates = {}
     for key in ("first_final_phrase_ms", "stt_tail_ms", "llm_first_text_ms",
