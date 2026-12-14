@@ -16,6 +16,7 @@ from core.freeswitch_media import MediaBridge
 from core.legacy_call_session import run_one_call
 from core.legacy_esl import LegacyESLClient
 from core.provider_state_store import ProviderStateStore
+from core.staging_budget_args import add_budget_arguments, budget_from_args
 
 
 async def audio_probe(media):
@@ -32,6 +33,7 @@ async def audio_probe(media):
 
 
 async def run(args):
+    budget_hold = budget_from_args(args)
     password = os.environ.get("ESL_PASSWORD")
     if not password:
         raise ValueError("ESL_PASSWORD required")
@@ -138,13 +140,16 @@ async def run(args):
         # Presence does not prove edition, licensing or actual playback.
         await esl.subscribe_events()
         async with AsyncExitStack() as stack:
-            if yandex is not None:
-                # A rejected key/model/format fails before dialing. No customer
-                # audio is sent until the correlated channel is answered.
-                yandex_ws = await stack.enter_async_context(yandex.connect())
+            async def prepare(session_uuid):
+                nonlocal yandex_ws
+                if yandex is not None:
+                    # The cost hold and SIP slot exist before paid setup.
+                    # Failed preparation retains them for reconciliation.
+                    yandex_ws = await stack.enter_async_context(yandex.connect())
             session = await run_one_call(
                 esl, store, args.call, args.caller_id, args.gateway, Handler,
                 timeout_s=180, profile_id="duplex_" + args.mode, revision="mod-audio-stream-1.1.0-staging",
+                budget_hold=budget_hold, prepare=prepare,
             )
             print("confirmed_terminal_session=" + session)
     finally:
@@ -159,6 +164,7 @@ def main():
     action.add_argument("--result", metavar="SESSION_UUID", help="read redacted persisted qualification result")
     action.add_argument("--call", metavar="AUTHORIZED_TEST_PHONE")
     parser.add_argument("--state", required=True)
+    add_budget_arguments(parser)
     parser.add_argument("--confirm-internal-test", action="store_true")
     parser.add_argument("--confirm-commercial-module", action="store_true")
     parser.add_argument("--mode", choices=["probe", "local", "yandex"], default="probe")
@@ -204,6 +210,10 @@ def main():
         parser.error("Yandex requires explicit model, compatible voice and --confirm-paid-cloud")
     if args.mode == "local" and not all((args.tone_dir, args.llm_model, args.tts_model)):
         parser.error("local mode requires all three installed models")
+    try:
+        budget_from_args(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     try:
         asyncio.run(run(args))
     except (Exception, KeyboardInterrupt) as exc:
