@@ -1205,5 +1205,118 @@ class OllamaStreamingTests(unittest.IsolatedAsyncioTestCase):
             OllamaStreamingLLM("model", "prompt", base_url="http://example.com:11434")
 
 
+class ToneStreamingTests(unittest.IsolatedAsyncioTestCase):
+    def make_pipeline(self):
+        from types import SimpleNamespace
+        import threading
+        class Pipeline:
+            CHUNK_SIZE = 2400
+            def __init__(self):
+                self.calls = []
+                self.threads = []
+                self.finalized = None
+            def forward(self, samples, state):
+                self.threads.append(threading.get_ident())
+                self.calls.append((samples.copy(), state))
+                n = len(self.calls)
+                return ([SimpleNamespace(text="phrase")] if n == 2 else [], n)
+            def finalize(self, state):
+                self.finalized = state
+                return [SimpleNamespace(text="last")], state
+        return Pipeline()
+
+    async def test_pcm_state_padding_and_worker_thread(self):
+        import numpy as np
+        import threading
+        from core.tone_streaming import ToneStreamingSTT
+        pipeline = self.make_pipeline()
+        source = np.arange(-2401, 2401, dtype="<i2")
+        raw = source.tobytes()
+        async def audio():
+            for offset in range(0, len(raw), 319):
+                yield raw[offset:offset+319]
+        result = [x async for x in ToneStreamingSTT(pipeline).recognize(audio())]
+        self.assertEqual([x.text for x in result], ["phrase", "last"])
+        self.assertTrue(all(x.final for x in result))
+        self.assertEqual(len(pipeline.calls), 4)
+        self.assertEqual([state for _, state in pipeline.calls], [None, 1, 2, 3])
+        self.assertEqual(pipeline.finalized, 4)
+        self.assertTrue(np.all(pipeline.calls[0][0] == 0))
+        data = np.concatenate([x for x, _ in pipeline.calls[1:]])
+        self.assertEqual(data.dtype, np.dtype("int32"))
+        np.testing.assert_array_equal(data[:len(source)], source)
+        self.assertTrue(np.all(data[len(source):] == 0))
+        self.assertNotIn(threading.get_ident(), pipeline.threads)
+
+    async def test_phrase_delivered_before_audio_stream_ends(self):
+        from core.tone_streaming import ToneStreamingSTT
+        received = asyncio.Event()
+        async def audio():
+            yield bytes(4800)
+            await asyncio.wait_for(received.wait(), 1)
+        stream = ToneStreamingSTT(self.make_pipeline()).recognize(audio())
+        try:
+            self.assertEqual((await asyncio.wait_for(anext(stream), 1)).text, "phrase")
+            received.set()
+            self.assertEqual([x.text async for x in stream], ["last"])
+        finally:
+            await stream.aclose()
+
+    async def test_truncated_sample_is_rejected(self):
+        from core.tone_streaming import ToneStreamingSTT
+        async def audio():
+            yield bytes(1)
+        with self.assertRaisesRegex(ValueError, "truncated PCM"):
+            _ = [x async for x in ToneStreamingSTT(self.make_pipeline()).recognize(audio())]
+
+    async def test_overlapping_sessions_are_rejected(self):
+        from core.tone_streaming import ToneStreamingSTT
+        adapter = ToneStreamingSTT(self.make_pipeline())
+        async def audio():
+            yield bytes(4800)
+        first = adapter.recognize(audio())
+        try:
+            await anext(first)
+            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                _ = [x async for x in adapter.recognize(audio())]
+        finally:
+            await first.aclose()
+
+    async def test_timeout_quarantines_native_pipeline(self):
+        import threading
+        from core.tone_streaming import ToneStreamingSTT
+        pipeline = self.make_pipeline()
+        release = threading.Event()
+        finished = threading.Event()
+        def blocked(samples, state):
+            try:
+                release.wait(2)
+                return [], None
+            finally:
+                finished.set()
+        pipeline.forward = blocked
+        adapter = ToneStreamingSTT(pipeline, inference_timeout_s=0.05)
+        async def audio():
+            yield bytes(4800)
+        try:
+            with self.assertRaises(asyncio.TimeoutError):
+                _ = [x async for x in adapter.recognize(audio())]
+            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                _ = [x async for x in adapter.recognize(audio())]
+        finally:
+            release.set()
+            self.assertTrue(await asyncio.to_thread(finished.wait, 1))
+
+    async def test_empty_input_is_finalized(self):
+        from core.tone_streaming import ToneStreamingSTT
+        pipeline = self.make_pipeline()
+        async def audio():
+            if False:
+                yield b""
+        result = [x async for x in ToneStreamingSTT(pipeline).recognize(audio())]
+        self.assertEqual([x.text for x in result], ["last"])
+        self.assertEqual(pipeline.finalized, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
