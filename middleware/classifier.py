@@ -25,6 +25,7 @@ class TextIntent(Enum):
     APPOINTMENT = "appointment"     # Wants to book/schedule
     QUESTION = "question"           # Has a question
     PRICE_INQUIRY = "price"         # Asking about price
+    DO_NOT_CONTACT = "do_not_contact"  # Requires durable suppression outside classifier
     REFUSAL = "refusal"            # Not interested
     CALLBACK = "callback"          # Wants a call back
     CONFIRMATION = "confirmation"  # Confirming appointment
@@ -86,13 +87,14 @@ INTENT_PATTERNS = {
 
 # Suggested actions per intent
 INTENT_ACTIONS = {
-    TextIntent.APPOINTMENT: "schedule",
+    TextIntent.APPOINTMENT: "escalate",
     TextIntent.QUESTION: "auto_reply",
     TextIntent.PRICE_INQUIRY: "auto_reply",
-    TextIntent.REFUSAL: "auto_reply",
-    TextIntent.CALLBACK: "callback",
-    TextIntent.CONFIRMATION: "schedule",
-    TextIntent.RESCHEDULE: "callback",
+    TextIntent.REFUSAL: "escalate",
+    TextIntent.DO_NOT_CONTACT: "escalate",
+    TextIntent.CALLBACK: "escalate",
+    TextIntent.CONFIRMATION: "escalate",
+    TextIntent.RESCHEDULE: "escalate",
     TextIntent.THANKS: "auto_reply",
     TextIntent.GREETING: "auto_reply",
     TextIntent.UNKNOWN: "escalate",
@@ -101,26 +103,26 @@ INTENT_ACTIONS = {
 # Auto-reply templates per intent
 AUTO_REPLIES = {
     TextIntent.APPOINTMENT: (
-        "Отлично! Записываю вас. Наш специалист свяжется для подтверждения времени. 📅"
+        "Уточните, пожалуйста, удобные дату и время. Встреча пока не подтверждена."
     ),
     TextIntent.QUESTION: (
-        "Спасибо за вопрос! Перешлю специалисту — он ответит в ближайшее время."
+        "Уточните, пожалуйста, детали вопроса."
     ),
     TextIntent.PRICE_INQUIRY: (
-        "Цены зависят от модели и площади. Базовая установка от 25 000 руб. "
-        "Могу записать на бесплатный замер — там всё точно посчитаем."
+        "Стоимость зависит от модели оборудования и условий монтажа. Нужен актуальный расчёт."
     ),
+    TextIntent.DO_NOT_CONTACT: "Поняла, завершаю разговор.",
     TextIntent.REFUSAL: (
         "Понимаю! Если понадобимся — мы на связи. Хорошего дня! 🙂"
     ),
     TextIntent.CALLBACK: (
-        "Хорошо, перезвоним в удобное время! Укажите когда: утром / днём / вечером?"
+        "Укажите удобное время. Перезвон пока не подтверждён."
     ),
     TextIntent.CONFIRMATION: (
-        "Отлично, встреча подтверждена! Будем ждать. 🤝"
+        "Пожалуйста, уточните детали встречи."
     ),
     TextIntent.RESCHEDULE: (
-        "Понимаю, перенесём. Укажите удобный день и время — подберём."
+        "Укажите удобные день и время. Перенос пока не подтверждён."
     ),
     TextIntent.THANKS: (
         "Пожалуйста! Обращайтесь, если будут вопросы. 😊"
@@ -129,7 +131,7 @@ AUTO_REPLIES = {
         "Здравствуйте! Про Климат на связи. Чем могу помочь? 😊"
     ),
     TextIntent.UNKNOWN: (
-        "Спасибо за сообщение! Передам специалисту — он ответит."
+        "Уточните, пожалуйста, ваш вопрос."
     ),
 }
 
@@ -152,7 +154,7 @@ class TextClassifier:
         Returns:
             ClassificationResult with intent, confidence, and suggested action
         """
-        if not text or not text.strip():
+        if not isinstance(text, str) or not text.strip():
             return ClassificationResult(
                 intent=TextIntent.UNKNOWN,
                 confidence=0.0,
@@ -160,7 +162,18 @@ class TextClassifier:
                 suggested_action="escalate",
             )
 
-        text_lower = text.lower().strip()
+        text_lower = text.lower().replace("ё", "е").strip()
+        # Explicit opt-out/refusal must win over incidental sales keywords.
+        # This is classification, not a persisted CRM opt-out.
+        stop = re.search(r"\b(?:не звоните|не надо звонить|не звонить|не беспокойте|не связывайтесь|не пишите|не надо писать|удалите мой номер|не присылайте)\b", text_lower)
+        if stop:
+            return ClassificationResult(TextIntent.DO_NOT_CONTACT, 1.0, [stop.group()], "escalate")
+        refusal = re.search(r"\b(?:не нужн\w*|не интерес\w*|отказыва\w*|не хочу|передумал\w*|не актуальн\w*|нет[ ,]+спасибо)\b", text_lower)
+        if refusal:
+            return ClassificationResult(TextIntent.REFUSAL, 1.0, [refusal.group()], "escalate")
+        price = re.search(r"\b(?:цен[аеуы]|стоимост\w*|сколько\s+стоит|дорого|дешев\w*)\b", text_lower)
+        if price:
+            return ClassificationResult(TextIntent.PRICE_INQUIRY, 1.0, [price.group()], "auto_reply")
 
         # Score each intent by number of pattern matches
         scores: dict[TextIntent, float] = {}
