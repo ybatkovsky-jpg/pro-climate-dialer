@@ -243,83 +243,89 @@ class ESLClient:
         self._cmd_lock = asyncio.Lock()
         self._command_channel_valid = True
         self._command_timeout_s = 10.0
+        self._connect_timeout_s = 10.0
+        self._lifecycle_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------
     # Connection lifecycle
     # ------------------------------------------------------------------
     async def connect(self) -> bool:
-        """Connect and authenticate with FreeSWITCH ESL."""
-        try:
-            self._reader, self._writer = await asyncio.open_connection(
-                ESL_HOST, ESL_PORT
-            )
-
-            # Read the auth request
-            msg = await _read_esl_message(self._reader)
-            if not msg or msg.content_type != "auth/request":
-                logger.error("ESL: Expected auth/request, got: %s", msg)
+        """Authenticate and subscribe within a bounded handshake."""
+        async with self._lifecycle_lock:
+            if self.is_connected and self._reader_task and not self._reader_task.done():
+                return True
+            # Reconnection during a call requires external reconciliation.
+            if self._active_calls or any(not task.done() for task in self._event_tasks):
+                logger.error("ESL reconnect refused while call state is unresolved")
                 return False
+            async with self._cmd_lock:
+                await self._disconnect_unlocked()
+                try:
+                    await asyncio.wait_for(self._handshake(), self._connect_timeout_s)
+                except asyncio.CancelledError:
+                    await self._disconnect_unlocked()
+                    raise
+                except Exception as exc:
+                    logger.error("ESL handshake failed: %s", type(exc).__name__)
+                    await self._disconnect_unlocked()
+                    return False
+                self._reply_queue = asyncio.Queue(maxsize=1)
+                self._command_channel_valid = True
+                self._connected = True
+                self._authenticated = True
+                self._running = True
+                self._reader_task = asyncio.create_task(self._reader_loop())
+                logger.info("ESL authenticated and subscribed")
+                return True
 
-            # Send auth
-            self._writer.write((f"auth {ESL_PASSWORD}\n\n").encode("utf-8"))
-            await self._writer.drain()
-            reply = await _read_esl_message(self._reader)
-            if not reply or not reply.is_ok:
-                logger.error("ESL: Authentication failed")
-                return False
-
-            self._connected = True
-            self._authenticated = True
-
-            # Subscribe to events
-            self._writer.write(
-                b"event plain CHANNEL_ANSWER CHANNEL_HANGUP CHANNEL_HANGUP_COMPLETE CUSTOM\n\n"
-            )
-            await self._writer.drain()
-            # Consume the subscription reply (before reader task starts)
-            sub_reply = await _read_esl_message(self._reader)
-            if not sub_reply or not sub_reply.is_ok:
-                logger.warning("ESL: Event subscription may have failed")
-
-            logger.info("ESL connected to %s:%s", ESL_HOST, ESL_PORT)
-
-            # A fresh authenticated socket has its own reply queue.
-            self._reply_queue = asyncio.Queue(maxsize=1)
-            self._command_channel_valid = True
-            # Start the single reader task
-            self._running = True
-            self._reader_task = asyncio.create_task(self._reader_loop())
-
-            return True
-
-        except Exception as e:
-            logger.error("ESL connection failed: %s", e)
-            self._connected = False
-            return False
+    async def _handshake(self):
+        self._reader, self._writer = await asyncio.open_connection(ESL_HOST, ESL_PORT)
+        msg = await _read_esl_message(self._reader)
+        if not msg or msg.content_type != "auth/request":
+            raise ConnectionError("expected auth/request")
+        self._writer.write((f"auth {ESL_PASSWORD}\n\n").encode("utf-8"))
+        await self._writer.drain()
+        reply = await _read_esl_message(self._reader)
+        if not reply or reply.content_type != "command/reply" or not reply.is_ok:
+            raise ConnectionError("authentication failed")
+        self._writer.write(
+            b"event plain CHANNEL_ANSWER CHANNEL_HANGUP CHANNEL_HANGUP_COMPLETE CUSTOM\n\n"
+        )
+        await self._writer.drain()
+        reply = await _read_esl_message(self._reader)
+        if not reply or reply.content_type != "command/reply" or not reply.is_ok:
+            raise ConnectionError("event subscription failed")
 
     async def disconnect(self):
-        """Close ESL connection."""
+        """Close the socket and its tasks without awaiting the current task."""
+        async with self._lifecycle_lock:
+            await self._disconnect_unlocked()
+
+    async def _disconnect_unlocked(self):
         self._running = False
-        if self._reader_task:
-            self._reader_task.cancel()
-            try:
-                await self._reader_task
-            except asyncio.CancelledError:
-                pass
-        # Cancel outstanding callbacks without awaiting the current callback itself.
-        tasks = [task for task in self._event_tasks if task is not asyncio.current_task()]
+        self._connected = False
+        self._authenticated = False
+        self._command_channel_valid = False
+        writer, self._writer = self._writer, None
+        self._reader = None
+        if writer:
+            writer.close()
+        reader, self._reader_task = self._reader_task, None
+        current = asyncio.current_task()
+        tasks = [task for task in self._event_tasks if task is not current and not task.done()]
+        if reader is not None and reader is not current and not reader.done():
+            tasks.append(reader)
         for task in tasks:
             task.cancel()
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        if self._writer:
+            done, pending = await asyncio.wait(tasks, timeout=2.0)
+            if pending:
+                logger.error("ESL cleanup: %d tasks still pending", len(pending))
+        if writer:
             try:
-                self._writer.close()
-                await self._writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
             except Exception:
-                pass
-        self._connected = False
-        self._authenticated = False
+                logger.warning("ESL socket close not confirmed")
         logger.info("ESL disconnected")
 
     @property
