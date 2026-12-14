@@ -81,4 +81,4 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements.txt pytest pytest-asyncio python-dotenv numpy httpx soxr
       - name: Run full B06 pipeline and 100-cycle invariants on Windows
-        run: python -m pytest -q tests/integration/test_b06_pipeline.py tests/integration/test_b07_providers.py
+        run: python -m pytest -q tests/integration/test_b06_pipeline.py tests/integration/test_b07_providers.py tests/integration/test_b08_dialogue.py

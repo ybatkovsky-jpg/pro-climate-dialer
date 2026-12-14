@@ -341,7 +341,11 @@ class CircuitProtectionTests(unittest.TestCase):
             restored.restore_circuit()
             self.assertTrue(restored.paused)
             self.assertEqual(restored.stats["consecutive_technical_failures"], 3)
-            restored.add(QueueItem(phone="test"))
+            # Real consent DB is required for queue admission even in a paused circuit test.
+            from middleware.models import init_db
+            init_db(path)
+            with patch("middleware.database.DB_PATH", path):
+                restored.add(QueueItem(phone="79000000001"))
             self.assertIsNone(restored.get_next())
             restored.record_healthy_call()
             self.assertTrue(restored.paused)

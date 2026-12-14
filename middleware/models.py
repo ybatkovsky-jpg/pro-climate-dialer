@@ -136,6 +136,9 @@ class DEFCode:
 # Database initialization
 # ---------------------------------------------------------------------------
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS contact_opt_out (
+    phone TEXT PRIMARY KEY, session_uuid TEXT NOT NULL, requested_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS outbound_session (
     slot INTEGER PRIMARY KEY CHECK(slot=1),
     session_uuid TEXT NOT NULL UNIQUE,

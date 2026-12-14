@@ -29,7 +29,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field, ConfigDict
 
 from .auth import verify_api_key
-from . import outbound_session
+from . import outbound_session, contact_consent
 from .database import deal_repo, call_repo, message_repo, def_code_repo
 from .models import Deal, CallRecord, MessageRecord, DealStatus
 from .queue import call_queue, QueueItem
@@ -94,6 +94,17 @@ def check_api_key(request: Request) -> bool:
 # Call endpoints
 # ---------------------------------------------------------------------------
 
+def check_contact_allowed(phone):
+    try:
+        contact_consent.assert_allowed(phone)
+    except contact_consent.ContactSuppressed:
+        raise HTTPException(status_code=409, detail="contact suppressed") from None
+    except ValueError:
+        raise HTTPException(status_code=422, detail="invalid phone") from None
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="contact permission unavailable") from None
+
+
 def require_verified_media_route():
     """Release gate: this middleware has no verified end-to-end media adapter.
 
@@ -114,6 +125,7 @@ async def health_check():
 async def start_call(req: StartCallRequest, request: Request):
     """Start a call to the specified phone number."""
     check_api_key(request)
+    check_contact_allowed(req.phone)
     require_verified_media_route()
 
     from core.esl_client import esl_client, CALLER_ID
@@ -168,6 +180,8 @@ async def start_call(req: StartCallRequest, request: Request):
     try:
         budget_hold = outbound_session.configured_budget()
         outbound_session.claim(handler.call_id, phone=req.phone, scenario=req.scenario, budget_hold=budget_hold)
+    except contact_consent.ContactSuppressed:
+        raise HTTPException(status_code=409, detail='contact suppressed') from None
     except (sqlite3.Error, ValueError):
         logger.exception("Outbound claim refused")
         raise HTTPException(status_code=503, detail="Outbound session storage or configuration unavailable") from None
@@ -378,6 +392,8 @@ async def add_to_queue(req: AddToQueueRequest, request: Request):
     """Add phone numbers to the call queue."""
     check_api_key(request)
 
+    for phone in req.phones:
+        check_contact_allowed(phone)
     added = 0
     for phone in req.phones:
         # Create or find deal
@@ -409,6 +425,7 @@ async def schedule_callback(req: QueueCallbackRequest, request: Request):
     """Schedule a callback."""
     check_api_key(request)
 
+    check_contact_allowed(req.phone)
     callback_at = time.time() + (req.hours * 3600)
 
     deal = deal_repo.get_by_phone(req.phone)
@@ -487,6 +504,7 @@ async def list_deals(
 async def send_message(req: SendMessageRequest, request: Request):
     """Send a text message via ЧтоCRM."""
     check_api_key(request)
+    check_contact_allowed(req.phone)
 
     channel = req.channel or determine_channel(req.phone)
 
@@ -574,6 +592,13 @@ async def whatcrm_webhook(request: Request):
         text=msg.text,
     )
     message_repo.create(record)
+
+    try:
+        contact_consent.assert_allowed(msg.phone)
+    except contact_consent.ContactSuppressed:
+        return {'status': 'processed', 'intent': result.intent.value, 'requires_review': False, 'contact_suppressed': True}
+    except (sqlite3.Error, ValueError):
+        return {'status': 'processed', 'intent': result.intent.value, 'requires_review': True}
 
     # Auto-reply if confidence is high enough
     if result.confidence >= 0.5 and result.suggested_action == "auto_reply":

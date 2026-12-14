@@ -180,6 +180,8 @@ class CallQueue:
     # ------------------------------------------------------------------
     def add(self, item: QueueItem):
         """Add an item to the queue."""
+        from .contact_consent import assert_allowed
+        assert_allowed(item.phone)
         # Check if phone is already in queue
         for existing in self._queue:
             if existing.phone == item.phone:
@@ -238,7 +240,13 @@ class CallQueue:
         if now - self._last_call_at < CALL_INTERVAL_S:
             return None
 
-        for item in self._queue:
+        from .contact_consent import assert_allowed, ContactSuppressed
+        for item in list(self._queue):
+            try:
+                assert_allowed(item.phone)
+            except ContactSuppressed:
+                self._queue.remove(item)
+                continue
             if item.status != QueueItemStatus.PENDING:
                 continue
 
@@ -290,6 +298,12 @@ class CallQueue:
             self._last_call_at = time.time()
 
             # Re-queue with retry if attempts remain
+            from .contact_consent import assert_allowed, ContactSuppressed
+            if retry:
+                try:
+                    assert_allowed(phone)
+                except ContactSuppressed:
+                    retry = False
             if retry and item.attempt < MAX_RETRY_ATTEMPTS:
                 retry_item = QueueItem(
                     phone=item.phone,
@@ -319,6 +333,8 @@ class CallQueue:
                           deal_id: Optional[int] = None,
                           scenario: str = "follow_up"):
         """Schedule a callback for a specific time."""
+        from .contact_consent import assert_allowed
+        assert_allowed(phone)
         item = QueueItem(
             phone=phone,
             deal_id=deal_id,
@@ -338,7 +354,12 @@ class CallQueue:
         due_items = []
         remaining = deque()
 
+        from .contact_consent import assert_allowed, ContactSuppressed
         for item in self._queue:
+            try:
+                assert_allowed(item.phone)
+            except ContactSuppressed:
+                continue
             if (item.status == QueueItemStatus.SCHEDULED
                     and item.scheduled_at
                     and item.scheduled_at <= now):
@@ -397,8 +418,13 @@ class CallQueue:
     def load_from_db(self):
         """Load pending deals from database into the queue."""
         # Load deals that need calling
+        from .contact_consent import assert_allowed, ContactSuppressed
         deals = deal_repo.get_by_status(DealStatus.NEW.value)
         for deal in deals:
+            try:
+                assert_allowed(deal.phone)
+            except ContactSuppressed:
+                continue
             self.add(QueueItem(
                 phone=deal.phone,
                 deal_id=deal.id,
@@ -410,6 +436,10 @@ class CallQueue:
         # Load due callbacks
         callbacks = deal_repo.get_due_callbacks()
         for deal in callbacks:
+            try:
+                assert_allowed(deal.phone)
+            except ContactSuppressed:
+                continue
             self.schedule_callback(
                 phone=deal.phone,
                 callback_at=deal.callback_at,

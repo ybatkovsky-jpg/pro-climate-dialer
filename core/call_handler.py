@@ -255,7 +255,7 @@ class CallHandler:
             self._register_realtime_callbacks()
 
             session_config = SessionConfig(
-                system_prompt=system_prompt,
+                system_prompt=('Первая реплика обязательно сообщает, что звонит автоматический помощник компании Про Климат. Не обещай цену, наличие, сроки или запись. ' + system_prompt),
             )
 
             connected = await asyncio.wait_for(self._realtime.connect(session_config), timeout=25.0)
@@ -336,7 +336,16 @@ class CallHandler:
     async def _handle_transcript(self, text: str, is_final: bool):
         """Handle STT transcript from Yandex."""
         if is_final:
-            logger.info("Call %s: Caller said: %s", self._call_id[:8], text)
+            from core.sales_dialogue import STOP, normalized
+            if self._durable_session and STOP.search(normalized(text)):
+                from middleware.contact_consent import suppress
+                suppress(self.call_id)
+                self._metrics.outcome = 'do_not_contact_requested'
+                await self._initiate_hangup('opt_out')
+                return
+            if self._state in (CallState.HANGING_UP, CallState.COMPLETED, CallState.FAILED):
+                return
+            logger.info("Call %s: Caller transcript received", self._call_id[:8])
             await self._set_state(CallState.CALLER_SPEAKING)
             self._metrics.turns += 1
 
@@ -348,6 +357,8 @@ class CallHandler:
 
     async def _handle_intent(self, intent: IntentResult):
         """Handle parsed intent from LLM response."""
+        if self._state in (CallState.HANGING_UP, CallState.COMPLETED, CallState.FAILED):
+            return
         logger.info("Call %s: Intent=%s", self._call_id[:8], intent.intent)
 
         self._metrics.intents.append(intent.intent)
@@ -360,6 +371,9 @@ class CallHandler:
 
         if action is ScenarioAction.HANGUP:
             if intent.intent in ("do_not_contact", "do_not_call"):
+                if self._durable_session:
+                    from middleware.contact_consent import suppress
+                    suppress(self.call_id)
                 self._metrics.outcome = "do_not_contact_requested"
             elif intent.intent in ("refusal", "not_interested", "cancel"):
                 self._metrics.outcome = "refusal"
@@ -400,6 +414,8 @@ class CallHandler:
         """
         Handle TTS audio from Yandex → stream to FreeSWITCH via FIFO.
         """
+        if self._state in (CallState.HANGING_UP, CallState.COMPLETED, CallState.FAILED):
+            return
         await self._set_state(CallState.AI_SPEAKING)
 
         # Humanize: add small variations (handled before TTS, but we can

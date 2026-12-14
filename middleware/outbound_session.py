@@ -47,6 +47,8 @@ def claim(session_uuid, *, phone="", scenario="", budget_hold=None):
         if phone or scenario:
             from core.telephony_contract import number
             number(phone, "destination")
+            from .contact_consent import assert_allowed
+            assert_allowed(phone, db)
             if not isinstance(scenario, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scenario):
                 raise ValueError("invalid scenario")
         period, revision, ceiling = budget_hold if budget_hold is not None else (None, None, None)

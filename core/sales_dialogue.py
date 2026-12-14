@@ -19,7 +19,7 @@ QUESTIONS = {
 }
 ORDER = tuple(QUESTIONS)
 
-STOP = re.compile(r"\b(?:не звоните|больше не звоните|не надо звонить|не беспокойте|удалите мой номер|не связывайтесь)\b")
+STOP = re.compile(r"\b(?:не звоните|больше не звоните|не надо звонить|не беспокойте|удалите (?:мой )?номер|не связывайтесь)\b")
 REFUSE = re.compile(r"^(?:нет(?:[,.! ]+спасибо)?|не интересно|не нужно|не надо|отказываюсь|не хочу)\s*[.!?]*$")
 YES = re.compile(r"^(?:да|да конечно|конечно|согласен|согласна|разрешаю|да разрешаю|удобно|да удобно|можно|да можно)\s*[.!?]*$")
 BUSY = re.compile(r"\b(?:занят[а]?|неудобно|не удобно|нет времени|перезвоните|позже)\b")
@@ -47,6 +47,10 @@ class QualificationDialogue:
         self.contact_consent = False
         self.opt_out = False
         self.repairs = 0
+        self.objections = 0
+        self.specialist_requested = False
+        self.conversation_consent = False
+        self.terminal_reason = None
 
     def greeting_played(self):
         if self.stage == "permission" and not self.terminal:
@@ -69,9 +73,16 @@ class QualificationDialogue:
     def finish(self, outcome, phrase):
         self.terminal = True
         self.outcome = outcome
+        self.terminal_reason = 'specialist_requested' if self.specialist_requested and outcome == 'qualified_draft' else outcome
         self.pending_question = None
         self.question_delivered = False
         return phrase
+
+    def repair(self, prefix=''):
+        self.objections += 1
+        if self.objections >= 3:
+            return self.finish('needs_review', 'Спасибо за ваше время. До свидания.')
+        return self.question(prefix)
 
     def decide(self, transcript):
         if not isinstance(transcript, str) or not transcript.strip() or len(transcript) > 4000:
@@ -82,6 +93,7 @@ class QualificationDialogue:
         # A clear opt-out overrides all other intents, including a price question.
         if STOP.search(t):
             self.opt_out = True
+            self.contact_consent = False
             return self.finish("do_not_contact_requested", "Поняла, завершаю разговор. До свидания.")
         if REFUSE.fullmatch(t) or re.search(r"\b(?:не интересует|не нужен кондиционер|не хочу разговаривать)\b", t):
             return self.finish("declined", "Поняла, спасибо за ваше время. До свидания.")
@@ -90,14 +102,15 @@ class QualificationDialogue:
             return self.finish("callback_requested_unconfirmed" if re.search(r"\bперезвоните\b", t) else "unavailable",
                                "Понимаю. Время перезвона пока не подтверждено. До свидания.")
         if HUMAN.search(t):
+            self.specialist_requested = True
             self.stage = "contact"
             self.question_delivered = False
-            return self.question("Могу зафиксировать запрос на специалиста.")
+            return self.repair("Могу зафиксировать запрос на специалиста.")
         if PRICE.search(t):
             self.question_delivered = False
-            return self.question("Точная цена зависит от оборудования и условий монтажа. Без подтверждённого расчёта сумму не назову.")
+            return self.repair("Точная цена зависит от оборудования и условий монтажа. Без подтверждённого расчёта сумму не назову.")
         if not self.question_delivered:
-            return self.question()
+            return self.repair()
         self.question_delivered = False
         if self.stage in ("permission", "contact"):
             if not YES.fullmatch(t):
@@ -107,6 +120,7 @@ class QualificationDialogue:
                 return self.question("Уточните, пожалуйста, да или нет.")
             self.repairs = 0
             if self.stage == "permission":
+                self.conversation_consent = True
                 self.stage = "need"
                 return self.question()
             self.contact_consent = True
@@ -114,9 +128,9 @@ class QualificationDialogue:
         # Store bounded verbatim answers, not invented or normalized technical data.
         # Bare yes/no, requests and unclear fragments cannot become field values.
         if YES.fullmatch(t) or len(t) < 2 or "?" in transcript:
-            return self.question("Уточните, пожалуйста.")
+            return self.repair("Уточните, пожалуйста.")
         if self.stage == "area" and not re.search(r"\d|метр|квадрат|не знаю|не помню", t):
-            return self.question("Можно указать примерную площадь или сказать, что она неизвестна.")
+            return self.repair("Можно указать примерную площадь или сказать, что она неизвестна.")
         self.answers[self.stage] = transcript.strip()[:500]
         self.stage = ORDER[ORDER.index(self.stage) + 1]
         return self.question()
@@ -172,6 +186,11 @@ class QualificationDialogue:
                 "captured_fields": sorted(self.answers),
                 "contact_consent_observed": self.contact_consent,
                 "opt_out_requested": self.opt_out,
+                "conversation_consent_observed": self.conversation_consent,
+                "specialist_requested": self.specialist_requested,
+                "terminal_reason": self.terminal_reason,
+                "transfer_confirmed": False, "callback_confirmed": False,
+                "application_confirmed": False,
                 "crm_written": False, "appointment_booked": False,
                 "price_confirmed": False,
                 "catalog_price_observed": self.catalog_observation is not None}
