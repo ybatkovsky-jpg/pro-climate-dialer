@@ -60,3 +60,13 @@ jobs:
         run: python -m pytest --collect-only -q tests/unit tests/integration tests/e2e
       - name: Run integration and end-to-end tests offline
         run: python -m pytest -q tests/integration tests/e2e
+
+  windows-smoke:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt pytest pytest-asyncio python-dotenv numpy httpx
+      - run: python -m pytest -q tests/integration/test_staging_smoke.py

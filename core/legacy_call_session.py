@@ -27,6 +27,12 @@ async def run_one_call(esl, store, phone, caller_id, gateway, handler_factory,
         raise ValueError("profile identity required")
     session_uuid = str(uuid4())
     reservation = (session_uuid, profile_id, revision)
+    if observation is not None:
+        observation["session_uuid"] = session_uuid
+        on_session = observation.get("on_session")
+        if on_session is not None:
+            # Persist the correlation ID before reservation or any paid/network operation.
+            on_session(session_uuid)
     # Reserve durably before any originate command. Keep database operations
     # outside the event loop; no concurrent call can claim this slot.
     def reserve():

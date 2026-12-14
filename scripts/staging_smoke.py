@@ -6,6 +6,8 @@ import json
 import os
 import re
 import sqlite3
+import sys
+from uuid import UUID
 from pathlib import Path
 from decimal import Decimal
 from contextlib import closing
@@ -24,6 +26,7 @@ def parser():
         p.add_argument("--" + name, required=True)
     p.add_argument("--esl-port", type=int, default=8021)
     p.add_argument("--voice", default="vivian")
+    p.add_argument("--session-artifact", help="new JSON file; defaults to a unique file alongside state DB")
     p.add_argument("--confirm-internal-test", action="store_true")
     p.add_argument("--confirm-commercial-module", action="store_true")
     p.add_argument("--confirm-recording", action="store_true")
@@ -40,10 +43,13 @@ def preflight(args, env):
     validate_staging_config(env, caller_id=args.caller_id, gateway=args.gateway, esl_port=args.esl_port)
     budget_from_args(args)
     directory = Path(args.record_dir).resolve(strict=True)
-    if not directory.is_dir() or directory.stat().st_mode & 0o077:
-        raise ValueError("record directory must be private (0700)")
-    if not re.fullmatch(r"/[A-Za-z0-9_./-]+", str(directory)):
-        raise ValueError("record directory incompatible with FreeSWITCH command")
+    if not directory.is_dir():
+        raise ValueError("record directory must exist")
+    if os.name == "posix":
+        if directory.stat().st_mode & 0o077:
+            raise ValueError("record directory must be private (0700)")
+        if not re.fullmatch(r"/[A-Za-z0-9_./-]+", str(directory)):
+            raise ValueError("record directory incompatible with FreeSWITCH command")
     args.record_dir = directory
     args.mode = "local"
     args.scenario = "free"
@@ -51,7 +57,7 @@ def preflight(args, env):
     args.queue_job = None
 
 
-def report(state, session, observed):
+def report(state, session, observed, *, failed=False):
     latency = LatencySamples()
     for sample in observed.get("ttfa_samples_ms", []):
         latency.add(sample)
@@ -69,15 +75,24 @@ def report(state, session, observed):
         except Exception:
             pass
     cost = None
-    crm = "not_sent"
+    crm = "unconfirmed" if failed else "not_sent"
     if session:
-        with closing(sqlite3.connect(Path(state).resolve().as_uri() + "?mode=ro", uri=True)) as db:
-            row = db.execute("SELECT settled_micro FROM voice_budget_call WHERE session_id=?", (session,)).fetchone()
-            if row and row[0] is not None and duration and duration > 0:
-                cost = round(float(Decimal(row[0]) * 60 / Decimal(1000000) / Decimal(str(duration))), 6)
-        delivery = ProviderStateStore(state).crm_delivery(session)
-        if delivery:
-            crm = delivery["status"]
+        try:
+            with closing(sqlite3.connect(Path(state).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                row = db.execute("SELECT settled_micro FROM voice_budget_call WHERE session_id=?", (session,)).fetchone()
+                # Zero settlement is not evidence of actual zero billing; no CDR provenance yet.
+                if row and row[0] is not None and row[0] > 0 and duration and duration > 0:
+                    cost = round(float(Decimal(row[0]) * 60 / Decimal(1000000) / Decimal(str(duration))), 6)
+        except (sqlite3.Error, OSError):
+            cost = None
+        try:
+            delivery = ProviderStateStore(state).crm_delivery(session)
+            if delivery:
+                crm = delivery["status"]
+            else:
+                crm = "not_sent"
+        except (sqlite3.Error, OSError):
+            crm = "unconfirmed"
     return {
         "ttfa_p50_ms": summary["p50_ms"],
         "ttfa_max_ms": summary["max_ms"],
@@ -91,23 +106,68 @@ def report(state, session, observed):
     }
 
 
+def require_supported_live_host():
+    # Windows tests exercise the portable orchestration with mocked transport.
+    # Until Windows ACL validation and the media host are certified, fail closed.
+    if os.name != "posix":
+        raise RuntimeError("Live smoke requires a POSIX FreeSWITCH host with verified recording permissions; Windows live execution is unsupported")
+
+
+def persist_session(path, session):
+    """Exclusive durable creation before the originate command; never overwrite."""
+    session = str(UUID(session))
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        json.dump({"session_uuid": session}, file)
+        file.write("\n")
+        file.flush()
+        os.fsync(file.fileno())
+
+
+class SmokeFailure(RuntimeError):
+    def __init__(self, result, cause):
+        super().__init__(type(cause).__name__)
+        self.result = result
+
+
 async def run(args):
+    # Preflight rejects unauthorized requests before any network call.
     preflight(args, os.environ)
     observed = {}
-    session = await run_duplex(args, observation=observed)
-    return report(args.state, session, observed)
+    artifact = getattr(args, "session_artifact", None)
+    def remember(session):
+        observed["session_uuid"] = str(UUID(session))
+        destination = Path(artifact) if artifact else Path(args.state).resolve().parent / (
+            "smoke-" + observed["session_uuid"] + ".json")
+        persist_session(destination, observed["session_uuid"])
+        print("Session artifact: " + str(destination), file=sys.stderr)
+    observed["on_session"] = remember
+    try:
+        session = await run_duplex(args, observation=observed)
+        return report(args.state, session, observed)
+    except (Exception, KeyboardInterrupt, asyncio.CancelledError) as exc:
+        raise SmokeFailure(report(args.state, observed.get("session_uuid"), observed, failed=True), exc) from exc
 
 
 def main():
     p = parser()
     args = p.parse_args()
+    status = 0
     try:
+        require_supported_live_host()
         result = asyncio.run(run(args))
+    except SmokeFailure as exc:
+        result = exc.result
+        print("Smoke stopped: " + str(exc), file=sys.stderr)
+        status = 2
     except (Exception, KeyboardInterrupt) as exc:
-        # Never retry automatically after an uncertain originate.
-        print("Smoke stopped:", type(exc).__name__)
-        raise SystemExit(2) from None
+        result = report(args.state, None, {}, failed=True)
+        print("Smoke stopped: " + str(exc) if isinstance(exc, RuntimeError) and
+              str(exc).startswith("Live smoke requires") else "Smoke stopped: " + type(exc).__name__, file=sys.stderr)
+        status = 2
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+    if status:
+        raise SystemExit(status)
 
 
 if __name__ == "__main__":
