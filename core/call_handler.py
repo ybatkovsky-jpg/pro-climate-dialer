@@ -577,13 +577,20 @@ class CallHandler:
 
         Called by the ESL event loop when audio is received from FreeSWITCH.
         """
-        if self._realtime and self._realtime.is_connected:
+        if not self._running or self._cleanup_started or self._state in (CallState.HANGING_UP, CallState.TRANSFERRING):
+            return
+        if self._realtime and not self._realtime.is_connected:
+            await self._handle_yandex_error("websocket_disconnected")
+            return
+        if self._realtime:
             # Check for barge-in if AI is speaking
-            if self._state == CallState.AI_SPEAKING:
-                await self._check_barge_in(pcm_data)
-
-            # Send to Yandex
-            await self._realtime.send_audio(pcm_data)
+            try:
+                if self._state == CallState.AI_SPEAKING:
+                    await self._check_barge_in(pcm_data)
+                await self._realtime.send_audio(pcm_data)
+            except ConnectionError:
+                await self._handle_yandex_error("websocket_disconnected")
+                return
 
             # Check silence timeout
             should_reprompt, should_hangup = self._silence_detector.process_chunk(
@@ -594,7 +601,10 @@ class CallHandler:
                     self._metrics.outcome = "silence_hangup"
                 await self._initiate_hangup("silence_timeout")
             elif should_reprompt:
-                await self._send_reprompt()
+                try:
+                    await self._send_reprompt()
+                except ConnectionError:
+                    await self._handle_yandex_error("websocket_disconnected")
 
 
 # ---------------------------------------------------------------------------
