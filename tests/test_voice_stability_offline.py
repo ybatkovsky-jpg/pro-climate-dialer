@@ -933,5 +933,76 @@ class CallCorrelationTests(unittest.IsolatedAsyncioTestCase):
             await CallCorrelation().reserve("not-a-uuid", AsyncMock(), AsyncMock())
 
 
+class LegacyMediaTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pcm_arbitrary_read_boundaries(self):
+        from core.legacy_media import PCMFrameBuffer
+        original = bytes(range(256)) * 125
+        buffer = PCMFrameBuffer(320)
+        received = []
+        offset = 0
+        sizes = [1, 3, 79, 159, 319, 641, 17]
+        i = 0
+        while offset < len(original):
+            size = sizes[i % len(sizes)]
+            received.extend(buffer.feed(original[offset:offset + size]))
+            offset += size
+            i += 1
+        self.assertEqual(len(received), 100)
+        self.assertTrue(all(len(frame) == 320 for frame in received))
+        self.assertEqual(b"".join(received), original)
+
+    async def test_pcm_reset_drops_muted_tail(self):
+        from core.legacy_media import PCMFrameBuffer
+        buffer = PCMFrameBuffer(320)
+        self.assertEqual(buffer.feed(b"a" * 159), [])
+        buffer.reset()
+        self.assertEqual(buffer.feed(b"b" * 320), [b"b" * 320])
+
+    async def test_early_response_retained(self):
+        from core.legacy_media import ResponseMailbox
+        mailbox = ResponseMailbox()
+        mailbox.publish("greeting")
+        self.assertEqual(await mailbox.take(0.1), "greeting")
+        with self.assertRaises(asyncio.TimeoutError):
+            await mailbox.take(0.01)
+
+    async def test_waiter_receives_later_response(self):
+        from core.legacy_media import ResponseMailbox
+        mailbox = ResponseMailbox()
+        waiter = asyncio.create_task(mailbox.take(1))
+        await asyncio.sleep(0)
+        mailbox.publish("answer")
+        self.assertEqual(await waiter, "answer")
+
+    async def test_disconnect_wakes_waiter(self):
+        from core.legacy_media import ResponseMailbox
+        mailbox = ResponseMailbox()
+        waiter = asyncio.create_task(mailbox.take(1))
+        await asyncio.sleep(0)
+        mailbox.fail("realtime_disconnected")
+        with self.assertRaisesRegex(ConnectionError, "realtime_disconnected"):
+            await waiter
+
+    async def test_duplicate_unconsumed_response_fails_closed(self):
+        from core.legacy_media import ResponseMailbox
+        mailbox = ResponseMailbox()
+        mailbox.publish("first")
+        with self.assertRaises(RuntimeError):
+            mailbox.publish("second")
+        with self.assertRaises(ConnectionError):
+            await mailbox.take(0.1)
+
+    async def test_empty_response_is_distinct_from_missing_response(self):
+        from core.legacy_media import ResponseMailbox
+        mailbox = ResponseMailbox()
+        mailbox.publish("")
+        self.assertEqual(await mailbox.take(0.1), "")
+
+    async def test_v8_source_compiles(self):
+        from pathlib import Path
+        path = Path(__file__).resolve().parents[1] / "fs_ai_agent_v8.py"
+        compile(path.read_text(encoding="utf-8"), str(path), "exec")
+
+
 if __name__ == "__main__":
     unittest.main()
