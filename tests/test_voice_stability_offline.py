@@ -508,5 +508,84 @@ class LatencyDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(call._realtime)
 
 
+class AudioStressTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hundred_interruptions_then_recovery(self):
+        entered = asyncio.Event()
+        delivered = []
+        async def sink(pcm):
+            if pcm == b"ab":
+                entered.set()
+                await asyncio.Event().wait()
+            else:
+                delivered.append(pcm)
+        player = AudioPlayback(sink)
+        player.start()
+        try:
+            for i in range(100):
+                entered.clear()
+                player.submit(b"ab")
+                await asyncio.wait_for(entered.wait(), 1)
+                player.submit(b"cd")
+                await asyncio.wait_for(player.interrupt(), 1)
+                await asyncio.wait_for(player.queue.join(), 1)
+                self.assertEqual(player.pending_bytes, 0)
+                player.submit(b"ef")
+                await asyncio.wait_for(player.queue.join(), 1)
+                self.assertFalse(player.failed)
+            self.assertEqual(delivered, [b"ef"] * 100)
+            self.assertEqual(player.interruptions, 100)
+            self.assertEqual(player.discarded_bytes, 400)
+            self.assertEqual(player.delivered_bytes, 200)
+        finally:
+            await player.close()
+
+    async def test_hundred_sessions_release_worker(self):
+        for _ in range(100):
+            entered = asyncio.Event()
+            exited = asyncio.Event()
+            async def sink(pcm):
+                entered.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    exited.set()
+            player = AudioPlayback(sink)
+            player.start()
+            worker = player.task
+            player.submit(b"ab")
+            player.submit(b"cd")
+            await asyncio.wait_for(entered.wait(), 1)
+            await asyncio.wait_for(player.close(), 1)
+            self.assertTrue(exited.is_set())
+            self.assertTrue(worker.done())
+            self.assertIsNone(player.task)
+            self.assertEqual(player.pending_bytes, 0)
+            self.assertIsNone(player._active)
+            self.assertTrue(player.queue.empty())
+
+    async def test_100k_pcm_frames_preserve_order(self):
+        expected = 0
+        async def sink(pcm):
+            nonlocal expected
+            if int.from_bytes(pcm[:4], "little") != expected:
+                raise RuntimeError("frame order violated")
+            expected += 1
+        player = AudioPlayback(sink)
+        player.start()
+        try:
+            for start in range(0, 100000, 100):
+                for i in range(start, start + 100):
+                    player.submit(i.to_bytes(4, "little") + bytes(316))
+                await asyncio.wait_for(player.queue.join(), 5)
+                self.assertFalse(player.failed)
+            self.assertEqual(expected, 100000)
+            self.assertEqual(player.delivered_bytes, 32000000)
+            self.assertEqual(player.pending_bytes, 0)
+            self.assertEqual(player.overflows, 0)
+            self.assertEqual(player.discarded_bytes, 0)
+        finally:
+            await player.close()
+
+
 if __name__ == "__main__":
     unittest.main()
