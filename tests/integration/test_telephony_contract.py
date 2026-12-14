@@ -44,7 +44,7 @@ def test_terminal_outcome(cause, answered, outcome):
     ({}, "ESL_PASSWORD"), ({"ESL_PASSWORD": "ClueCon"}, "ESL_PASSWORD"),
     ({"ESL_PASSWORD": "test-secret", "ESL_HOST": "remote"}, "ESL_HOST"),
     ({"ESL_PASSWORD": "test-secret", "ESL_PORT": "bad"}, "ESL_PORT"),
-    ({"ESL_PASSWORD": "test-secret", "SIP_PROXY": "sip:other"}, "SIP_PROXY"),
+    ({"ESL_PASSWORD": "test-secret", "SIP_GATEWAY": "other"}, "SIP_GATEWAY"),
     ({"ESL_PASSWORD": "test-secret", "CALLER_ID": "invalid"}, "CALLER_ID"),
 ])
 def test_preflight_invalid_configuration(env, field):
@@ -54,7 +54,7 @@ def test_preflight_invalid_configuration(env, field):
 
 def test_preflight_valid_configuration():
     assert validate_staging_config(
-        {"ESL_PASSWORD": "test-secret", "SIP_PROXY": "test_gateway"},
+        {"ESL_PASSWORD": "test-secret", "SIP_GATEWAY": "test_gateway", "SIP_PROXY": "sip:79000000002@192.0.2.10:5080"},
         caller_id="79000000002", gateway="test_gateway", esl_port=8021,
     ) == "test-secret"
 

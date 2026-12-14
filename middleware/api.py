@@ -170,6 +170,7 @@ async def start_call(req: StartCallRequest, request: Request):
                 reprompts=metrics.reprompts,
                 intents_json=json.dumps(metrics.intents, ensure_ascii=False),
                 hangup_cause=metrics.hangup_cause,
+                recording_path=metrics.recording_path,
                 started_at=metrics.started_at,
                 answered_at=metrics.answered_at,
                 ended_at=metrics.ended_at,

@@ -19,10 +19,10 @@ def validate_staging_config(env, *, caller_id, gateway, esl_port):
         raise ValueError("CALLER_ID conflicts with authorized staging caller ID")
     if not isinstance(gateway, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", gateway):
         raise ValueError("SIP gateway name required")
-    # FreeSWITCH owns SIP proxy configuration; an arbitrary proxy URI is not
-    # a gateway name and must not silently override an approved route.
-    if env.get("SIP_PROXY") and env["SIP_PROXY"] != gateway:
-        raise ValueError("SIP_PROXY incompatible with selected FreeSWITCH gateway")
+    # SIP_PROXY is a URI used by the legacy SIP path, not a gateway name.
+    # FreeSWITCH owns proxy host/port; only compare explicitly named gateways.
+    if env.get("SIP_GATEWAY") and env["SIP_GATEWAY"] != gateway:
+        raise ValueError("SIP_GATEWAY conflicts with selected FreeSWITCH gateway")
     if env.get("ESL_HOST", "127.0.0.1") != "127.0.0.1":
         raise ValueError("ESL_HOST must be loopback for staging")
     if type(esl_port) is not int or not 1 <= esl_port <= 65535:
@@ -30,7 +30,7 @@ def validate_staging_config(env, *, caller_id, gateway, esl_port):
     if env.get("ESL_PORT") and env["ESL_PORT"] != str(esl_port):
         raise ValueError("ESL_PORT conflicts with staging port")
     password = env.get("ESL_PASSWORD")
-    if not password or password == "ClueCon" or any(c in password for c in "\r\n"):
+    if not password or password in {"ClueCon", "REPLACE_WITH_STAGING_ESL_SECRET"} or any(c in password for c in "\r\n"):
         raise ValueError("ESL_PASSWORD requires a non-default single-line secret")
     return password
 

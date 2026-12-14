@@ -116,6 +116,7 @@ class CallMetrics:
     diagnostics: dict = field(default_factory=dict)
     outcome: str = ""  # "appointment", "callback", "refusal", "no_answer", "error"
     deal_id: Optional[int] = None
+    recording_path: str = ""
 
 
 @dataclass
@@ -158,6 +159,8 @@ class CallHandler:
         self._fifo_path: Optional[str] = None
         self._fifo_writer: Optional[PersistentFifoWriter] = None
         self._cleanup_started = False
+        self._recording_started = False
+        self._recording_path = None
         self._barge_in = BargeInDetector()
         self._silence_detector = SilenceTimeoutDetector(
             reprompt_timeout_s=REPROMPT_TIMEOUT_S,
@@ -256,7 +259,12 @@ class CallHandler:
 
             # 3. Start recording (if enabled)
             if self._config.record:
-                await esl_client.start_record(self._session_uuid)
+                from core.esl_client import RECORD_DIR
+                from pathlib import Path
+                self._recording_path = str(Path(RECORD_DIR) / f"{self._session_uuid}.wav")
+                self._recording_started = await esl_client.start_record(self._session_uuid, self._recording_path)
+                if not self._recording_started:
+                    raise RuntimeError("recording start not acknowledged")
 
             # 4. Start audio relay tasks
             #    - Read from FIFO (caller audio) → Yandex
@@ -540,10 +548,16 @@ class CallHandler:
                 self._fifo_writer = None
 
         # Stop recording
-        if self._config.record and self._session_uuid:
+        if self._recording_started and self._session_uuid:
             try:
-                await esl_client.stop_record(self._session_uuid)
+                if not await esl_client.stop_record(self._session_uuid):
+                    raise RuntimeError("recording stop not acknowledged")
+                from core.recording_validation import wav_duration
+                duration = await asyncio.to_thread(wav_duration, self._recording_path)
+                self._metrics.recording_path = self._recording_path
+                self._metrics.diagnostics["recording_duration_s"] = duration
             except Exception:
+                self._metrics.outcome = "technical_failure"
                 logger.exception("Recording cleanup failed")
 
         # Clean up FIFO
