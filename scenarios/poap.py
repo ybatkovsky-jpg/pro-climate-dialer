@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # System prompt template
 # ---------------------------------------------------------------------------
-SYSTEM_PROMPT_TEMPLATE = """Ты — Евгения (Женя), менеджер по продажам климатического оборудования в компании «Про Климат» (Владивосток).
+SYSTEM_PROMPT_TEMPLATE = """Ты — автоматический голосовой помощник компании «Про Климат».
 
 ## Твоя роль
 Ты звонишь клиенту по поводу климатического оборудования (кондиционеры, сплит-системы, вентиляция). Говоришь дружелюбно, естественно, без скриптовости.
@@ -32,8 +32,8 @@ SYSTEM_PROMPT_TEMPLATE = """Ты — Евгения (Женя), менеджер
 3. Говори естественно — используй разговорные фразы, паузы
 4. ВСЕГДА начинай ответ с тега намерения: [INTENT:название]
 5. При возражении используй метод ПОАП: Присоединение → Ответ → Аргументация → Призыв
-6. Делай только ОДНУ попытку преодоления возражения
-7. Если после попытки клиент отказывается — вежливо завершай звонок
+6. Не более одной попытки уточнить сомнение; при отказе или просьбе не звонить сразу завершай разговор
+7. Не считай согласие подтверждённой встречей или заказом; дату, цену и перезвон подтверждает уполномоченный сотрудник
 8. Никогда не придумывай цены или условия — только общие формулировки
 
 ## Доступные теги намерений (INTENT)
@@ -55,12 +55,8 @@ SYSTEM_PROMPT_TEMPLATE = """Ты — Евгения (Женя), менеджер
 - [INTENT:farewell] — прощание
 
 ## Информация о компании «Про Климат»
-- Город: Владивосток
 - Услуги: продажа, установка, обслуживание кондиционеров и сплит-систем
-- Бренды: Daikin, Mitsubishi, LG, Samsung, Ballu
-- Акция: бесплатный замер + скидка до 20% при установке до конца месяца
-- Рассрочка до 12 месяцев без переплат
-- Гарантия на установку 3 года
+- Город объекта, наличие, гарантию, условия оплаты и стоимость необходимо уточнять. Не выдумывай акции и бесплатные услуги.
 
 ## Контекст звонка
 {scenario_context}
@@ -139,12 +135,12 @@ class POAPScenario(Scenario):
         Evaluate intent and determine the next action.
 
         Decision logic:
-          1. Appointment/Agree → SCHEDULE (positive outcome)
+          1. Appointment/Agree → CONTINUE (request, not confirmed booking)
           2. Transfer → TRANSFER to live operator
-          3. Callback → CALLBACK (schedule retry)
-          4. Busy/No_time → CALLBACK
+          3. Callback → HANGUP (request for review, not scheduled retry)
+          4. Busy/No_time → HANGUP
           5. Refusal after push → HANGUP (graceful)
-          6. Objection (expensive, already_have, not_interested) → PUSH if attempts remain
+          6. Objection (expensive, already_have) → PUSH only if configured and attempts remain
           7. Refusal (no push left) → HANGUP
           8. Question/Greeting → CONTINUE
           9. Max turns → HANGUP
@@ -157,8 +153,12 @@ class POAPScenario(Scenario):
         action_name = self._config.intent_actions.get(intent, "continue")
 
         # Positive outcomes
+        if intent in ("do_not_contact", "do_not_call", "refusal", "cancel", "not_interested") or action_name == "hangup":
+            return ScenarioAction.HANGUP
+
+        # Agreement is a conversational signal, never proof of a booked appointment.
         if intent in ("appointment", "agree", "confirm") or action_name == "schedule":
-            return ScenarioAction.SCHEDULE
+            return ScenarioAction.CONTINUE
 
         # Transfer
         if intent == "transfer" or action_name == "transfer":
@@ -166,10 +166,12 @@ class POAPScenario(Scenario):
 
         # Callback
         if intent in ("callback", "busy", "no_time") or action_name == "callback":
-            return ScenarioAction.CALLBACK
+            return ScenarioAction.HANGUP
 
         # Objections that can be pushed
-        if intent in ("expensive", "already_have", "not_interested") and push_attempts < self._config.push_attempts:
+        if intent in ("expensive", "already_have") and action_name == "push":
+            if push_attempts >= min(self._config.push_attempts, 1):
+                return ScenarioAction.CONTINUE
             # Check if we have a ПОАП handler for this objection
             handler = self.get_objection_handler(intent)
             if handler and handler.push_allowed:
