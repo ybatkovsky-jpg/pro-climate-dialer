@@ -2715,5 +2715,128 @@ class CommercialSourcesTests(unittest.IsolatedAsyncioTestCase):
                 store.preliminary_total(uid)
 
 
+class StagingCRMDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import tempfile
+        from pathlib import Path
+        from uuid import uuid4
+        from core.provider_state_store import ProviderStateStore
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "staging.sqlite"
+        self.store = ProviderStateStore(self.path)
+        self.store.initialize()
+        self.uid = str(uuid4())
+        self.phone = "+79000000000"
+        self.portal = "example.bitrix24.ru"
+        with self.store.transaction(contact_phone=self.phone) as state:
+            state.active = (self.uid, "local", "v1")
+        self.store.save_sales_snapshot(self.uid, self.phone, {
+            "outcome": "qualified_draft", "contact_consent_observed": True,
+            "opt_out_requested": False, "dialogue_terminal": True,
+            "answers": {"need": "Кондиционер", "area": "25 кв. м", "city": "Хабаровск"}})
+        with self.store.transaction() as state:
+            state.active = None
+        owner = self
+        class CRM:
+            def __init__(self):
+                self.mutations = 0
+                self.phone = "+7 (900) 000-00-00"
+                self.comment = None
+                self.fail_after_write = False
+                self.bindings = [{"CONTACT_ID": 10}]
+            async def staging_call(self, portal, method, params):
+                if portal != owner.portal:
+                    raise RuntimeError("portal mismatch")
+                if method == "crm.deal.get":
+                    return {"ID": "20", "CLOSED": "N"}
+                if method == "crm.deal.contact.items.get":
+                    return self.bindings
+                if method == "crm.contact.get":
+                    return {"ID": "10", "PHONE": [{"VALUE": self.phone}]}
+                if method == "crm.timeline.comment.add":
+                    # The durable claim must already exist before mutation.
+                    self.mutations += 1
+                    self.comment = params["fields"]["COMMENT"]
+                    if owner.store.crm_delivery(owner.uid)["status"] != "sending":
+                        raise AssertionError("mutation before durable claim")
+                    if self.fail_after_write:
+                        raise TimeoutError("simulated lost response")
+                    return 30
+                if method == "crm.timeline.comment.get":
+                    return {"ID": "30", "ENTITY_TYPE": "deal", "ENTITY_ID": "20",
+                            "COMMENT": self.comment}
+                raise AssertionError("unexpected CRM method")
+        self.crm = CRM()
+
+    async def test_only_one_comment_and_restarted_delivery_is_blocked(self):
+        from core.crm_delivery import deliver
+        from core.provider_state_store import ProviderStateStore
+        result = await deliver(self.store, self.crm, self.uid, self.portal, "20")
+        self.assertEqual(result["comment_id"], "30")
+        self.assertIn(self.uid, self.crm.comment)
+        self.assertIn("Хабаровск", self.crm.comment)
+        self.assertEqual(self.store.crm_delivery(self.uid)["status"], "confirmed")
+        with self.assertRaisesRegex(RuntimeError, "already claimed"):
+            await deliver(ProviderStateStore(self.path), self.crm, self.uid, self.portal, "20")
+        self.assertEqual(self.crm.mutations, 1)
+
+    async def test_unknown_response_reconciled_without_resend(self):
+        from core.crm_delivery import deliver, reconcile
+        self.crm.fail_after_write = True
+        with self.assertRaises(TimeoutError):
+            await deliver(self.store, self.crm, self.uid, self.portal, "20")
+        self.assertEqual(self.store.crm_delivery(self.uid)["status"], "sending")
+        with self.assertRaisesRegex(RuntimeError, "already claimed"):
+            await deliver(self.store, self.crm, self.uid, self.portal, "20")
+        original = self.crm.comment
+        self.crm.comment = "unrelated comment"
+        with self.assertRaisesRegex(RuntimeError, "does not match"):
+            await reconcile(self.store, self.crm, self.uid, self.portal, "30")
+        self.crm.comment = original
+        result = await reconcile(self.store, self.crm, self.uid, self.portal, "30")
+        self.assertEqual(result["status"], "confirmed")
+        self.assertEqual(self.crm.mutations, 1)
+
+    async def test_wrong_phone_and_ambiguous_contact_block_mutation(self):
+        from core.crm_delivery import deliver
+        self.crm.phone = "+79000000001"
+        with self.assertRaisesRegex(RuntimeError, "phone does not match"):
+            await deliver(self.store, self.crm, self.uid, self.portal, "20")
+        self.crm.phone = self.phone
+        self.crm.bindings.append({"CONTACT_ID": 11})
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            await deliver(self.store, self.crm, self.uid, self.portal, "20")
+        self.assertEqual(self.crm.mutations, 0)
+        self.assertIsNone(self.store.crm_delivery(self.uid))
+
+    async def test_concurrent_deliveries_only_one_mutation(self):
+        from core.crm_delivery import deliver
+        async def attempt():
+            try:
+                await deliver(self.store, self.crm, self.uid, self.portal, "20")
+                return True
+            except RuntimeError as exc:
+                if "already claimed" not in str(exc):
+                    raise
+                return False
+        results = await asyncio.gather(attempt(), attempt())
+        self.assertEqual(sum(results), 1)
+        self.assertEqual(self.crm.mutations, 1)
+
+    async def test_later_opt_out_blocks_delivery(self):
+        from uuid import uuid4
+        from core.crm_delivery import deliver
+        other = str(uuid4())
+        with self.store.transaction(contact_phone=self.phone) as state:
+            state.active = (other, "local", "v1")
+        self.store.save_sales_snapshot(other, self.phone, {"opt_out_requested": True})
+        with self.store.transaction() as state:
+            state.active = None
+        with self.assertRaisesRegex(RuntimeError, "suppressed"):
+            await deliver(self.store, self.crm, self.uid, self.portal, "20")
+        self.assertEqual(self.crm.mutations, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
