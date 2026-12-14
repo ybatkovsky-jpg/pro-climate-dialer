@@ -77,12 +77,13 @@ class QualificationDialogue:
         # A clear opt-out overrides all other intents, including a price question.
         if STOP.search(t):
             self.opt_out = True
-            return self.finish("do_not_contact_requested", "Поняла, больше не беспокою. До свидания.")
+            return self.finish("do_not_contact_requested", "Поняла, завершаю разговор. До свидания.")
         if REFUSE.fullmatch(t) or re.search(r"\b(?:не интересует|не нужен кондиционер|не хочу разговаривать)\b", t):
             return self.finish("declined", "Поняла, спасибо за ваше время. До свидания.")
         if BUSY.search(t):
             # No implied appointment or permission to call again.
-            return self.finish("callback_requested_unconfirmed", "Понимаю. Время перезвона пока не подтверждено. До свидания.")
+            return self.finish("callback_requested_unconfirmed" if re.search(r"\bперезвоните\b", t) else "unavailable",
+                               "Понимаю. Время перезвона пока не подтверждено. До свидания.")
         if HUMAN.search(t):
             self.stage = "contact"
             self.question_delivered = False
