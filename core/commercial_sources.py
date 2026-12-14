@@ -66,9 +66,10 @@ class CatalogClient(ReadService):
         if not valid_sku(sku):
             raise CommercialUnavailable("explicit SKU required")
         result = await self.request("GET", "/wp-json/mp-ai/v1/catalog/search", params={"q": sku})
-        if result.get("schema") != "mp-catalog-v1" or not isinstance(result.get("records"), list):
+        if (result.get("schema") != "mp-catalog-v1" or result.get("lookup") != "exact_sku"
+                or not isinstance(result.get("records"), list)):
             raise CommercialUnavailable("catalog schema mismatch")
-        if len(result["records"]) > 8:
+        if len(result["records"]) > 1:
             raise CommercialUnavailable("too many catalog records")
         matches = [r for r in result["records"] if isinstance(r, dict)
                    and isinstance(r.get("sku"), str) and r["sku"].casefold() == sku.casefold()]
