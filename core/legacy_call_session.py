@@ -14,7 +14,7 @@ REVISION = "isolated-staging-v1"
 
 async def run_one_call(esl, store, phone, caller_id, gateway, handler_factory,
                        *, timeout_s=180, profile_id=PROFILE, revision=REVISION,
-                       budget_hold=None, prepare=None):
+                       budget_hold=None, prepare=None, queue_job=None):
     if not isinstance(phone, str) or not re.fullmatch(r"\+?[0-9]{10,15}", phone):
         raise ValueError("explicit test telephone number required")
     if not re.fullmatch(r"\+?[0-9]{10,15}", caller_id) or not re.fullmatch(r"[A-Za-z0-9_-]+", gateway):
@@ -29,7 +29,7 @@ async def run_one_call(esl, store, phone, caller_id, gateway, handler_factory,
     # Reserve durably before any originate command. Keep database operations
     # outside the event loop; no concurrent call can claim this slot.
     def reserve():
-        with store.transaction(contact_phone=phone, budget_hold=budget_hold) as state:
+        with store.transaction(contact_phone=phone, budget_hold=budget_hold, queue_job=queue_job) as state:
             if state.active is not None:
                 raise RuntimeError("unreconciled call reservation")
             if profile_id in state.blocked:
@@ -48,6 +48,8 @@ async def run_one_call(esl, store, phone, caller_id, gateway, handler_factory,
     if prepare is not None:
         async with asyncio.timeout(30):
             await prepare(session_uuid)
+    if queue_job is not None:
+        await asyncio.to_thread(store.verify_queued_originate, queue_job, session_uuid)
     command = (
         "originate "
         f"{{origination_uuid={session_uuid},AI_Call=1,"
