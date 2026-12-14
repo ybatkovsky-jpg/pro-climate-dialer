@@ -104,7 +104,7 @@ class CallRepository:
         """Get recent calls for a phone number."""
         with get_connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM calls WHERE phone = ? ORDER BY created_at DESC LIMIT ?",
+                "SELECT * FROM calls WHERE phone = ? ORDER BY created_at DESC, id DESC LIMIT ?",
                 (phone, limit)
             ).fetchall()
             return [self._row_to_record(r) for r in rows]
@@ -113,7 +113,7 @@ class CallRepository:
         """Get calls that are still in progress."""
         with get_connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM calls WHERE status IN ('initiated', 'answered') LIMIT ?",
+                "SELECT * FROM calls WHERE status IN ('initiated', 'answered') ORDER BY created_at ASC, id ASC LIMIT ?",
                 (limit,)
             ).fetchall()
             return [self._row_to_record(r) for r in rows]
@@ -121,6 +121,8 @@ class CallRepository:
     def get_stats(self, since: float = 0) -> dict:
         """Get aggregate call statistics."""
         with get_connection() as conn:
+            # Keep all aggregate queries on a single SQLite read snapshot.
+            conn.execute("BEGIN")
             total = conn.execute(
                 "SELECT COUNT(*) FROM calls WHERE created_at >= ?", (since,)
             ).fetchone()[0]
@@ -240,7 +242,7 @@ class DealRepository:
         """Get the most recent deal for a phone number."""
         with get_connection() as conn:
             row = conn.execute(
-                "SELECT * FROM deals WHERE phone = ? ORDER BY created_at DESC LIMIT 1",
+                "SELECT * FROM deals WHERE phone = ? ORDER BY created_at DESC, id DESC LIMIT 1",
                 (phone,)
             ).fetchone()
             if row:
@@ -249,14 +251,14 @@ class DealRepository:
 
     def get_due_callbacks(self, now: Optional[float] = None) -> list[Deal]:
         """Get deals that are due for a callback."""
-        now = now or time.time()
+        now = time.time() if now is None else now
         with get_connection() as conn:
             rows = conn.execute("""
                 SELECT * FROM deals
                 WHERE status = 'callback_scheduled'
                 AND callback_at IS NOT NULL
                 AND callback_at <= ?
-                ORDER BY callback_at ASC
+                ORDER BY callback_at ASC, id ASC
             """, (now,)).fetchall()
             return [self._row_to_deal(r) for r in rows]
 
@@ -264,7 +266,7 @@ class DealRepository:
         """Get deals by status."""
         with get_connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM deals WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
+                "SELECT * FROM deals WHERE status = ? ORDER BY updated_at DESC, id DESC LIMIT ?",
                 (status, limit)
             ).fetchall()
             return [self._row_to_deal(r) for r in rows]
@@ -315,7 +317,7 @@ class MessageRepository:
         """Get messages for a deal."""
         with get_connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM messages WHERE deal_id = ? ORDER BY created_at DESC LIMIT ?",
+                "SELECT * FROM messages WHERE deal_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
                 (deal_id, limit)
             ).fetchall()
             return [self._row_to_msg(r) for r in rows]
