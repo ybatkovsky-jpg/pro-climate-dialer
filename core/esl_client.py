@@ -239,6 +239,8 @@ class ESLClient:
 
         # Command ID counter for correlating replies
         self._cmd_lock = asyncio.Lock()
+        self._command_channel_valid = True
+        self._command_timeout_s = 10.0
 
     # ------------------------------------------------------------------
     # Connection lifecycle
@@ -279,6 +281,9 @@ class ESLClient:
 
             logger.info("ESL connected to %s:%s", ESL_HOST, ESL_PORT)
 
+            # A fresh authenticated socket has its own reply queue.
+            self._reply_queue = asyncio.Queue()
+            self._command_channel_valid = True
             # Start the single reader task
             self._running = True
             self._reader_task = asyncio.create_task(self._reader_loop())
@@ -435,33 +440,48 @@ class ESLClient:
         self._writer.write((command + "\n\n").encode("utf-8"))
         await self._writer.drain()
 
-    async def _send_api(self, command: str) -> Optional[ESLMessage]:
-        """Send an API command and wait for the reply."""
+    def _invalidate_command_channel(self):
+        # ESL replies are ordered, not correlated by request ID. Once a
+        # command times out or is cancelled, no later reply is trustworthy.
+        self._command_channel_valid = False
+        self._connected = False
+        self._authenticated = False
+        self._running = False
+        if self._writer:
+            self._writer.close()
+
+    async def _command_reply(self, command, expected_type):
         async with self._cmd_lock:
-            await self._send_command(f"api {command}")
-            try:
-                # Wait for reply from the reader loop
-                return await asyncio.wait_for(self._reply_queue.get(), timeout=10.0)
-            except asyncio.TimeoutError:
-                logger.error("ESL API timeout: %s", command)
+            if not self._command_channel_valid:
                 return None
+            try:
+                await asyncio.wait_for(self._send_command(command), self._command_timeout_s)
+                reply = await asyncio.wait_for(self._reply_queue.get(), self._command_timeout_s)
+                if reply.content_type != expected_type:
+                    self._invalidate_command_channel()
+                    logger.error("Unexpected ESL reply type; command channel invalidated")
+                    return None
+                return reply
+            except asyncio.CancelledError:
+                self._invalidate_command_channel()
+                raise
+            except Exception as exc:
+                self._invalidate_command_channel()
+                logger.error("ESL command failed: %s; channel invalidated", type(exc).__name__)
+                return None
+
+    async def _send_api(self, command: str) -> Optional[ESLMessage]:
+        """Send an API command and wait for its ordered response."""
+        return await self._command_reply(f"api {command}", "api/response")
 
     async def _send_bgapi(self, command: str) -> Optional[str]:
         """Send a background API command. Returns Job-UUID."""
-        async with self._cmd_lock:
-            await self._send_command(f"bgapi {command}")
-            try:
-                reply = await asyncio.wait_for(self._reply_queue.get(), timeout=10.0)
-            except asyncio.TimeoutError:
-                logger.error("ESL bgapi timeout: %s", command)
-                return None
-
-            if reply:
-                reply_text = reply.get_header("Reply-Text") or reply.body
-                if "+OK" in reply_text:
-                    job_uuid = reply_text.replace("+OK", "").strip()
-                    return job_uuid
-            return None
+        reply = await self._command_reply(f"bgapi {command}", "command/reply")
+        if reply:
+            reply_text = reply.get_header("Reply-Text") or reply.body
+            if reply_text.startswith("+OK"):
+                return reply_text.removeprefix("+OK").strip() or None
+        return None
 
     # ------------------------------------------------------------------
     # Call origination
