@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 import aiohttp
 
 from .audio_playback import AudioPlayback, PlaybackOverflow
+from .latency_metrics import LatencySamples
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +126,8 @@ class YandexRealtimeClient:
         self._recv_task: Optional[asyncio.Task] = None
         self._running = False
         self._playback: Optional[AudioPlayback] = None
+        self._last_playback_metrics = None
+        self._turn_latency = LatencySamples(256)
 
         # Callbacks
         self._on_transcript: Optional[Callable[[str, bool], Awaitable[None]]] = None
@@ -239,6 +242,7 @@ class YandexRealtimeClient:
             logger.info("Playback summary: peak_bytes=%d max_wait_ms=%.1f delivered_bytes=%d overflows=%d failed=%s",
                         self._playback.peak_bytes, self._playback.max_wait_ms,
                         self._playback.delivered_bytes, self._playback.overflows, self._playback.failed)
+            self._last_playback_metrics = self._playback.metrics_summary()
             self._playback = None
         if self._ws and not self._ws.closed:
             await self._ws.close()
@@ -247,6 +251,16 @@ class YandexRealtimeClient:
 
         self._state.is_connected = False
         logger.info("Disconnected from Yandex Realtime API")
+
+    def metrics_summary(self):
+        return {
+            "first_provider_text_ms": self._state.first_text_ms,
+            "first_provider_audio_ms": self._state.ttfa_ms,
+            "speech_end_to_next_provider_audio": self._turn_latency.summary(),
+            "provider_audio_chunks": self._state.audio_chunks_received,
+            "playback": (self._playback.metrics_summary()
+                         if self._playback is not None else self._last_playback_metrics),
+        }
 
     async def reconnect(self) -> bool:
         """Attempt to reconnect with exponential backoff."""
@@ -460,6 +474,7 @@ class YandexRealtimeClient:
         if self._state.speech_end_monotonic is not None:
             latency = (now - self._state.speech_end_monotonic) * 1000
             self._state.speech_end_monotonic = None
+            self._turn_latency.add(latency)
             self._state.turn_audio_ms.append(latency)
             if len(self._state.turn_audio_ms) > 256:
                 self._state.turn_audio_ms.pop(0)
