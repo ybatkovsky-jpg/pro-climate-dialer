@@ -495,13 +495,8 @@ async def whatcrm_webhook(request: Request):
         )
         await whatcrm_client.send_message(reply)
 
-    # Handle specific intents
-    if result.intent.value == "appointment" and deal:
-        deal.status = DealStatus.APPOINTMENT_SET.value
-        deal_repo.update(deal)
-
-    elif result.intent.value == "callback" and deal:
-        deal.status = DealStatus.CALLBACK_SCHEDULED.value
-        deal_repo.update(deal)
-
-    return {"status": "processed", "intent": result.intent.value}
+    # A classified request is not an appointment or callback confirmation.
+    # Preserve the existing deal stage until an authorized workflow has
+    # actually recorded and confirmed an agreed date/time.
+    return {"status": "processed", "intent": result.intent.value,
+            "requires_review": result.suggested_action == "escalate"}
