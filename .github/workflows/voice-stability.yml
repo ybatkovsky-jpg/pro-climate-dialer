@@ -70,6 +70,10 @@ jobs:
         run: python -m pytest -q tests/integration/test_c01_outbox.py::test_api_foreign_local_deal_rejected_before_originate
       - name: C01 reverse collection order
         run: python -m scripts.test_c01_reverse
+      - name: D06 full-path sessions (10 through the D01 production path)
+        env:
+          D06_SESSIONS: '10'
+        run: python -m pytest -q -s tests/integration/test_d03_full_path.py
       - name: D05 audit with live CI evidence (registry, git SHAs, CI runs)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -101,6 +105,10 @@ jobs:
           D03_SESSIONS: '8'
           D03_FAULT_ROUNDS: '2'
         run: python -m pytest -q -s tests/integration/test_d03_load.py
+      - name: D06 full-path sessions through the D01 production path
+        env:
+          D06_SESSIONS: '10'
+        run: python -m pytest -q -s tests/integration/test_d03_full_path.py
       - name: C01 standalone binding regression
         run: python -m pytest -q tests/integration/test_c01_outbox.py::test_api_foreign_local_deal_rejected_before_originate
       - name: C01 reverse collection order
