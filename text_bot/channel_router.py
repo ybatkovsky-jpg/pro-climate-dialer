@@ -9,6 +9,7 @@ Routing logic:
 """
 
 import logging
+import re
 from typing import Optional
 
 from middleware.database import def_code_repo
@@ -35,10 +36,25 @@ class ChannelRouter:
         Returns:
             Channel name: "max" or "telegram"
         """
-        if preferred_channel:
+        # A DEF prefix is only a routing hint (number portability exists),
+        # not proof of an operator or a messaging account.
+        if not isinstance(phone, str) or not re.fullmatch(r"\+?[0-9 ()-]{10,25}", phone):
+            raise ValueError("valid Russian mobile number required")
+        digits = re.sub(r"[ ()-]", "", phone).lstrip("+")
+        if len(digits) == 10 and digits.startswith("9"):
+            digits = "7" + digits
+        elif len(digits) == 11 and digits.startswith("8"):
+            digits = "7" + digits[1:]
+        if not re.fullmatch(r"79[0-9]{9}", digits):
+            raise ValueError("valid Russian mobile number required")
+        if preferred_channel is not None:
+            if preferred_channel not in ("max", "telegram"):
+                raise ValueError("unsupported preferred channel")
             return preferred_channel
-
-        return def_code_repo.get_route(phone)
+        channel = def_code_repo.get_route(digits)
+        if channel not in ("max", "telegram"):
+            raise RuntimeError("unsupported stored route")
+        return channel
 
     def route_batch(self, phones: list[str]) -> dict[str, list[str]]:
         """
