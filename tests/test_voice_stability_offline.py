@@ -1020,7 +1020,7 @@ class StreamingTurnTests(unittest.IsolatedAsyncioTestCase):
             output_format = TELEPHONY_PCM
             async def synthesize(self, text):
                 async for delta in text:
-                    yield b"\\x01\\x00" * 160
+                    yield bytes((1, 0)) * 160
         writes = []
         class Sink:
             input_format = TELEPHONY_PCM
@@ -1033,6 +1033,7 @@ class StreamingTurnTests(unittest.IsolatedAsyncioTestCase):
         sink = Sink()
         await asyncio.wait_for(stream_turn(LLM(), TTS(), sink, "вопрос"), 2)
         self.assertEqual(len(writes), 2)
+        self.assertEqual(b"".join(writes), bytes((1, 0)) * 320)
         self.assertTrue(completed.is_set())
         sink.flush.assert_not_awaited()
 
