@@ -13,13 +13,14 @@ class ToneStreamingSTT:
     input_format = TELEPHONY_PCM
     chunk_bytes = 4800  # 2400 PCM16 samples / 300 ms
 
-    def __init__(self, pipeline, inference_timeout_s=5.0):
+    def __init__(self, pipeline, inference_timeout_s=5.0, usage=None):
         if getattr(pipeline, "CHUNK_SIZE", None) != 2400:
             raise ValueError("unexpected T-one chunk size")
         if not 0 < inference_timeout_s <= 30:
             raise ValueError("invalid inference timeout")
         self.pipeline = pipeline
         self.timeout_s = inference_timeout_s
+        self.usage = usage
         self._active = False
         self._quarantined = False
 
@@ -52,9 +53,15 @@ class ToneStreamingSTT:
         async def forward(raw):
             nonlocal state
             phrases, state = await self._invoke(self.pipeline.forward, convert(raw), state)
+            if operation is not None:
+                operation.add("successful_inference_chunks", 1)
             return phrases
 
         try:
+            operation = self.usage.begin("tone_stt") if self.usage is not None else None
+            if operation is not None:
+                operation.set("input_pcm_bytes", 0)
+                operation.set("successful_inference_chunks", 0)
             # T-one is trained with a leading 300 ms silence pad.
             for phrase in await forward(bytes(self.chunk_bytes)):
                 if phrase.text.strip():
@@ -63,6 +70,8 @@ class ToneStreamingSTT:
             async for chunk in audio:
                 if not isinstance(chunk, bytes) or len(chunk) > 65536:
                     raise ValueError("invalid or oversized PCM input")
+                if operation is not None:
+                    operation.add("input_pcm_bytes", len(chunk))
                 pending.extend(chunk)
                 while len(pending) >= self.chunk_bytes:
                     raw = bytes(pending[:self.chunk_bytes])
@@ -80,6 +89,10 @@ class ToneStreamingSTT:
                         yield Recognition(phrase.text, final=True)
 
             phrases, _ = await self._invoke(self.pipeline.finalize, state)
+            if operation is not None:
+                operation.add("successful_inference_chunks", 1)
+                operation.set("sample_rate_hz", 8000)
+                operation.finish()
             for phrase in phrases:
                 if phrase.text.strip():
                     yield Recognition(phrase.text, final=True)
