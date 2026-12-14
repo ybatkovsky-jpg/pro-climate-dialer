@@ -8,6 +8,7 @@ import argparse
 import asyncio
 from contextlib import aclosing
 import json
+import os
 from pathlib import Path
 import time
 
@@ -196,7 +197,11 @@ async def run(args):
     dialogue = None
     if args.scenario == "qualification":
         from core.sales_dialogue import QualificationDialogue, GREETING
-        dialogue = QualificationDialogue()
+        catalog = None
+        if args.catalog:
+            from core.commercial_sources import CatalogClient
+            catalog = CatalogClient(os.environ.get("MP_CATALOG_URL"), os.environ.get("MP_CATALOG_SERVICE_TOKEN"))
+        dialogue = QualificationDialogue(catalog=catalog)
         class SalesGreeting:
             async def generate(self, transcript):
                 yield SpokenDelta(GREETING)
@@ -252,6 +257,7 @@ async def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scenario", choices=["free", "qualification"], default="free")
+    parser.add_argument("--catalog", action="store_true", help="enable explicit read-only SKU lookup")
     parser.add_argument("--devices", action="store_true", help="list audio devices")
     parser.add_argument("--tone-dir")
     parser.add_argument("--llm-model")
@@ -275,6 +281,8 @@ def main():
         return
     if not args.tts_model or (not args.say and (not args.tone_dir or (args.scenario == "free" and not args.llm_model))):
         parser.error("--tts-model required; conversation needs --tone-dir, free mode also needs --llm-model")
+    if args.catalog and (args.scenario != "qualification" or args.say):
+        parser.error("--catalog requires qualification conversation")
     if args.say and len(args.say) > 4000:
         parser.error("--say text exceeds lab limit")
     if not 200 <= args.pause_ms <= 2000 or not -70 <= args.speech_db <= -10 or not 1 <= args.max_speech_s <= 30:
