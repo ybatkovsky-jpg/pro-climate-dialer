@@ -40,6 +40,10 @@ async def run(args):
     with store.transaction() as state:
         if state.active:
             raise RuntimeError("unreconciled session")
+    catalog = None
+    if args.catalog:
+        from core.commercial_sources import CatalogClient
+        catalog = CatalogClient(os.environ.get("MP_CATALOG_URL"), os.environ.get("MP_CATALOG_SERVICE_TOKEN"))
     providers = None
     yandex = None
     yandex_ws = None
@@ -112,7 +116,7 @@ async def run(args):
                             async def persist(snapshot):
                                 await asyncio.to_thread(store.save_sales_snapshot,
                                                         self.uuid, args.call, snapshot)
-                            dialogue = QualificationDialogue(persist=persist)
+                            dialogue = QualificationDialogue(persist=persist, catalog=catalog)
                             await dialogue.save()
                         result = await duplex_conversation(self.media, *providers, dialogue=dialogue)
                         result["usage"] = usage.snapshot()
@@ -160,6 +164,7 @@ def main():
     parser.add_argument("--mode", choices=["probe", "local", "yandex"], default="probe")
     parser.add_argument("--scenario", choices=["free", "qualification"], default="free",
                         help="local speech benchmark or conservative scripted qualification")
+    parser.add_argument("--catalog", action="store_true", help="enable explicit read-only SKU lookup via configured catalog")
     parser.add_argument("--caller-id")
     parser.add_argument("--gateway")
     parser.add_argument("--esl-port", type=int, default=8021)
@@ -184,12 +189,15 @@ def main():
         if result is None:
             parser.error("result not found")
         result["snapshot"].pop("answers", None)
+        result["snapshot"].pop("catalog_observation", None)
         print(json.dumps(result, ensure_ascii=False))
         return
     if not (args.confirm_internal_test and args.confirm_commercial_module and args.caller_id and args.gateway):
         parser.error("explicit internal test, licensed commercial module, caller ID and gateway required")
     if not 1 <= args.esl_port <= 65535:
         parser.error("invalid ESL port")
+    if args.catalog and args.scenario != "qualification":
+        parser.error("--catalog requires qualification scenario")
     if args.scenario != "free" and args.mode != "local":
         parser.error("qualification is only wired for the local profile")
     if args.mode == "yandex" and not all((args.yandex_model, args.yandex_voice, args.confirm_paid_cloud)):
