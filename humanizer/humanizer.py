@@ -22,6 +22,7 @@ import logging
 import random
 import re
 from typing import Optional
+from dataclasses import replace
 
 from .presets import (
     FILLER_WORDS, HESITATION_MARKERS, EMOTIONAL_MARKERS,
@@ -52,9 +53,8 @@ class Humanizer:
     """
 
     def __init__(self, config: Optional[HumanizerConfig] = None):
-        self._config = config or DEFAULT_CONFIG
-        if self._config.seed is not None:
-            random.seed(self._config.seed)
+        self._config = replace(config or DEFAULT_CONFIG)
+        self._rng = random.Random(self._config.seed)
 
     def humanize(self, text: str, context: str = "response") -> str:
         """
@@ -68,12 +68,15 @@ class Humanizer:
         Returns:
             Humanized text ready for TTS
         """
-        if not text or len(text) < 20:
-            # Too short to humanize meaningfully
-            return text
-
-        # Strip intent tag if still present
+        if not isinstance(text, str):
+            raise TypeError("speech text must be a string")
         text = self._strip_intent_tag(text)
+        if len(text) < 20:
+            return text
+        # Never embellish commercial numbers, consent, refusals or commitments.
+        # This is a conservative guard, not a semantic safety guarantee.
+        if re.search(r"\d|\b(?:цен\w*|стоимост\w*|скид\w*|рубл\w*|соглас\w*|разреш\w*|подтверж\w*|отказ\w*|не|нет|гарант\w*|встреч\w*|перезвон\w*)\b", text, re.IGNORECASE):
+            return text
 
         result = text
 
@@ -87,8 +90,7 @@ class Humanizer:
         else:
             result = self._humanize_response(result)
 
-        logger.debug("Humanized [%s]: '%s' → '%s'",
-                     context, text[:50], result[:50])
+        logger.debug("Humanization applied: %s", result != text)
         return result
 
     def _humanize_response(self, text: str) -> str:
@@ -97,12 +99,12 @@ class Humanizer:
 
         # 1. Maybe add emotional marker at the start
         if self._should_apply(self._config.emotional_probability):
-            marker = random.choice(EMOTIONAL_MARKERS)
+            marker = self._rng.choice(EMOTIONAL_MARKERS)
             result = marker + result
 
         # 2. Maybe add a thinking sound before complex answers
         if len(result) > 80 and self._should_apply(self._config.thinking_probability):
-            sound = random.choice(THINKING_SOUNDS)
+            sound = self._rng.choice(THINKING_SOUNDS)
             result = sound + result
 
         # 3. Maybe vary the sentence starter
@@ -124,7 +126,7 @@ class Humanizer:
     def _humanize_greeting(self, text: str) -> str:
         """Light humanization for greetings — minimal changes."""
         # Maybe add a slight pause after greeting
-        if self._should_apply(0.3):
+        if self._config.max_pauses_per_response and self._should_apply(self._config.pause_probability):
             # Add pause after the greeting phrase
             parts = text.split(", ", 1)
             if len(parts) > 1:
@@ -134,13 +136,13 @@ class Humanizer:
     def _humanize_reprompt(self, text: str) -> str:
         """Humanize reprompt — add hesitation to sound natural."""
         if self._should_apply(self._config.hesitation_probability):
-            hesitation = random.choice(HESITATION_MARKERS)
+            hesitation = self._rng.choice(HESITATION_MARKERS)
             text = hesitation + " " + text
         return text
 
     def _humanize_farewell(self, text: str) -> str:
         """Light humanization for farewells."""
-        if self._should_apply(0.2):
+        if self._config.max_pauses_per_response and self._should_apply(self._config.pause_probability):
             # Add a brief pause before the farewell
             text = PAUSE_SHORT + " " + text
         return text
@@ -150,11 +152,11 @@ class Humanizer:
     # ------------------------------------------------------------------
     def _should_apply(self, probability: float) -> bool:
         """Roll the dice — should we apply this transformation?"""
-        return random.random() < probability
+        return self._rng.random() < probability
 
     def _strip_intent_tag(self, text: str) -> str:
         """Remove [INTENT:xxx] prefix if present."""
-        return re.sub(r"^\[INTENT:.*?\]\s*", "", text)
+        return re.sub(r"^(?:\s*\[INTENT:[^\]\r\n]*\]\s*)+", "", text)
 
     def _maybe_replace_starter(self, text: str) -> str:
         """Replace a monotonous sentence starter with a varied one."""
@@ -163,12 +165,9 @@ class Humanizer:
         ]
         for starter in common_starters:
             if text.startswith(starter):
-                replacement = random.choice(SENTENCE_STARTERS)
-                # Lower-case the first letter after removing the starter
-                rest = text[len(starter):]
-                if rest:
-                    rest = rest[0].lower() + rest[1:]
-                return replacement + rest
+                replacement = self._rng.choice(SENTENCE_STARTERS)
+                # Keep the original subject and its verb agreement.
+                return replacement + text[0].lower() + text[1:]
         return text
 
     def _insert_fillers(self, text: str, max_count: int = 2) -> str:
@@ -183,7 +182,7 @@ class Humanizer:
 
         for clause in clauses[1:]:
             if fillers_count < max_count and self._should_apply(0.3):
-                filler = random.choice(FILLER_WORDS)
+                filler = self._rng.choice(FILLER_WORDS)
                 result += f", {filler}, {clause}"
                 fillers_count += 1
             else:
@@ -193,13 +192,15 @@ class Humanizer:
 
     def _insert_pause(self, text: str, max_count: int = 1) -> str:
         """Insert a pause marker at a natural point in the text."""
+        if max_count <= 0:
+            return text
         sentences = SENTENCE_SPLIT.split(text)
         if len(sentences) < 2:
             return text
 
         # Insert pause between the first and second sentence
         # (most natural position)
-        pause = random.choice([PAUSE_SHORT, PAUSE_MEDIUM])
+        pause = self._rng.choice([PAUSE_SHORT, PAUSE_MEDIUM])
         sentences[0] = sentences[0] + " " + pause
 
         return " ".join(sentences)
@@ -207,7 +208,7 @@ class Humanizer:
     def add_affirmation(self) -> str:
         """Generate a brief affirmation sound (after caller speech)."""
         if self._should_apply(self._config.affirmation_probability):
-            return random.choice(AFFIRMATION_SOUNDS)
+            return self._rng.choice(AFFIRMATION_SOUNDS)
         return ""
 
     def get_total_humanization_rate(self) -> float:
