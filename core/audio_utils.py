@@ -39,10 +39,18 @@ def pcm_to_wav(pcm_data: bytes, sample_rate: int = SAMPLE_RATE,
 
 
 def wav_to_pcm(wav_data: bytes) -> bytes:
-    """Extract raw PCM from WAV bytes."""
-    buf = io.BytesIO(wav_data)
-    with wave.open(buf, "rb") as wf:
-        return wf.readframes(wf.getnframes())
+    """Extract complete uncompressed WAV frames; reject damaged headers/data."""
+    if not wav_data:
+        return b""
+    try:
+        with wave.open(io.BytesIO(wav_data), "rb") as wf:
+            expected = wf.getnframes() * wf.getsampwidth() * wf.getnchannels()
+            pcm = wf.readframes(wf.getnframes())
+            if len(pcm) != expected:
+                raise ValueError("truncated WAV frames")
+            return pcm
+    except (wave.Error, EOFError, struct.error) as exc:
+        raise ValueError("invalid WAV data") from exc
 
 
 def resample_16k_to_8k(pcm_16k: bytes) -> bytes:
@@ -50,7 +58,9 @@ def resample_16k_to_8k(pcm_16k: bytes) -> bytes:
     Downsample 16kHz PCM to 8kHz by dropping every other sample.
     Simple 2:1 decimation — acceptable for voice.
     """
-    # 16-bit samples, so 2 bytes per sample
+    # Reject partial PCM samples, rather than silently misaligning audio.
+    if len(pcm_16k) % 2:
+        raise ValueError("incomplete PCM16 sample")
     num_samples = len(pcm_16k) // 2
     if num_samples % 2 != 0:
         pcm_16k = pcm_16k[:-2]  # trim to even
@@ -70,6 +80,8 @@ def resample_8k_to_16k(pcm_8k: bytes) -> bytes:
     """
     Upsample 8kHz PCM to 16kHz by linear interpolation.
     """
+    if len(pcm_8k) % 2:
+        raise ValueError("incomplete PCM16 sample")
     num_samples = len(pcm_8k) // 2
     if num_samples == 0:
         return b""
@@ -81,14 +93,16 @@ def resample_8k_to_16k(pcm_8k: bytes) -> bytes:
     for i in range(num_samples - 1):
         upsampled.append(samples[i])
         upsampled.append((samples[i] + samples[i + 1]) // 2)
-    upsampled.append(samples[-1])
+    upsampled.extend((samples[-1], samples[-1]))
 
     return struct.pack(f"<{len(upsampled)}h", *upsampled)
 
 
 def calculate_rms(pcm_data: bytes) -> float:
     """Calculate RMS (Root Mean Square) of PCM audio."""
-    if len(pcm_data) < 2:
+    if len(pcm_data) % 2:
+        raise ValueError("incomplete PCM16 sample")
+    if not pcm_data:
         return 0.0
     num_samples = len(pcm_data) // 2
     samples = struct.unpack(f"<{num_samples}h", pcm_data)
@@ -115,6 +129,8 @@ def is_silence(pcm_data: bytes, threshold_db: float = SILENCE_THRESHOLD) -> bool
 
 def generate_silence(duration_ms: int, sample_rate: int = SAMPLE_RATE) -> bytes:
     """Generate silence PCM data for a given duration."""
+    if type(sample_rate) is not int or sample_rate <= 0 or duration_ms < 0:
+        raise ValueError("invalid silence duration or sample rate")
     num_samples = int(sample_rate * duration_ms / 1000)
     return b"\x00\x00" * num_samples
 
@@ -125,6 +141,10 @@ def adjust_volume(pcm_data: bytes, factor: float) -> bytes:
     factor < 1.0 = quieter, factor > 1.0 = louder.
     Clips to 16-bit range to prevent overflow.
     """
+    if len(pcm_data) % 2:
+        raise ValueError("incomplete PCM16 sample")
+    if not math.isfinite(factor) or factor < 0:
+        raise ValueError("invalid volume factor")
     if factor == 1.0:
         return pcm_data
 
