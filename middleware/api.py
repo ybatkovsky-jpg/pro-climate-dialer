@@ -91,15 +91,27 @@ def check_api_key(request: Request) -> bool:
 # Call endpoints
 # ---------------------------------------------------------------------------
 
+def require_verified_media_route():
+    """Release gate: this middleware has no verified end-to-end media adapter.
+
+    Deliberately not an environment-variable override. Remove only when the
+    concrete adapter, call correlation and teardown pass integration tests.
+    Legacy agents are not controlled by this middleware gate.
+    """
+    raise HTTPException(status_code=503, detail="Outbound media route not verified")
+
+
 @router.get("/api/health")
 async def health_check():
-    return {"status": "ok", "service": "pro-climate-dialer", "version": "8.0"}
+    return {"status": "ok", "service": "pro-climate-dialer", "version": "8.0",
+            "outbound_ready": False, "outbound_blocker": "media_route_not_verified"}
 
 
 @router.post("/api/call/start")
 async def start_call(req: StartCallRequest, request: Request):
     """Start a call to the specified phone number."""
     check_api_key(request)
+    require_verified_media_route()
 
     from core.esl_client import esl_client
     from core.call_handler import CallHandler, CallConfig, set_active_handler, get_active_handler
@@ -267,6 +279,7 @@ async def queue_status(request: Request):
 async def resume_queue(request: Request):
     """Explicit operator acknowledgement after checking the services."""
     check_api_key(request)
+    require_verified_media_route()
     from core.call_handler import get_active_handler
     from core.esl_client import esl_client
     if get_active_handler() is not None or call_queue.current_item is not None:
