@@ -57,7 +57,30 @@ REQUIRED_INDEXES = frozenset({
     "idx_messages_deal_id", "outbound_queue_open_phone",
     "outbound_queue_single_claim",
 })
+# Definitions, not just names: a tampered index on the wrong column fails.
+REQUIRED_INDEX_SQL = {
+    "idx_calls_phone": "on calls(phone)",
+    "idx_calls_deal_id": "on calls(deal_id)",
+    "idx_calls_status": "on calls(status)",
+    "idx_deals_phone": "on deals(phone)",
+    "idx_deals_bitrix_id": "on deals(bitrix_deal_id)",
+    "idx_deals_status": "on deals(status)",
+    "idx_deals_callback": "on deals(callback_at)",
+    "idx_messages_deal_id": "on messages(deal_id)",
+    "idx_def_codes_code": "on def_codes(def_code)",
+    "idx_crm_outbox_state": "on crm_outbox(state,id)",
+    "outbound_queue_open_phone":
+        "unique index outbound_queue_open_phone on outbound_queue_jobs(phone_key) "
+        "where status in ('pending','scheduled','in_progress')",
+    "outbound_queue_single_claim":
+        "unique index outbound_queue_single_claim on outbound_queue_jobs(status) "
+        "where status='in_progress'",
+}
 REQUIRED_TRIGGERS = frozenset({"recording_health_after_call"})
+REQUIRED_TRIGGER_SQL = {
+    "recording_health_after_call":
+        "after insert on calls when new.recording_error<>'' or new.recording_path<>''",
+}
 REQUIRED_ROWS = {"recording_health": "id=1", "outbound_circuit": "id=1"}
 
 
@@ -76,14 +99,24 @@ def schema_problems(conn, *, ready=False):
         for column in columns:
             if column not in have:
                 problems.append(f"missing column {table}.{column}")
-    indexes = {r[0] for r in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='index'")}
-    for index in sorted(REQUIRED_INDEXES - indexes):
+    index_sql = {r[0]: " ".join(str(r[1] or "").split()).lower()
+                 for r in conn.execute(
+                     "SELECT name, sql FROM sqlite_master WHERE type='index'")}
+    for index in sorted(REQUIRED_INDEXES - set(index_sql)):
         problems.append(f"missing index {index}")
-    triggers = {r[0] for r in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='trigger'")}
-    for trigger in sorted(REQUIRED_TRIGGERS - triggers):
+    for index, fragment in sorted(REQUIRED_INDEX_SQL.items()):
+        sql = index_sql.get(index)
+        if sql is not None and fragment not in sql:
+            problems.append(f"index {index} definition differs from the contract")
+    trigger_sql = {r[0]: " ".join(str(r[1] or "").split()).lower()
+                   for r in conn.execute(
+                       "SELECT name, sql FROM sqlite_master WHERE type='trigger'")}
+    for trigger in sorted(REQUIRED_TRIGGERS - set(trigger_sql)):
         problems.append(f"missing trigger {trigger}")
+    for trigger, fragment in sorted(REQUIRED_TRIGGER_SQL.items()):
+        sql = trigger_sql.get(trigger)
+        if sql is not None and fragment not in sql:
+            problems.append(f"trigger {trigger} definition differs from the contract")
     if ready:
         for table, condition in REQUIRED_ROWS.items():
             if table in tables and conn.execute(

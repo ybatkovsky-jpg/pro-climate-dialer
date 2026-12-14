@@ -88,16 +88,72 @@ def _reject_conflicts(out_path, manifest, state_path):
                     "backup target and manifest must not overlap the source database or its sidecars")
 
 
+def _lock_path(out_path):
+    return Path(str(out_path) + ".lock")
+
+
 def _acquire_lock(out_path):
-    lock = Path(str(out_path) + ".lock")
+    lock = _lock_path(out_path)
     checked_path(lock)
     private_parent(lock, create=True)
     try:
         fd = private_fd(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
-        raise RuntimeError(f"backup lock already held (concurrent backup?): {lock}") from None
-    os.close(fd)
+        raise RuntimeError(
+            f"backup lock already held (concurrent backup or stale lock): {lock}. "
+            f"After confirming no backup is running, run: "
+            f"python -m scripts.db_backup unlock --out {out_path}") from None
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump({"pid": os.getpid(),
+                   "created_at": datetime.now(timezone.utc).isoformat()}, handle)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
     return lock
+
+
+def unlock(out_path):
+    """Remove a stale lock (operator action after confirming no backup runs)."""
+    lock = _lock_path(checked_path(out_path))
+    if not lock.exists():
+        return {"ok": True, "lock": str(lock), "removed": False}
+    _require_private(lock)
+    lock.unlink()
+    return {"ok": True, "lock": str(lock), "removed": True}
+
+
+def _stash_previous(out_path, manifest):
+    stash = {}
+    for target in (out_path, manifest):
+        if not target.exists():
+            continue
+        prev = Path(str(target) + ".prev")
+        if prev.exists():
+            raise RuntimeError(
+                f"stale previous backup exists: {prev}; inspect and remove it manually")
+        os.replace(target, prev)
+        stash[target] = prev
+    return stash
+
+
+def _restore_previous(stash, out_path, manifest):
+    for target in (out_path, manifest):
+        prev = stash.get(target)
+        if prev is not None:
+            os.replace(prev, target)
+        else:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+
+
+def _drop_previous(stash):
+    for prev in stash.values():
+        try:
+            prev.unlink()
+        except OSError:
+            pass
 
 
 def _create_private_temp(parent, prefix):
@@ -181,20 +237,34 @@ def backup(state_path, out_path, *, now=None, overwrite=False):
         }
         manifest_temp = _create_private_temp(out_path.parent, ".d04-manifest-")
         _write_manifest_temp(manifest_temp, record)
-        _publish(temp_db, out_path, overwrite=overwrite)
-        published_db = True
-        temp_db = None
-        try:
-            _publish(manifest_temp, manifest, overwrite=overwrite)
-            manifest_temp = None
-        except BaseException:
-            # Keep the pair consistent: remove the backup we just published.
-            if published_db:
-                try:
-                    out_path.unlink()
-                except OSError:
-                    pass
-            raise
+        if overwrite:
+            # Keep the previous good pair until the new one is fully published.
+            stash = _stash_previous(out_path, manifest)
+            try:
+                _publish(temp_db, out_path, overwrite=True)
+                temp_db = None
+                published_db = True
+                _publish(manifest_temp, manifest, overwrite=True)
+                manifest_temp = None
+            except BaseException:
+                _restore_previous(stash, out_path, manifest)
+                raise
+            _drop_previous(stash)
+        else:
+            _publish(temp_db, out_path, overwrite=False)
+            temp_db = None
+            published_db = True
+            try:
+                _publish(manifest_temp, manifest, overwrite=False)
+                manifest_temp = None
+            except BaseException:
+                # Keep the pair consistent: remove the backup we just published.
+                if published_db:
+                    try:
+                        out_path.unlink()
+                    except OSError:
+                        pass
+                raise
         return record
     finally:
         for temp in (temp_db, manifest_temp):
@@ -325,12 +395,17 @@ def main(argv=None):
     v.add_argument("--backup", required=True)
     r = sub.add_parser("restore-verify")
     r.add_argument("--backup", required=True)
+    u = sub.add_parser("unlock",
+                       help="remove a stale lock after confirming no backup runs")
+    u.add_argument("--out", required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "backup":
             result = backup(args.state, args.out, overwrite=args.overwrite)
         elif args.command == "verify":
             result = verify(args.backup)
+        elif args.command == "unlock":
+            result = unlock(args.out)
         else:
             result = restore_verify(args.backup)
     except Exception as exc:  # CLI reports JSON even on failure

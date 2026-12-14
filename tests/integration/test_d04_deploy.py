@@ -264,6 +264,78 @@ def test_d04_backup_is_atomic_pair_with_lock(deploy_env, tmp_path):
     lock.unlink()
 
 
+def test_d04_stale_lock_can_be_recovered(deploy_env, tmp_path):
+    state, _ = deploy_env
+    _seed(state)
+    target = tmp_path / "backup.sqlite"
+    lock = tmp_path / "backup.sqlite.lock"
+    lock.write_text("stale", encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(lock, 0o600)
+    with pytest.raises(RuntimeError):
+        db_backup.backup(str(state), str(target))
+    removed = db_backup.unlock(str(target))
+    assert removed["removed"] is True
+    assert not lock.exists()
+    assert db_backup.unlock(str(target))["removed"] is False
+    assert db_backup.backup(str(state), str(target))["integrity"] == "ok"
+
+
+def test_d04_failed_overwrite_keeps_previous_good_pair(deploy_env, tmp_path, monkeypatch):
+    state, _ = deploy_env
+    _seed(state)
+    target = tmp_path / "backup.sqlite"
+    first = db_backup.backup(str(state), str(target))
+    conn = sqlite3.connect(str(state))
+    conn.execute("INSERT INTO calls (call_id, phone) VALUES ('d04-call-2', '79000000002')")
+    conn.commit()
+    conn.close()
+    real_publish = db_backup._publish
+    calls = {"n": 0}
+
+    def failing(temp, out, *, overwrite):
+        calls["n"] += 1
+        if calls["n"] == 2:  # fail while publishing the manifest
+            raise OSError("simulated failure publishing manifest")
+        return real_publish(temp, out, overwrite=overwrite)
+
+    monkeypatch.setattr(db_backup, "_publish", failing)
+    with pytest.raises(OSError):
+        db_backup.backup(str(state), str(target), overwrite=True)
+    verified = db_backup.verify(str(target))
+    assert verified["ok"] is True
+    assert verified["sha256"] == first["sha256"]
+    assert not (tmp_path / "backup.sqlite.prev").exists()
+    assert not (tmp_path / "backup.sqlite.json.prev").exists()
+
+
+def test_d04_preflight_detects_altered_index_definition(deploy_env):
+    state, records = deploy_env
+    conn = sqlite3.connect(str(state))
+    conn.execute("DROP INDEX idx_calls_phone")
+    conn.execute("CREATE INDEX idx_calls_phone ON deals(phone)")
+    conn.commit()
+    conn.close()
+    report = deploy_checks.preflight(state_db=str(state), record_dir=str(records))
+    assert report["ok"] is False
+    check = next(c for c in report["checks"] if c["name"] == "state_db")
+    assert "idx_calls_phone" in check["detail"]
+
+
+def test_d04_preflight_detects_altered_trigger_definition(deploy_env):
+    state, records = deploy_env
+    conn = sqlite3.connect(str(state))
+    conn.execute("DROP TRIGGER recording_health_after_call")
+    conn.execute("CREATE TRIGGER recording_health_after_call AFTER INSERT ON calls "
+                 "BEGIN SELECT 1; END")
+    conn.commit()
+    conn.close()
+    report = deploy_checks.preflight(state_db=str(state), record_dir=str(records))
+    assert report["ok"] is False
+    check = next(c for c in report["checks"] if c["name"] == "state_db")
+    assert "recording_health_after_call" in check["detail"]
+
+
 def test_d04_rollback_is_documented():
     doc = Path(__file__).resolve().parents[2] / "docs" / "D04_DEPLOY.md"
     text = doc.read_text(encoding="utf-8").lower()
