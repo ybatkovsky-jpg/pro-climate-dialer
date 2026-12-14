@@ -1786,5 +1786,120 @@ class DurableProviderSelectorTests(unittest.TestCase):
             self.selector().reserve("session2", self.readiness)
 
 
+class VoiceCostTests(unittest.TestCase):
+    def test_exact_cost_and_billing_blocks(self):
+        from core.voice_cost import Rate, Usage, Tariff
+        tariff = Tariff("test-v1", {
+            "stt": Rate("ms", 15000, "0.20", True),
+            "llm": Rate("token", 1000, "0.50", False),
+            "local": Rate("ms", 60000, "0", False),
+        })
+        result = tariff.estimate([Usage("stt", "ms", 15001), Usage("llm", "token", 500),
+                                  Usage("local", "ms", 100)])
+        self.assertEqual(result["total_microrub"], 650000)
+        self.assertEqual(result["tariff_revision"], "test-v1")
+        self.assertEqual(result["cost_microrub"]["local"], 0)
+
+    def test_missing_is_not_zero(self):
+        from core.voice_cost import Rate, Usage, Tariff
+        tariff = Tariff("test-v1", {"stt": Rate("ms", 1000, "0.10", False),
+                                  "tts": Rate("char", 1000, "1", True)})
+        result = tariff.estimate([Usage("stt", "ms", 1000)])
+        self.assertIsNone(result["total_microrub"])
+        self.assertEqual(result["known_microrub"], 100000)
+        self.assertEqual(result["missing_meters"], ["tts"])
+        result = tariff.estimate([Usage("stt", "ms", 1000), Usage("tts", "char", None)])
+        self.assertIsNone(result["total_microrub"])
+
+    def test_duplicate_unknown_and_wrong_unit_rejected(self):
+        from core.voice_cost import Rate, Usage, Tariff
+        tariff = Tariff("test-v1", {"stt": Rate("ms", 1000, "0.10", False)})
+        for records in ([Usage("stt", "s", 1)], [Usage("unknown", "ms", 1)],
+                        [Usage("stt", "ms", 1), Usage("stt", "ms", 2)]):
+            with self.assertRaises(ValueError):
+                tariff.estimate(records)
+
+    def test_no_negative_float_or_boolean_usage(self):
+        from core.voice_cost import Rate
+        rate = Rate("ms", 1000, "0.10", False)
+        for count in (-1, 0.1, True):
+            with self.assertRaises(ValueError):
+                rate.estimate_microrub(count)
+
+    def test_fractional_microrub_rounded_conservatively(self):
+        from core.voice_cost import Rate
+        self.assertEqual(Rate("token", 1000, "0.000001", False).estimate_microrub(1), 1)
+
+
+class VoiceBudgetTests(unittest.TestCase):
+    def setUp(self):
+        from pathlib import Path
+        from core.voice_budget import VoiceBudget
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "budget.db"
+        self.budget = VoiceBudget(self.path)
+        self.budget.initialize()
+        self.budget.configure_period("test", 10000000)
+
+    def test_limit_and_restart(self):
+        from core.voice_budget import VoiceBudget, BudgetExceeded
+        self.budget.reserve("call1", "test", "v1", 7000000)
+        reopened = VoiceBudget(self.path)
+        with self.assertRaises(BudgetExceeded):
+            reopened.reserve("call2", "test", "v1", 4000000)
+        self.assertEqual(reopened.summary("test")["available_micro"], 3000000)
+
+    def test_settlement_is_idempotent_and_releases_unused_reserve(self):
+        self.budget.reserve("call1", "test", "v1", 7000000)
+        self.budget.settle("call1", "v1", 2000000)
+        self.budget.settle("call1", "v1", 2000000)
+        self.assertEqual(self.budget.summary("test")["settled_micro"], 2000000)
+        self.assertEqual(self.budget.summary("test")["available_micro"], 8000000)
+        with self.assertRaises(ValueError):
+            self.budget.settle("call1", "v1", 3000000)
+
+    def test_unknown_cost_or_wrong_tariff_retains_reserve(self):
+        self.budget.reserve("call1", "test", "v1", 7000000)
+        with self.assertRaises(ValueError):
+            self.budget.settle("call1", "v1", None)
+        with self.assertRaises(ValueError):
+            self.budget.settle("call1", "v2", 0)
+        self.assertEqual(self.budget.summary("test")["reserved_micro"], 7000000)
+
+    def test_overrun_is_recorded_and_blocks_new_calls(self):
+        from core.voice_budget import BudgetExceeded
+        self.budget.reserve("call1", "test", "v1", 7000000)
+        self.budget.settle("call1", "v1", 12000000)
+        self.assertEqual(self.budget.summary("test")["available_micro"], -2000000)
+        with self.assertRaises(BudgetExceeded):
+            self.budget.reserve("call2", "test", "v1", 1)
+
+    def test_duplicate_session_cannot_reserve_twice(self):
+        import sqlite3
+        self.budget.reserve("call1", "test", "v1", 1000000)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.budget.reserve("call1", "test", "v1", 1000000)
+        self.assertEqual(self.budget.summary("test")["reserved_micro"], 1000000)
+
+    def test_concurrent_budget_reservation(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from core.voice_budget import VoiceBudget, BudgetExceeded
+        def attempt(i):
+            try:
+                VoiceBudget(self.path).reserve(str(i), "test", "v1", 3000000)
+                return True
+            except BudgetExceeded:
+                return False
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            self.assertEqual(sum(pool.map(attempt, range(8))), 3)
+        self.assertEqual(self.budget.summary("test")["reserved_micro"], 9000000)
+
+    def test_unknown_period_fails_closed(self):
+        from core.voice_budget import BudgetExceeded
+        with self.assertRaises(BudgetExceeded):
+            self.budget.reserve("call1", "unknown", "v1", 100)
+
+
 if __name__ == "__main__":
     unittest.main()
