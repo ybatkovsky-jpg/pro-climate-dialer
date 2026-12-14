@@ -9,6 +9,8 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from datetime import datetime
+from decimal import Decimal
 from contextlib import AsyncExitStack
 
 from core.duplex_conversation import duplex_conversation
@@ -149,7 +151,7 @@ async def run(args):
             session = await run_one_call(
                 esl, store, args.call, args.caller_id, args.gateway, Handler,
                 timeout_s=180, profile_id="duplex_" + args.mode, revision="mod-audio-stream-1.1.0-staging",
-                budget_hold=budget_hold, prepare=prepare,
+                budget_hold=budget_hold, prepare=prepare, queue_job=args.queue_job,
             )
             print("confirmed_terminal_session=" + session)
     finally:
@@ -163,6 +165,12 @@ def main():
     action.add_argument("--status", action="store_true")
     action.add_argument("--result", metavar="SESSION_UUID", help="read redacted persisted qualification result")
     action.add_argument("--call", metavar="AUTHORIZED_TEST_PHONE")
+    action.add_argument("--queue-add", metavar="AUTHORIZED_TEST_PHONE")
+    action.add_argument("--queue-next", action="store_true", help="explicitly run one due job for selected mode")
+    action.add_argument("--queue-status", action="store_true")
+    action.add_argument("--queue-cancel", metavar="JOB_UUID")
+    parser.add_argument("--not-before", help="ISO 8601 date and time with offset")
+    parser.add_argument("--expires-at", help="ISO 8601 authorization deadline with offset")
     parser.add_argument("--state", required=True)
     add_budget_arguments(parser)
     parser.add_argument("--confirm-internal-test", action="store_true")
@@ -198,6 +206,41 @@ def main():
         result["snapshot"].pop("catalog_observation", None)
         print(json.dumps(result, ensure_ascii=False))
         return
+    args.queue_job = None
+    if args.queue_status:
+        print(json.dumps(store.queue_status(), ensure_ascii=False))
+        return
+    if args.queue_cancel:
+        store.cancel_test_call(args.queue_cancel)
+        print("cancelled")
+        return
+    if args.queue_add:
+        if not (args.confirm_internal_test and args.not_before and args.expires_at):
+            parser.error("explicit test confirmation and authorization window required")
+        try:
+            def timestamp(value):
+                dt = datetime.fromisoformat(value)
+                if dt.utcoffset() is None:
+                    raise ValueError("timezone offset required")
+                return int(dt.timestamp())
+            job = store.enqueue_test_call(args.queue_add, "duplex_" + args.mode,
+                budget_from_args(args), timestamp(args.not_before), timestamp(args.expires_at))
+        except Exception as exc:
+            print("Queue admission stopped:", type(exc).__name__)
+            raise SystemExit(2) from None
+        print(json.dumps({"job_id": job, "status": "pending"}))
+        return
+    if args.queue_next:
+        if any((args.budget_period, args.tariff_revision, args.reserve_rub)):
+            parser.error("queued budget is fixed at admission")
+        job = store.next_test_call("duplex_" + args.mode)
+        if job is None:
+            print("no eligible job")
+            return
+        args.call = job["phone"]
+        args.queue_job = job["job_id"]
+        args.budget_period, args.tariff_revision, ceiling = job["budget_hold"]
+        args.reserve_rub = format(Decimal(ceiling) / 1000000, "f")
     if not (args.confirm_internal_test and args.confirm_commercial_module and args.caller_id and args.gateway):
         parser.error("explicit internal test, licensed commercial module, caller ID and gateway required")
     if not 1 <= args.esl_port <= 65535:
