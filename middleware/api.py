@@ -273,7 +273,10 @@ async def resume_queue(request: Request):
         raise HTTPException(status_code=409, detail="Call still in progress")
     if not esl_client.is_connected:
         raise HTTPException(status_code=503, detail="FreeSWITCH unavailable")
-    call_queue.resume_after_operator_check()
+    try:
+        call_queue.resume_after_operator_check()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="Cannot safely resume outbound calls") from exc
     return call_queue.stats
 
 
