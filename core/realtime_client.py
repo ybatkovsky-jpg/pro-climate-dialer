@@ -194,6 +194,8 @@ class YandexRealtimeClient:
 
             # Send session configuration
             await self._send_config()
+            if not self._state.is_connected:
+                raise ConnectionError("session configuration failed")
 
             # Playback has its own worker, independent of the network reader.
             if self._on_audio:
@@ -337,23 +339,25 @@ class YandexRealtimeClient:
     async def _send_json(self, data: dict):
         """Send JSON message via WebSocket."""
         if not self._ws or self._ws.closed:
-            logger.warning("Cannot send: WS not connected")
-            return
+            self._state.is_connected = False
+            raise ConnectionError("websocket not connected")
         try:
-            logger.info("[WS-SEND] %s", json.dumps(data, ensure_ascii=False)[:500])
+            logger.debug("WS send type=%s", data.get("type", "unknown"))
             await self._ws.send_json(data)
         except Exception as e:
-            logger.error("Error sending JSON: %s", e)
+            logger.error("WebSocket JSON send failed: %s", type(e).__name__)
             self._state.is_connected = False
+            raise ConnectionError("websocket send failed") from e
 
     # ------------------------------------------------------------------
     # Receive loop
     # ------------------------------------------------------------------
     async def _recv_loop(self):
         """Background task: receive and process WS messages."""
-        while self._running and self._ws and not self._ws.closed:
+        ws = self._ws
+        while self._running and ws is not None and self._ws is ws and not ws.closed:
             try:
-                msg = await self._ws.receive()
+                msg = await ws.receive()
 
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     await self._handle_text_message(msg.data)
@@ -362,7 +366,7 @@ class YandexRealtimeClient:
                     await self._handle_binary_message(msg.data)
 
                 elif msg.type == aiohttp.WSMsgType.ERROR:
-                    logger.error("WS error: %s", self._ws.exception())
+                    logger.error("WebSocket transport error")
                     break
 
                 elif msg.type in (aiohttp.WSMsgType.CLOSED,
@@ -382,13 +386,15 @@ class YandexRealtimeClient:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.exception("Error in recv loop: %s", e)
-                await asyncio.sleep(0.1)
+                logger.error("WebSocket receive failed: %s", type(e).__name__)
+                break
 
-        self._state.is_connected = False
-        if self._running and self._playback is not None and self._playback.failed:
-            if self._on_error:
-                await self._on_error("audio_playback_failed")
+        if self._ws is ws:
+            self._state.is_connected = False
+            if self._running and self._on_error:
+                reason = ("audio_playback_failed" if self._playback is not None and self._playback.failed
+                          else "websocket_disconnected")
+                await self._on_error(reason)
         logger.info("Recv loop exited")
 
     async def _handle_text_message(self, raw: str):
