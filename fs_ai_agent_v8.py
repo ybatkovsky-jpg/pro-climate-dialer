@@ -37,7 +37,7 @@ Architecture:
                           FreeSWITCH → uuid_broadcast
 """
 
-import asyncio, json, os, sys, signal, logging, time, wave, struct, socket, re, base64, io
+import asyncio, json, os, sys, signal, logging, time, wave, struct, re, base64, io
 from pathlib import Path
 from dotenv import load_dotenv
 import aiohttp
@@ -45,6 +45,7 @@ import aiohttp
 # v8: Add scenario engine and humanizer to path
 sys.path.insert(0, '/opt/ai-caller')
 from core.legacy_media import PCMFrameBuffer, ResponseMailbox
+from core.legacy_esl import LegacyESLClient
 from scenarios.engine import ScenarioEngine
 from scenarios.base import Scenario, ScenarioConfig, ScenarioAction, ObjectionHandler
 from scenarios.poap import POAPScenario
@@ -124,101 +125,10 @@ RAMDISK_DIR.mkdir(parents=True, exist_ok=True)  # v8.3: /dev/shm/ai-tts
 
 
 # ============================================================
-# ESL Client (same as v6/v7, proven reliable)
+# ESL transport (nonblocking, independent command/event connections)
 # ============================================================
-class ESLClient:
-    def __init__(self, host, port, password):
-        self.host = host
-        self.port = port
-        self.password = password
-        self.sock = None
-        self._buf = b""
-        self._lock = asyncio.Lock()
-
-    async def connect(self):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.connect((self.host, self.port))
-        self.sock.settimeout(10)
-        resp = self._read_headers()
-        if "auth/request" not in resp.get("Content-Type", ""):
-            raise Exception(f"No auth request: {resp}")
-        self._send(f"auth {self.password}\n\n")
-        resp = self._read_headers()
-        if "+OK" not in resp.get("Reply-Text", ""):
-            raise Exception(f"Auth failed: {resp}")
-        log.info("[ESL] Connected and authenticated")
-
-    def _send(self, data):
-        self.sock.sendall(data.encode())
-
-    def _read_headers(self):
-        while b"\n\n" not in self._buf:
-            chunk = self.sock.recv(4096)
-            if not chunk:
-                raise ConnectionError("ESL connection closed")
-            self._buf += chunk
-        header_data, _, self._buf = self._buf.partition(b"\n\n")
-        headers = {}
-        for line in header_data.decode('utf-8', errors='replace').split("\n"):
-            if ": " in line:
-                key, val = line.split(": ", 1)
-                headers[key.strip()] = val.strip()
-        return headers
-
-    def _read_event(self, headers):
-        content_length = int(headers.get("Content-Length", 0))
-        while len(self._buf) < content_length:
-            chunk = self.sock.recv(4096)
-            if not chunk:
-                raise ConnectionError("ESL connection closed")
-            self._buf += chunk
-        body = self._buf[:content_length].decode('utf-8', errors='replace')
-        self._buf = self._buf[content_length:]
-        event = dict(headers)
-        for line in body.split("\n"):
-            if ": " in line:
-                key, val = line.split(": ", 1)
-                event[key.strip()] = val.strip()
-        return event
-
-    async def api(self, cmd):
-        async with self._lock:
-            self._send(f"api {cmd}\n\n")
-            headers = self._read_headers()
-            if "Content-Length" in headers:
-                body_len = int(headers["Content-Length"])
-                while len(self._buf) < body_len:
-                    chunk = self.sock.recv(4096)
-                    if not chunk:
-                        break
-                    self._buf += chunk
-                result = self._buf[:body_len].decode('utf-8', errors='replace')
-                self._buf = self._buf[body_len:]
-                return result.strip()
-            return headers.get("Reply-Text", "")
-
-    async def subscribe_events(self):
-        async with self._lock:
-            self._send("event plain CHANNEL_ANSWER CHANNEL_HANGUP CHANNEL_DESTROY CHANNEL_CREATE\n\n")
-            headers = self._read_headers()
-            log.info(f"[ESL] Subscribed to events")
-
-    async def read_event(self, timeout=1.0):
-        try:
-            self.sock.settimeout(timeout)
-            headers = self._read_headers()
-            if "Content-Length" in headers:
-                return self._read_event(headers)
-            return headers
-        except socket.timeout:
-            return None
-        except ConnectionError:
-            return None
-
-    def close(self):
-        if self.sock:
-            self.sock.close()
-            self.sock = None
+# The legacy agent now uses nonblocking separate command/event sockets.
+ESLClient = LegacyESLClient
 
 
 # ============================================================
@@ -1245,15 +1155,13 @@ async def run_agent():
                     handler.mark_ended()
 
         except ConnectionError:
-            log.error("[ESL] Connection lost, reconnecting in 5s...")
-            await asyncio.sleep(5)
-            try:
-                esl = ESLClient(ESL_HOST, ESL_PORT, ESL_PASSWORD)
-                await esl.connect()
-                await esl.subscribe_events()
-            except Exception as e:
-                log.error(f"[ESL] Reconnect failed: {e}")
-                await asyncio.sleep(10)
+            # A missing event may hide a still-active SIP leg. Do not resume
+            # unattended calls on a newly connected socket.
+            log.error("[ESL] Connection lost; stop agent, reconcile SIP channels before restart")
+            for handler in active_calls.values():
+                handler.mark_ended()
+            esl.close()
+            raise
         except Exception as e:
             log.error(f"[EVENT] Error: {e}")
             await asyncio.sleep(1)
