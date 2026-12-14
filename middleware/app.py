@@ -71,6 +71,7 @@ def create_app() -> FastAPI:
 
         # Initialize database
         init_db()
+        call_queue.restore_circuit()
 
         # Load default DEF codes
         def_code_repo.load_defaults()
