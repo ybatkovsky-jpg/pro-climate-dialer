@@ -157,7 +157,8 @@ async def run(args, *, observation=None):
                         observation.setdefault("cleanup_errors", []).append(type(cleanup).__name__)
                     if primary is None:
                         raise
-                    primary.add_note("Secondary staging teardown failure: " + type(cleanup).__name__)
+                    from core.pipeline_diagnostics import record_secondary_failure
+                    record_secondary_failure(primary, "staging_teardown", cleanup)
 
         async def _finish(self):
             try:

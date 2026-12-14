@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import aclosing
 from .streaming_contracts import TELEPHONY_PCM, SpokenDelta
+from .pipeline_diagnostics import record_secondary_failure
 
 
 async def stream_turn(llm, tts, sink, transcript):
@@ -45,5 +46,5 @@ async def stream_turn(llm, tts, sink, transcript):
         try:
             await asyncio.wait_for(sink.flush(), 2)
         except Exception as cleanup:
-            primary.add_note("Secondary playback flush failure: " + type(cleanup).__name__)
+            record_secondary_failure(primary, "playback_flush", cleanup)
         raise

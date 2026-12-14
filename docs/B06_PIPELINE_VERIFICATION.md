@@ -14,6 +14,32 @@ windows-smoke (21 тест) **не включал B06**. Технадзор во
 Если транспорт действительно оборвался раньше любого лимита, причина media_closed
 или media_input_overflow; не подменять её ещё не достигнутым лимитом.
 
+## Повторная проверка: выявленные регрессии
+SHA c0811f3, [CI 49242910156](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/runs/49242910156):
+Linux integration+e2e 2 failed / 156 passed; windows-b06 4 failed / 12 passed.
+Два новых теста на точный текст исключения показали, что add_note() попадает
+в отображаемое pytest сообщение. Две серии по 100 циклов на Windows выявили
+смену identity внутренней asyncio IocpProactor.accept.<locals>.accept_coro
+у работающего тестового HTTP-сервера, а не утечку задачи конвейера.
+
+Исправление: вторичные ошибки сохраняются в exception.secondary_errors
+(список структурированных записей operation/type, при наличии media_reason)
+и существующих observation.cleanup_errors; args, str и __notes__ не изменяются.
+Точные regex-проверки всех первичных причин сохранены и дополнены assert args,
+secondary_errors и отсутствия notes. Playback flush и staging teardown используют
+тот же контракт.
+
+Leak check сравнивает наборы всех живых задач, кроме фактической внутренней
+корутины Windows stdlib asyncio.windows_events с точным code.co_qualname
+IocpProactor.accept.<locals>.accept_coro. Исключения по имени Task-N, voice-*
+или по принадлежности aiohttp не допускаются. На POSIX проверяются все задачи.
+Дополнительно проверяется закрытие runner.sites и WS после каждого вызова,
+а у провайдерского fixture — runner.sites и listening socket при завершении.
+Отдельный негативный тест преднамеренно оставляет три задачи приложения,
+включая имена Task-61 и IocpProactor.accept.<locals>.accept_coro: leak check
+обязан обнаружить все три, после отмены — снова пройти. Обе серии 100 циклов
+и прежние проверки причин/PCM сохранены. B06 пока OPEN.
+
 ## Проверяемый путь
 Единственный существующий staging path:
 MediaBridge (реальный loopback WebSocket mod_audio_stream contract) →
@@ -38,7 +64,8 @@ PersistentFifoWriter в настоящий POSIX FIFO, читается поба
   фрагментов, точная суммарная длительность и отсутствие насыщения на тестовом
   сигнале. Native Qwen использует 24→8 kHz, а не 48 kHz.
 - 100 отмен активного HTTP TTS и перезапусков. Старый поток закрывается до
-  flush, приём новой реплики после ACK; leak check сравнивает наборы задач.
+  flush, приём новой реплики после ACK; leak check сравнивает наборы задач
+  с указанным выше узким исключением только для внутреннего Windows accept.
 - STT input 50 frames, media input configurable bounded frames, text queue 32
   deltas. Переполнение отклоняется явно, генерация текста ждёт потребителя.
 - VAD: 3 voiced frames (60 ms), настраиваемый threshold и pause_frames

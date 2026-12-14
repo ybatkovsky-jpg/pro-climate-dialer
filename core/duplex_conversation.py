@@ -10,6 +10,7 @@ from collections import deque
 from contextlib import aclosing
 from .streaming_contracts import TELEPHONY_PCM, SpokenDelta
 from .streaming_turn import stream_turn
+from .pipeline_diagnostics import record_secondary_failure
 
 
 class Greeting:
@@ -163,7 +164,10 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
             # instead of CancelledError. An expired deadline is still a timeout.
             if isinstance(exc, TimeoutError) or timer.expired():
                 terminate("stt_turn_timeout")
-                raise TimeoutError("stt_turn_timeout") from exc
+                failure = TimeoutError("stt_turn_timeout")
+                if not isinstance(exc, TimeoutError):
+                    record_secondary_failure(failure, "stt_deadline_teardown", exc)
+                raise failure from exc
             raise
         finally:
             # Keep an expired timer visible until the timeout reason has been
@@ -199,7 +203,10 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
                 return await media.receive()
         except Exception as exc:
             if isinstance(exc, TimeoutError) or timer.expired():
-                raise TimeoutError("media_input_timeout") from exc
+                failure = TimeoutError("media_input_timeout")
+                if not isinstance(exc, TimeoutError):
+                    record_secondary_failure(failure, "media_deadline_teardown", exc)
+                raise failure from exc
             raise
 
     task = asyncio.create_task(respond("greeting", greeting), name="voice-response")
@@ -313,6 +320,7 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
         if reason in ("utterance_limit", "stt_turn_timeout", "media_input_timeout") and (
                 not isinstance(exc, TimeoutError) or str(exc) != reason):
             primary = TimeoutError(reason)
+            record_secondary_failure(primary, "concurrent_transport_failure", exc)
             raise primary from exc
         raise
     finally:
@@ -321,6 +329,8 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
             outcomes = await asyncio.gather(reader, return_exceptions=True)
             if isinstance(outcomes[0], Exception):
                 stats["cleanup_errors"].append(getattr(outcomes[0], "media_reason", type(outcomes[0]).__name__))
+                if primary is not None:
+                    record_secondary_failure(primary, "media_reader_cleanup", outcomes[0])
         if task is not None:
             try:
                 if not task.done():
@@ -336,7 +346,7 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
                 if primary is None:
                     terminate("pipeline_cleanup_error")
                     raise
-                primary.add_note("Secondary pipeline cleanup failure: " + type(cleanup).__name__)
+                record_secondary_failure(primary, "pipeline_cleanup", cleanup)
     result = {"turns": turn_count, "frames_in": media.frames_in, "frames_out": media.frames_out,
               "termination_reason": stats["termination_reason"], "pipeline_metrics": {
                   key: stats[key] for key in ("stt_queue_peak", "stt_queue_overflows",

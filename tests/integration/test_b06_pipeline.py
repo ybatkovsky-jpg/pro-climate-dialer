@@ -41,14 +41,35 @@ async def until(predicate, timeout=5):
             await asyncio.sleep(.001)
 
 
-async def no_task_leaks(baseline):
+def is_proactor_accept(task):
+    """Only Windows asyncio's actual accept coroutine, never a task-name filter.
+
+    The deliberately running HTTP provider fixture replaces this listener
+    task on each connection. User/provider/WS tasks, including unnamed ones,
+    remain subject to the exact set-equality check.
+    """
+    if os.name != "nt":
+        return False
+    coro = task.get_coro()
+    code = getattr(coro, "cr_code", None)
+    frame = getattr(coro, "cr_frame", None)
+    return bool(code is not None and frame is not None
+                and frame.f_globals.get("__name__") == "asyncio.windows_events"
+                and code.co_qualname == "IocpProactor.accept.<locals>.accept_coro")
+
+
+def pipeline_tasks():
+    return {task for task in asyncio.all_tasks() if not is_proactor_accept(task)}
+
+
+async def no_task_leaks(baseline, *, timeout=3):
     # Let real HTTP/WS close callbacks finish, not merely hide provider tasks.
-    deadline = asyncio.get_running_loop().time() + 3
-    while asyncio.all_tasks() - baseline and asyncio.get_running_loop().time() < deadline:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while pipeline_tasks() - baseline and asyncio.get_running_loop().time() < deadline:
         await asyncio.sleep(.005)
-    leaked = asyncio.all_tasks() - baseline
+    leaked = pipeline_tasks() - baseline
     assert not leaked, [task.get_name() for task in leaked]
-    assert asyncio.all_tasks() == baseline
+    assert pipeline_tasks() == baseline
 
 
 class NativeSTT:
@@ -151,6 +172,8 @@ async def boundary():
     finally:
         server.release.set()
         await runner.cleanup()
+        assert not runner.sites
+        assert not site._server.is_serving()
 
 
 class FreeSwitchBoundary:
@@ -235,6 +258,10 @@ class FreeSwitchBoundary:
             if self.peer is not None:
                 await self.peer.close()
             await self.bridge.close()
+            # Do not let an ignored Windows accept task conceal a live
+            # per-call listener: verify the actual listening socket closed.
+            assert not self.bridge._runner.sites
+            assert self.bridge._ws.closed
         finally:
             if self.writer is not None:
                 await self.writer.close()
@@ -262,7 +289,7 @@ def expected_audio(raw):
 
 @pytest.mark.asyncio
 async def test_real_pipeline_100_sessions_to_fifo_no_drift_or_tasks(tmp_path, boundary):
-    baseline = asyncio.all_tasks()
+    baseline = pipeline_tasks()
     input_samples = output_samples = expected_samples = 0
     for _ in range(100):
         native = NativeSTT()
@@ -370,7 +397,7 @@ async def test_barge_in_flushes_old_fifo_before_new_response(tmp_path, boundary)
 
 @pytest.mark.asyncio
 async def test_cancel_active_provider_and_restart_100_cycles(tmp_path, boundary):
-    baseline = asyncio.all_tasks()
+    baseline = pipeline_tasks()
     for _ in range(100):
         boundary.reset_hold(greeting=True)
         observation = {}
@@ -652,6 +679,10 @@ async def test_explicit_turn_failure_survives_transport_loss_during_cleanup(tmp_
                     await peer.send_processed(task, observation, *([VOICE] * 10))
             with pytest.raises(TimeoutError, match="^" + reason + "$") as caught:
                 await asyncio.wait_for(task, 5)
+            assert str(caught.value) == reason
+            assert caught.value.args == (reason,)
+            assert not getattr(caught.value, "__notes__", [])
+            assert caught.value.secondary_errors
             assert observation["termination_reason"] == reason
             assert peer.bridge.closed.is_set()
             assert not boundary.llm_requests
@@ -659,8 +690,12 @@ async def test_explicit_turn_failure_survives_transport_loss_during_cleanup(tmp_
             if reason == "utterance_limit":
                 assert observation["input_frames_processed"] == 100
                 assert "ConnectionError" in observation["cleanup_errors"]
+                assert {"operation": "pipeline_cleanup", "type": "ConnectionError"} in caught.value.secondary_errors
             else:
                 assert isinstance(caught.value.__cause__, ConnectionError)
+                assert any(item["operation"] in ("stt_deadline_teardown", "concurrent_transport_failure")
+                           and item["type"] in ("ConnectionError", "MediaTransportError")
+                           for item in caught.value.secondary_errors)
         finally:
             if not task.done():
                 task.cancel()
@@ -682,6 +717,10 @@ async def test_media_input_deadline_survives_close_in_receive_finalizer(tmp_path
         with pytest.raises(TimeoutError, match="^media_input_timeout$") as caught:
             await duplex_conversation(peer.bridge, *boundary.providers(),
                                       observation=observation, input_timeout_s=.5)
+        assert str(caught.value) == "media_input_timeout"
+        assert caught.value.args == ("media_input_timeout",)
+        assert not getattr(caught.value, "__notes__", [])
+        assert {"operation": "media_deadline_teardown", "type": "ConnectionError"} in caught.value.secondary_errors
         assert observation["termination_reason"] == "media_input_timeout"
         assert isinstance(caught.value.__cause__, ConnectionError)
         assert peer.bridge.closed.is_set()
@@ -708,3 +747,52 @@ async def test_early_remote_close_is_not_invented_utterance_timeout(tmp_path, bo
             if not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_leak_check_detects_unnamed_and_named_application_tasks():
+    baseline = pipeline_tasks()
+    # These are actual suspended application tasks. A name such as Task-61
+    # (or even the internal coroutine's name) must not evade detection.
+    tasks = [
+        asyncio.create_task(asyncio.Event().wait(), name="Task-61"),
+        asyncio.create_task(asyncio.Event().wait(), name="voice-response"),
+        asyncio.create_task(asyncio.Event().wait(), name="IocpProactor.accept.<locals>.accept_coro"),
+    ]
+    try:
+        assert set(tasks) <= pipeline_tasks() - baseline
+        with pytest.raises(AssertionError) as caught:
+            await no_task_leaks(baseline, timeout=0)
+        for task in tasks:
+            assert task.get_name() in str(caught.value)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    await no_task_leaks(baseline)
+
+
+@pytest.mark.asyncio
+async def test_playback_secondary_failure_does_not_change_primary_message():
+    from core.streaming_turn import stream_turn
+    class LLM:
+        async def generate(self, transcript):
+            yield SpokenDelta("test")
+    class TTS:
+        output_format = TELEPHONY_PCM
+        async def synthesize(self, text):
+            async for _ in text:
+                yield b"a"  # invalid truncated PCM sample
+    class Sink:
+        input_format = TELEPHONY_PCM
+        async def write(self, pcm):
+            raise AssertionError("invalid PCM must not reach sink")
+        async def flush(self):
+            raise ConnectionError("media closed")
+    with pytest.raises(ValueError, match="^truncated PCM sample$") as caught:
+        await stream_turn(LLM(), TTS(), Sink(), "test")
+    assert str(caught.value) == "truncated PCM sample"
+    assert caught.value.args == ("truncated PCM sample",)
+    assert caught.value.secondary_errors == [
+        {"operation": "playback_flush", "type": "ConnectionError"}]
+    assert not getattr(caught.value, "__notes__", [])
