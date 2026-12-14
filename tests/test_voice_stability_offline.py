@@ -2001,5 +2001,113 @@ class UsageLedgerTests(unittest.TestCase):
                 event.add("input_pcm_bytes", value)
 
 
+class LegacyESLTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from core.legacy_esl import LegacyESLClient
+        self.commands = []
+        self.event_writer = None
+        self.event_ready = asyncio.Event()
+        self.command_ready = asyncio.Event()
+        self.release = asyncio.Event()
+        self.writers = set()
+        self.tasks = set()
+
+        async def handler(reader, writer):
+            task = asyncio.current_task()
+            self.tasks.add(task)
+            self.writers.add(writer)
+            async def send(data):
+                writer.write(data)
+                await writer.drain()
+            try:
+                await send(b"Content-Type: auth/request\n\n")
+                auth = await reader.readuntil(b"\n\n")
+                if auth != b"auth test\n\n":
+                    raise AssertionError("incorrect auth")
+                await send(b"Content-Type: command/reply\nReply-Text: +OK accepted\n\n")
+                while True:
+                    raw = await reader.readuntil(b"\n\n")
+                    self.commands.append(raw)
+                    if raw.startswith(b"event plain "):
+                        self.event_writer = writer
+                        await send(b"Content-Type: command/reply\nReply-Text: +OK\n\n")
+                        self.event_ready.set()
+                    elif raw.startswith(b"api "):
+                        self.command_ready.set()
+                        await self.release.wait()
+                        body = b"+OK result"
+                        await send(b"Content-Type: api/response\nContent-Length: " +
+                                   str(len(body)).encode() + b"\n\n" + body)
+            except (asyncio.IncompleteReadError, ConnectionError):
+                pass
+            finally:
+                self.tasks.discard(task)
+                self.writers.discard(writer)
+                writer.close()
+                await writer.wait_closed()
+        self.server = await asyncio.start_server(handler, "127.0.0.1", 0)
+        self.client = LegacyESLClient("127.0.0.1", self.server.sockets[0].getsockname()[1],
+                                      "test", timeout=1)
+        self.addAsyncCleanup(self.cleanup_transport)
+        await self.client.connect()
+        await self.client.subscribe_events()
+        await asyncio.wait_for(self.event_ready.wait(), 1)
+
+    async def cleanup_transport(self):
+        self.release.set()
+        self.client.close()
+        if self.client._event_task:
+            await asyncio.gather(self.client._event_task, return_exceptions=True)
+        self.server.close()
+        await self.server.wait_closed()
+        for writer in tuple(self.writers):
+            writer.close()
+        if self.tasks:
+            await asyncio.gather(*tuple(self.tasks), return_exceptions=True)
+
+    async def test_event_arrives_while_api_waits(self):
+        command = asyncio.create_task(self.client.api("uuid_exists test"))
+        try:
+            await asyncio.wait_for(self.command_ready.wait(), 1)
+            body = b"Event-Name: CHANNEL_ANSWER\nUnique-ID: test\n"
+            self.event_writer.write(b"Content-Type: text/event-plain\nContent-Length: " +
+                                    str(len(body)).encode() + b"\n\n" + body)
+            await self.event_writer.drain()
+            event = await self.client.read_event(timeout=.5)
+            self.assertEqual(event["Unique-ID"], "test")
+            self.assertFalse(command.done())
+        finally:
+            self.release.set()
+            result = await command
+        self.assertEqual(result, "+OK result")
+
+    async def test_idle_timeout_does_not_destroy_partial_message(self):
+        body = b"Event-Name: CHANNEL_HANGUP\nUnique-ID: test\n"
+        self.event_writer.write(b"Content-Type: text/event-plain\nContent-Length: " +
+                                str(len(body)).encode() + b"\n\n" + body[:10])
+        await self.event_writer.drain()
+        self.assertIsNone(await self.client.read_event(timeout=.02))
+        self.event_writer.write(body[10:])
+        await self.event_writer.drain()
+        self.assertEqual((await self.client.read_event(timeout=.5))["Event-Name"], "CHANNEL_HANGUP")
+
+    async def test_disconnect_invalidates_commands(self):
+        self.event_writer.close()
+        await self.event_writer.wait_closed()
+        with self.assertRaises(ConnectionError):
+            await self.client.read_event(timeout=.5)
+        with self.assertRaises(ConnectionError):
+            await self.client.api("uuid_exists test")
+
+    async def test_cancelled_command_is_not_reused(self):
+        command = asyncio.create_task(self.client.api("uuid_exists test"))
+        await asyncio.wait_for(self.command_ready.wait(), 1)
+        command.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await command
+        with self.assertRaises(ConnectionError):
+            await self.client.api("uuid_exists another")
+
+
 if __name__ == "__main__":
     unittest.main()
