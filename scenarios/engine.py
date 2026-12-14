@@ -268,9 +268,7 @@ class ScenarioEngine:
     # ------------------------------------------------------------------
     def load(self, name: str) -> Scenario:
         """Load a scenario by name. Raises KeyError if not found."""
-        if name not in self._scenarios:
-            logger.warning("Scenario '%s' not found, using 'cold_call'", name)
-            name = "cold_call"
+        # A misspelled scenario must not silently change the purpose of a call.
         return self._scenarios[name]
 
     def list_scenarios(self) -> list[str]:
@@ -296,6 +294,8 @@ class ScenarioEngine:
         intent_result,
         turns: int,
         push_attempts: int,
+        *,
+        scenario_name: str,
     ) -> ScenarioAction:
         """
         Evaluate an intent result and return the action to take.
@@ -308,13 +308,7 @@ class ScenarioEngine:
         Returns:
             ScenarioAction to execute
         """
-        # Find the active scenario
-        # For now, default to cold_call; in production this would be
-        # tracked per call
-        scenario_name = "cold_call"
-        scenario = self._scenarios.get(scenario_name)
-        if not scenario:
-            return ScenarioAction.CONTINUE
+        scenario = self.load(scenario_name)
 
         action = scenario.evaluate_intent(
             intent=intent_result.intent,
