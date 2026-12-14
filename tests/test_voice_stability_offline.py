@@ -882,5 +882,56 @@ class ESLHandshakeAndCapacityTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(client._command_channel_valid)
 
 
+class CallCorrelationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from core.call_correlation import CallCorrelation
+        from uuid import uuid4
+        self.registry = CallCorrelation()
+        self.session = str(uuid4())
+        self.other = str(uuid4())
+        self.answer = AsyncMock()
+        self.end = AsyncMock()
+        await self.registry.reserve(self.session, self.answer, self.end)
+
+    async def test_unrelated_events_are_ignored(self):
+        self.assertFalse(await self.registry.answer(self.other))
+        self.assertFalse(await self.registry.end(self.other, "NORMAL_CLEARING"))
+        self.answer.assert_not_awaited()
+        self.end.assert_not_awaited()
+
+    async def test_duplicate_answers_start_once(self):
+        results = await asyncio.gather(*[self.registry.answer(self.session) for _ in range(20)])
+        self.assertEqual(sum(results), 1)
+        self.answer.assert_awaited_once_with(self.session)
+
+    async def test_duplicate_hangups_finish_once(self):
+        results = await asyncio.gather(*[self.registry.end(self.session, "NORMAL_CLEARING") for _ in range(20)])
+        self.assertEqual(sum(results), 1)
+        self.end.assert_awaited_once_with("NORMAL_CLEARING")
+
+    async def test_hangup_before_answer_blocks_start(self):
+        self.assertTrue(await self.registry.end(self.session, "NO_ANSWER"))
+        self.assertFalse(await self.registry.answer(self.session))
+        self.answer.assert_not_awaited()
+
+    async def test_slot_cannot_be_overwritten(self):
+        with self.assertRaises(RuntimeError):
+            await self.registry.reserve(self.other, AsyncMock(), AsyncMock())
+        self.assertTrue(await self.registry.answer(self.session))
+
+    async def test_release_requires_matching_ended_call(self):
+        self.assertFalse(await self.registry.release(self.session))
+        await self.registry.end(self.session, "NORMAL_CLEARING")
+        self.assertFalse(await self.registry.release(self.other))
+        self.assertTrue(await self.registry.release(self.session))
+        await self.registry.reserve(self.other, AsyncMock(), AsyncMock())
+        self.assertFalse(await self.registry.answer(self.session))
+
+    async def test_invalid_uuid_rejected(self):
+        from core.call_correlation import CallCorrelation
+        with self.assertRaises(ValueError):
+            await CallCorrelation().reserve("not-a-uuid", AsyncMock(), AsyncMock())
+
+
 if __name__ == "__main__":
     unittest.main()
