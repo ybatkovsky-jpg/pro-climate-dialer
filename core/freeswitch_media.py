@@ -166,10 +166,10 @@ class MediaBridge:
                 self.closed.set()
                 raise
 
-    async def close(self):
+    async def close(self, *, terminal_confirmed=False):
         self.closed.set()
         try:
-            if self._start_attempted:
+            if self._start_attempted and not terminal_confirmed:
                 await self._command(f"uuid_audio_stream {self.uuid} stop")
         finally:
             try:
