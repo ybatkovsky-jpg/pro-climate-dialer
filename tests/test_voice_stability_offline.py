@@ -376,6 +376,19 @@ class CircuitProtectionTests(unittest.TestCase):
         self.assertEqual(queue.stats["paused_reason"], "circuit_storage_unavailable")
         self.assertIsNone(queue.get_next())
 
+    def test_missing_crm_storage_preserves_circuit_status(self):
+        from middleware.queue import CallQueue
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "missing" / "state.db"
+            queue = CallQueue()
+            with patch("middleware.database.DB_PATH", str(path)):
+                stats = queue.stats
+            self.assertFalse(stats["paused"])
+            self.assertTrue(stats["crm"]["storage_error"])
+            self.assertIsNone(stats["crm"]["failures"])
+            self.assertFalse(path.parent.exists())
+
     def test_failed_write_blocks_and_prevents_resume(self):
         from middleware.queue import CallQueue
         from unittest.mock import Mock
@@ -1860,6 +1873,16 @@ class DurableProviderSelectorTests(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError):
             self.selector().reserve("session1", self.readiness)
         self.assertFalse(self.path.exists())
+
+    def test_missing_parent_does_not_create_new_state(self):
+        import sqlite3
+        from core.provider_state_store import ProviderStateStore
+        path = self.path.parent / "missing" / "voice-state.db"
+        store = ProviderStateStore(path)
+        with self.assertRaises(sqlite3.OperationalError):
+            with store.transaction():
+                self.fail("missing state must not be opened")
+        self.assertFalse(path.parent.exists())
 
     def test_rollback_does_not_release_session(self):
         self.selector().reserve("session1", self.readiness)

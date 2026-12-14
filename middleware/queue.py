@@ -624,7 +624,8 @@ class CallQueue:
                     reasons[key]=reasons.get(key,0)+1
             return {"pending":pending,"unknown":unknown,"failures":sum(reasons.values()),
                     "reasons":reasons,"alert":bool(reasons),"storage_error":False}
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
+            # CRM storage failures must not hide independent circuit status.
             return {"pending":None,"unknown":None,"failures":None,"reasons":{},
                     "alert":True,"storage_error":True}
 

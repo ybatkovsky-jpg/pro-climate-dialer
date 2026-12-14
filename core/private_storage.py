@@ -6,6 +6,7 @@ SQLite opens it. Windows checks path type only for offline tests; no ACL claim.
 """
 import json
 import os
+import sqlite3
 import stat
 import tempfile
 from pathlib import Path
@@ -54,9 +55,15 @@ def private_fd(path, flags, *, migrate=False):
 
 
 def private_database(value, *, create=False):
-    path = private_parent(value, create=create)
-    flags = os.O_RDWR | (os.O_CREAT if create else 0)
-    os.close(private_fd(path, flags, migrate=create))
+    try:
+        path = private_parent(value, create=create)
+        flags = os.O_RDWR | (os.O_CREAT if create else 0)
+        os.close(private_fd(path, flags, migrate=create))
+    except FileNotFoundError as exc:
+        # Preserve SQLite callers' missing-state contract without creating
+        # directories or files on a non-initializing open. Permission and
+        # link violations still propagate unchanged.
+        raise sqlite3.OperationalError("private database path unavailable") from exc
     # SQLite derives its WAL/journal permissions from the database file. Check
     # existing sidecars too, before handing control to SQLite.
     for suffix in ("-wal", "-shm", "-journal"):
