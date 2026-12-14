@@ -80,3 +80,28 @@ def test_sensitive_actions_are_not_automatic():
                    TextIntent.CALLBACK, TextIntent.RESCHEDULE,
                    TextIntent.REFUSAL, TextIntent.DO_NOT_CONTACT):
         assert INTENT_ACTIONS[intent] == "escalate"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["Хочу заказать кондиционер", "Перезвоните позже", "Больше не звоните"])
+async def test_webhook_records_request_without_mutating_deal_or_sending_message(monkeypatch, text):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from middleware import api
+    deal = SimpleNamespace(id=1, status="new")
+    incoming = SimpleNamespace(phone="+79000000000", channel="telegram", text=text)
+    monkeypatch.setattr(api.whatcrm_client, "handle_webhook", Mock(return_value=incoming))
+    sender = AsyncMock(side_effect=AssertionError("unexpected outbound message"))
+    monkeypatch.setattr(api.whatcrm_client, "send_message", sender)
+    monkeypatch.setattr(api.deal_repo, "get_by_phone", Mock(return_value=deal))
+    update = Mock(side_effect=AssertionError("unconfirmed deal stage update"))
+    monkeypatch.setattr(api.deal_repo, "update", update)
+    record = Mock()
+    monkeypatch.setattr(api.message_repo, "create", record)
+    request = SimpleNamespace(json=AsyncMock(return_value={}))
+    result = await api.whatcrm_webhook(request)
+    assert result["requires_review"] is True
+    assert deal.status == "new"
+    record.assert_called_once()
+    update.assert_not_called()
+    sender.assert_not_called()
