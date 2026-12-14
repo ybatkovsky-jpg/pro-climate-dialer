@@ -10,9 +10,12 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from .streaming_contracts import SpokenDelta
+from .provider_contract import OLLAMA, http_failure, provider_boundary
 
 
 class OllamaStreamingLLM:
+    capabilities = OLLAMA
+
     def __init__(self, model, system_prompt, base_url="http://127.0.0.1:11434",
                  max_tokens=160, timeout_s=30.0, usage=None):
         url = urlsplit(base_url)
@@ -49,39 +52,40 @@ class OllamaStreamingLLM:
         }
         operation = self.usage.begin("ollama_llm") if self.usage is not None else None
         timeout = aiohttp.ClientTimeout(total=self.timeout_s, connect=3, sock_read=10)
-        async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
-            async with session.post(self.endpoint, json=payload, allow_redirects=False) as response:
-                if response.status != 200:
-                    raise ConnectionError(f"ollama_http_{response.status}")
-                async for raw in response.content:
-                    if not raw.strip():
-                        continue
-                    if len(raw) > 65536:
-                        raise ValueError("ollama_response_line_too_large")
-                    event = json.loads(raw)
-                    if not isinstance(event, dict) or event.get("error"):
-                        raise ConnectionError("ollama_provider_error")
-                    message = event.get("message", {})
-                    if not isinstance(message, dict):
-                        raise ValueError("invalid ollama message")
-                    if message.get("tool_calls"):
-                        raise ValueError("unexpected tool call in speech stream")
-                    text = message.get("content", "")
-                    if not isinstance(text, str):
-                        raise ValueError("invalid ollama content")
-                    # message.thinking is never forwarded to the speech path.
-                    done = event.get("done") is True
-                    if operation is not None:
+        with provider_boundary("ollama"):
+            async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
+                async with session.post(self.endpoint, json=payload, allow_redirects=False) as response:
+                    if response.status != 200:
+                        raise http_failure("ollama", response.status, "ollama")
+                    async for raw in response.content:
+                        if not raw.strip():
+                            continue
+                        if len(raw) > 65536:
+                            raise ValueError("ollama_response_line_too_large")
+                        event = json.loads(raw)
+                        if not isinstance(event, dict) or event.get("error"):
+                            raise ConnectionError("ollama_provider_error")
+                        message = event.get("message", {})
+                        if not isinstance(message, dict):
+                            raise ValueError("invalid ollama message")
+                        if message.get("tool_calls"):
+                            raise ValueError("unexpected tool call in speech stream")
+                        text = message.get("content", "")
+                        if not isinstance(text, str):
+                            raise ValueError("invalid ollama content")
+                        # message.thinking is never forwarded to the speech path.
+                        done = event.get("done") is True
+                        if operation is not None:
+                            if text:
+                                operation.add("output_characters", len(text))
+                            if done:
+                                for source, target in (("prompt_eval_count", "input_tokens"), ("eval_count", "output_tokens")):
+                                    value = event.get(source)
+                                    if type(value) is int and value >= 0:
+                                        operation.set(target, value)
+                                operation.finish()
                         if text:
-                            operation.add("output_characters", len(text))
+                            yield SpokenDelta(text)
                         if done:
-                            for source, target in (("prompt_eval_count", "input_tokens"), ("eval_count", "output_tokens")):
-                                value = event.get(source)
-                                if type(value) is int and value >= 0:
-                                    operation.set(target, value)
-                            operation.finish()
-                    if text:
-                        yield SpokenDelta(text)
-                    if done:
-                        return
-                raise ConnectionError("ollama_incomplete_stream")
+                            return
+                    raise ConnectionError("ollama_incomplete_stream")

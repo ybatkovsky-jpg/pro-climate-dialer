@@ -15,16 +15,21 @@ import aiohttp
 
 from .audio_playback import AudioPlayback
 from .streaming_contracts import TELEPHONY_PCM
+from .provider_contract import YANDEX, ProviderFailure, provider_boundary
+from .secret_config import require_secret
 
 
 class YandexDuplex:
     input_format = output_format = TELEPHONY_PCM
+    capabilities = YANDEX
 
     def __init__(self, folder, key, model, voice):
         if not isinstance(folder, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", folder):
             raise ValueError("explicit Yandex folder required")
-        if not isinstance(key, str) or not key or any(c in key for c in "\r\n"):
-            raise ValueError("Yandex API key required")
+        try:
+            require_secret("YC_REALTIME_API_KEY", key or "")
+        except RuntimeError:
+            raise ProviderFailure("yandex", "missing_key") from None
         if not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)?", model):
             raise ValueError("explicit model identifier required")
         if not isinstance(voice, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", voice):
@@ -34,6 +39,13 @@ class YandexDuplex:
         self._key = key
         self.model = model
         self.voice = voice
+
+    def credentials_ready(self):
+        try:
+            require_secret("YC_REALTIME_API_KEY", self._key)
+            return True
+        except RuntimeError:
+            return False
 
     def config(self):
         session = {
@@ -65,13 +77,22 @@ class YandexDuplex:
     async def event(ws):
         msg = await ws.receive()
         if msg.type != aiohttp.WSMsgType.TEXT:
-            raise ConnectionError("Yandex realtime connection closed or non-JSON event")
-        event = json.loads(msg.data)
+            raise ProviderFailure("yandex", "provider_transport_lost")
+        try:
+            event = json.loads(msg.data)
+        except (ValueError, TypeError):
+            raise ValueError('invalid Yandex event format') from None
         if not isinstance(event, dict) or not isinstance(event.get("type"), str):
             raise ValueError("invalid Yandex event")
         if event["type"] == "error":
             # Never include raw provider messages, which may contain secrets or speech.
-            raise ConnectionError("Yandex realtime error")
+            error = event.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            if not isinstance(code, str):
+                code = None
+            reason = {"rate_limit_exceeded": "quota_exhausted", "insufficient_quota": "quota_exhausted",
+                      "invalid_api_key": "authentication", "permission_denied": "authentication"}.get(code, "provider_error")
+            raise ProviderFailure("yandex", reason, message="Yandex realtime error")
         return event
 
     async def configure(self, ws):
@@ -92,11 +113,12 @@ class YandexDuplex:
     @asynccontextmanager
     async def connect(self):
         timeout = aiohttp.ClientTimeout(total=None, connect=10, sock_connect=10)
-        async with aiohttp.ClientSession(timeout=timeout, trust_env=False,
-                                         headers={"Authorization": "Api-Key " + self._key}) as http:
-            async with http.ws_connect(self.url, heartbeat=20, max_msg_size=1024*1024) as ws:
-                await self.configure(ws)
-                yield ws
+        with provider_boundary("yandex"):
+            async with aiohttp.ClientSession(timeout=timeout, trust_env=False,
+                                             headers={"Authorization": "Api-Key " + self._key}) as http:
+                async with http.ws_connect(self.url, heartbeat=20, max_msg_size=1024*1024) as ws:
+                    await self.configure(ws)
+                    yield ws
 
     async def converse(self, ws, media):
         """One session; provider VAD interrupts audio, not inbound capture."""

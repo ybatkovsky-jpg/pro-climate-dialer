@@ -7,6 +7,7 @@ survive arbitrary transport boundaries. No WAV files or full-utterance buffer.
 from contextlib import aclosing
 
 from .streaming_contracts import PCMFormat, TELEPHONY_PCM
+from .provider_contract import TELEPHONE_TTS
 
 
 class PCM24To8:
@@ -57,6 +58,7 @@ class PCM24To8:
 
 class TelephoneTTS:
     output_format = TELEPHONY_PCM
+    capabilities = TELEPHONE_TTS
 
     def __init__(self, source):
         if source.output_format != PCMFormat(sample_rate=24000):

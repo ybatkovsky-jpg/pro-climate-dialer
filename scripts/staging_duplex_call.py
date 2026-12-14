@@ -21,6 +21,7 @@ from core.provider_state_store import ProviderStateStore
 from core.telephony_contract import validate_staging_config
 from core.recording_validation import require_private_directory, prepare_recording, recording_ack
 from core.staging_budget_args import add_budget_arguments, budget_from_args
+from core.provider_contract import validate_profile, failure_reason, ProviderFailure
 
 
 async def audio_probe(media):
@@ -38,6 +39,11 @@ async def audio_probe(media):
 
 async def run(args, *, observation=None):
     budget_hold = budget_from_args(args)
+    mode = args.mode  # immutable selection for the entire call
+    if mode not in ('local', 'yandex', 'probe'):
+        raise ValueError('unknown provider profile')
+    if mode == 'yandex' and not getattr(args, 'confirm_paid_cloud', False):
+        raise ValueError('explicit paid cloud confirmation required')
     password = validate_staging_config(os.environ, caller_id=args.caller_id,
                                        gateway=args.gateway, esl_port=args.esl_port)
     if observation is not None:
@@ -54,14 +60,14 @@ async def run(args, *, observation=None):
     providers = None
     yandex = None
     yandex_ws = None
-    if args.mode == "yandex":
+    if mode == "yandex":
         from core.yandex_duplex import YandexDuplex
         yandex = YandexDuplex(
             os.environ.get("YC_REALTIME_FOLDER_ID") or os.environ.get("YC_FOLDER_ID"),
             os.environ.get("YC_REALTIME_API_KEY"),
             args.yandex_model, args.yandex_voice,
         )
-    if args.mode == "local":
+    if mode == "local":
         from tone.pipeline import StreamingCTCPipeline
         from core.tone_streaming import ToneStreamingSTT
         from core.ollama_streaming import OllamaStreamingLLM
@@ -75,7 +81,12 @@ async def run(args, *, observation=None):
             tone_dir=args.tone_dir, llm_model=args.llm_model, tts_model=args.tts_model,
             ollama_port=11434, tts_port=8091))
         if not check["prerequisites_present"]:
-            raise RuntimeError("local provider preflight failed")
+            for name in ("ollama", "tts"):
+                reason = check.get(name, {}).get("reason")
+                if reason in ("http_401", "http_403", "http_429"):
+                    from core.provider_contract import http_failure
+                    raise http_failure(name, int(reason[5:]), name)
+            raise ProviderFailure("local", "provider_preflight_failed")
         pipeline = await asyncio.to_thread(StreamingCTCPipeline.from_local, Path(args.tone_dir))
         usage = UsageLedger()
         providers = (
@@ -87,6 +98,10 @@ async def run(args, *, observation=None):
             TelephoneTTS(QwenOmniStreamingTTS(args.tts_model, args.voice, usage=usage)),
         )
 
+    validate_profile(mode, (yandex,) if yandex is not None else (providers or ()))
+    if observation is not None:
+        observation['provider_profile'] = mode
+    # Explicit mode is immutable for this invocation; no fallback or retry here.
     esl = LegacyESLClient("127.0.0.1", args.esl_port, password, timeout=35)
     class Handler:
         def __init__(self, uuid):
@@ -148,6 +163,8 @@ async def run(args, *, observation=None):
                         print(json.dumps(result, ensure_ascii=False), flush=True)
             except BaseException as exc:
                 primary = exc
+                if observation is not None:
+                    observation["provider_failure"] = failure_reason(exc)
                 raise
             finally:
                 try:
@@ -194,10 +211,15 @@ async def run(args, *, observation=None):
                 if yandex is not None:
                     # The cost hold and SIP slot exist before paid setup.
                     # Failed preparation retains them for reconciliation.
-                    yandex_ws = await stack.enter_async_context(yandex.connect())
+                    try:
+                        yandex_ws = await stack.enter_async_context(yandex.connect())
+                    except Exception as exc:
+                        if observation is not None:
+                            observation['provider_failure'] = failure_reason(exc)
+                        raise
             session = await run_one_call(
                 esl, store, args.call, args.caller_id, args.gateway, Handler,
-                timeout_s=180, profile_id="duplex_" + args.mode, revision="mod-audio-stream-1.1.0-staging",
+                timeout_s=180, profile_id="duplex_" + mode, revision="mod-audio-stream-1.1.0-staging",
                 budget_hold=budget_hold, prepare=prepare, queue_job=args.queue_job, observation=observation,
             )
             if observation is None:
@@ -309,7 +331,7 @@ def main():
     try:
         asyncio.run(run(args))
     except (Exception, KeyboardInterrupt) as exc:
-        print("Staging stopped:", type(exc).__name__, "; check durable state and SIP channel before retry")
+        print("Staging stopped:", failure_reason(exc), "; check durable state and SIP channel before retry")
         raise SystemExit(2) from None
 
 

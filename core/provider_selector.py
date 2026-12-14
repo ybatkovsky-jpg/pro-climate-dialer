@@ -29,6 +29,7 @@ class Readiness:
     tts_ready: bool = False
     media_ready: bool = False
     budget_ready: bool = False
+    failure_reason: str | None = None
 
 
 class NoReadyProfile(RuntimeError):
@@ -82,6 +83,10 @@ class ProviderSelector:
                     continue
                 if not 0 <= now - item.checked_at <= self.max_age_s:
                     continue
+                # A confirmed quota/auth rejection is not mere lack of readiness.
+                if item.failure_reason in ('quota_exhausted', 'authentication', 'missing_key'):
+                    from .provider_contract import ProviderFailure
+                    raise ProviderFailure(profile.profile_id, item.failure_reason)
                 if not all(flag is True for flag in (
                     item.stt_ready, item.llm_ready, item.tts_ready,
                     item.media_ready, item.budget_ready,

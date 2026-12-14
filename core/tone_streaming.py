@@ -7,10 +7,12 @@ One instance owns one pipeline and permits one recognition session at a time.
 import asyncio
 
 from .streaming_contracts import TELEPHONY_PCM, Recognition
+from .provider_contract import TONE
 
 
 class ToneStreamingSTT:
     input_format = TELEPHONY_PCM
+    capabilities = TONE
     chunk_bytes = 4800  # 2400 PCM16 samples / 300 ms
 
     def __init__(self, pipeline, inference_timeout_s=5.0, usage=None):

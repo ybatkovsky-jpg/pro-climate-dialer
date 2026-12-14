@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from .streaming_contracts import PCMFormat
+from .provider_contract import QWEN, http_failure, provider_boundary
 
 
 async def phrases(text, max_chars=180):
@@ -42,6 +43,7 @@ async def phrases(text, max_chars=180):
 
 class QwenOmniStreamingTTS:
     output_format = PCMFormat(sample_rate=24000)
+    capabilities = QWEN
 
     def __init__(self, model, voice, base_url="http://127.0.0.1:8091",
                  timeout_s=30.0, api_key=None, usage=None):
@@ -61,48 +63,49 @@ class QwenOmniStreamingTTS:
 
     async def synthesize(self, text):
         timeout = aiohttp.ClientTimeout(total=self.timeout_s, connect=3, sock_read=10)
-        async with aiohttp.ClientSession(timeout=timeout, trust_env=False,
-                                         headers=self.headers) as session:
-            async for phrase in phrases(text):
-                operation = self.usage.begin("qwen_tts") if self.usage is not None else None
-                if operation is not None:
-                    operation.set("submitted_characters", len(phrase))
-                payload = {
-                    "model": self.model,
-                    "voice": self.voice,
-                    "input": phrase,
-                    "language": "Russian",
-                    "stream": True,
-                    "stream_format": "audio",
-                    "response_format": "pcm",
-                }
-                async with session.post(self.endpoint, json=payload,
-                                        allow_redirects=False) as response:
-                    if response.status != 200:
-                        raise ConnectionError(f"tts_http_{response.status}")
-                    media_type = response.headers.get("Content-Type", "").split(";")[0].lower()
-                    if media_type not in ("audio/pcm", "audio/raw", "audio/l16", "application/octet-stream"):
-                        raise ValueError("unexpected TTS response format")
-                    # L16 is network-order by convention, not the PCM16 LE
-                    # contract. Reject rather than reinterpret it.
-                    if media_type == "audio/l16":
-                        raise ValueError("unsupported TTS byte order")
-                    tail = b""
-                    received = 0
-                    async for chunk in response.content.iter_chunked(4096):
-                        received += len(chunk)
-                        if operation is not None:
-                            operation.add("received_pcm_bytes", len(chunk))
-                        if received > 24000 * 2 * 120:
-                            raise ValueError("TTS phrase exceeds audio limit")
-                        data = tail + chunk
-                        even = len(data) - len(data) % 2
-                        tail = data[even:]
-                        if even:
-                            yield data[:even]
-                    if tail or not received:
-                        raise ValueError("invalid or empty TTS PCM stream")
+        with provider_boundary("qwen"):
+            async with aiohttp.ClientSession(timeout=timeout, trust_env=False,
+                                             headers=self.headers) as session:
+                async for phrase in phrases(text):
+                    operation = self.usage.begin("qwen_tts") if self.usage is not None else None
                     if operation is not None:
-                        operation.set("received_audio_samples", received // 2)
-                        operation.set("sample_rate_hz", 24000)
-                        operation.finish()
+                        operation.set("submitted_characters", len(phrase))
+                    payload = {
+                        "model": self.model,
+                        "voice": self.voice,
+                        "input": phrase,
+                        "language": "Russian",
+                        "stream": True,
+                        "stream_format": "audio",
+                        "response_format": "pcm",
+                    }
+                    async with session.post(self.endpoint, json=payload,
+                                            allow_redirects=False) as response:
+                        if response.status != 200:
+                            raise http_failure("qwen", response.status, "tts")
+                        media_type = response.headers.get("Content-Type", "").split(";")[0].lower()
+                        if media_type not in ("audio/pcm", "audio/raw", "audio/l16", "application/octet-stream"):
+                            raise ValueError("unexpected TTS response format")
+                        # L16 is network-order by convention, not the PCM16 LE
+                        # contract. Reject rather than reinterpret it.
+                        if media_type == "audio/l16":
+                            raise ValueError("unsupported TTS byte order")
+                        tail = b""
+                        received = 0
+                        async for chunk in response.content.iter_chunked(4096):
+                            received += len(chunk)
+                            if operation is not None:
+                                operation.add("received_pcm_bytes", len(chunk))
+                            if received > 24000 * 2 * 120:
+                                raise ValueError("TTS phrase exceeds audio limit")
+                            data = tail + chunk
+                            even = len(data) - len(data) % 2
+                            tail = data[even:]
+                            if even:
+                                yield data[:even]
+                        if tail or not received:
+                            raise ValueError("invalid or empty TTS PCM stream")
+                        if operation is not None:
+                            operation.set("received_audio_samples", received // 2)
+                            operation.set("sample_rate_hz", 24000)
+                            operation.finish()
