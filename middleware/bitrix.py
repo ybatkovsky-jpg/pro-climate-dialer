@@ -17,6 +17,8 @@ Configuration:
 
 import asyncio
 import logging
+import json
+import re
 import os
 import time
 from dataclasses import dataclass
@@ -115,6 +117,40 @@ class Bitrix24Client:
         except Exception:
             logger.exception("B24 API call failed: %s", method)
             return None
+
+    async def staging_call(self, expected_domain, method, params):
+        """Strict path for explicit staging delivery; reuse existing OAuth storage.
+
+        Never refresh or retry a mutation here. An expired token must be
+        refreshed by the existing authorized application before delivery.
+        """
+        allowed = {"crm.deal.get", "crm.deal.contact.items.get", "crm.contact.get",
+                   "crm.timeline.comment.add", "crm.timeline.comment.get"}
+        if method not in allowed:
+            raise ValueError("unsupported staging CRM method")
+        if not isinstance(expected_domain, str) or not re.fullmatch(
+                r"[a-z0-9][a-z0-9-]*\.bitrix24\.(?:ru|com|de|eu|kz|by)", expected_domain):
+            raise ValueError("explicit Bitrix24 cloud portal required")
+        tokens = b24_token_manager.load_tokens()
+        if (not tokens or not tokens.access_token or tokens.is_expired
+                or tokens.domain != expected_domain):
+            raise RuntimeError("staging CRM authorization unavailable")
+        timeout = aiohttp.ClientTimeout(total=5, connect=2)
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as http:
+            async with http.post(f"https://{expected_domain}/rest/{method}",
+                                 json={**params, "auth": tokens.access_token},
+                                 allow_redirects=False) as response:
+                if response.status != 200 or response.content_type != "application/json":
+                    raise RuntimeError("CRM response not confirmed")
+                data = bytearray()
+                async for chunk in response.content.iter_chunked(8192):
+                    data.extend(chunk)
+                    if len(data) > 262144:
+                        raise RuntimeError("CRM response too large")
+                result = json.loads(data)
+                if not isinstance(result, dict) or "error" in result or "result" not in result:
+                    raise RuntimeError("CRM operation not confirmed")
+                return result["result"]
 
     # ------------------------------------------------------------------
     # CRM Deal operations
