@@ -76,3 +76,33 @@ def terminal_outcome(cause, answered):
     if cause == "NORMAL_CLEARING" and answered:
         return "completed"
     return "technical_failure"
+
+
+class OriginateRejected(ConnectionError):
+    """Explicit, known terminal SIP rejection; not an ambiguous transport loss."""
+    def __init__(self, cause):
+        super().__init__(cause)
+        self.cause = cause
+        self.outcome = terminal_outcome(cause, False)
+
+
+def parse_middleware_originate(response, expected_uuid):
+    if isinstance(response, str):
+        parts = response.strip().split()
+        if len(parts) == 2 and parts[0] == "-ERR":
+            if terminal_outcome(parts[1], False) in ("busy", "no_answer", "rejected"):
+                raise OriginateRejected(parts[1])
+    return parse_originate(response, expected_uuid)
+
+
+def middleware_originate_command(session_uuid, phone, caller_id, gateway, variables):
+    command = originate_command(session_uuid, phone, caller_id, gateway)
+    variables = {} if variables is None else variables
+    if not isinstance(variables, dict) or set(variables) - {"AI_Call", "AI_Scenario"}:
+        raise ValueError("unsupported originate variables")
+    if variables.get("AI_Call", "1") != "1":
+        raise ValueError("AI_Call must be 1")
+    scenario = variables.get("AI_Scenario", "cold_call")
+    if not isinstance(scenario, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scenario):
+        raise ValueError("invalid scenario")
+    return command.replace(",AI_Call=1,", f",AI_Call=1,AI_Scenario={scenario},", 1)

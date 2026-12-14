@@ -25,6 +25,8 @@ import re
 import stat
 import time
 from typing import Optional, Callable, Awaitable
+from uuid import uuid4
+from .telephony_contract import middleware_originate_command, parse_middleware_originate
 
 logger = logging.getLogger(__name__)
 
@@ -509,68 +511,20 @@ class ESLClient:
         caller_id: Optional[str] = None,
         context: str = "public",
         variables: Optional[dict] = None,
+        *,
+        session_uuid: Optional[str] = None,
     ) -> Optional[str]:
-        """
-        Originate a call through Telphin SIP trunk.
-
-        Uses synchronous `api` (not `bgapi`) like v7, with &park().
-        Returns the session UUID on success, None on failure.
-        Respects MAX_CONCURRENT_CALLS semaphore.
-        """
+        """Only an exact +OK for the preassigned UUID acknowledges originate."""
+        if context != "public":
+            raise ValueError("unsupported originate context")
+        expected = session_uuid or str(uuid4())
+        cmd = middleware_originate_command(
+            expected, destination, caller_id or CALLER_ID, SIP_PROFILE, variables)
         if not self.is_connected:
-            logger.error("Cannot originate: ESL not connected")
             return None
-
         async with self._semaphore:
-            cid = caller_id or CALLER_ID
-
-            # Build originate command — v7 style with &park()
-            var_str = (
-                f"origination_caller_id_number={cid},"
-                f"origination_caller_id_name={CALLER_ID_NAME},"
-                f"return_ring_ready=true"
-            )
-
-            if variables:
-                extra = ",".join(f"{k}={v}" for k, v in variables.items())
-                var_str += f",{extra}"
-
-            cmd = (
-                f"originate "
-                f"{{{var_str}}}"
-                f"sofia/gateway/{SIP_PROFILE}/{destination} "
-                f"&park()"
-            )
-
-            logger.info("Originating call to %s (CID: %s)", destination, cid)
-
-            # Use api (synchronous) — v7 pattern
             result = await self._send_api(cmd)
-
-            if result:
-                result_text = result.body.strip()
-                logger.info("Originate result: %s", result_text[:200])
-
-                if "+OK" in result_text:
-                    # Extract UUID from response: +OK <uuid>
-                    match = re.search(
-                        r'[\w]{8}-[\w]{4}-[\w]{4}-[\w]{4}-[\w]{12}',
-                        result_text
-                    )
-                    if match:
-                        session_uuid = match.group(0)
-                        logger.info("Call originated, UUID=%s", session_uuid)
-                        return session_uuid
-                    else:
-                        logger.warning("Originate OK but no UUID found in: %s",
-                                       result_text[:100])
-                        return result_text.replace("+OK", "").strip()
-                else:
-                    logger.error("Originate failed: %s", result_text[:200])
-                    return None
-            else:
-                logger.error("Originate: no response from ESL")
-                return None
+            return parse_middleware_originate(result.body if result else None, expected)
 
     # ------------------------------------------------------------------
     # FIFO pipe management

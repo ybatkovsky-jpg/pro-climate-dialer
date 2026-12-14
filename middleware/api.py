@@ -113,7 +113,8 @@ async def start_call(req: StartCallRequest, request: Request):
     check_api_key(request)
     require_verified_media_route()
 
-    from core.esl_client import esl_client
+    from core.esl_client import esl_client, CALLER_ID
+    from core.telephony_contract import OriginateRejected, number
     from core.call_handler import CallHandler, CallConfig, set_active_handler, get_active_handler
 
     if call_queue.paused:
@@ -122,6 +123,14 @@ async def start_call(req: StartCallRequest, request: Request):
     active = get_active_handler()
     if active is not None:
         raise HTTPException(status_code=409, detail="Call already in progress")
+
+    try:
+        number(req.phone, "destination")
+        import re
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", req.scenario):
+            raise ValueError("invalid scenario")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
 
     # Create or find deal
     deal = None
@@ -209,14 +218,20 @@ async def start_call(req: StartCallRequest, request: Request):
     try:
         job_id = await esl_client.originate(
             destination=req.phone,
-            caller_id="74212929876",
+            caller_id=CALLER_ID,
             variables={"AI_Call": "1", "AI_Scenario": req.scenario},
+            session_uuid=handler.call_id,
         )
+    except OriginateRejected as exc:
+        handler.metrics.outcome = exc.outcome
+        handler.metrics.hangup_cause = exc.cause
+        await handler._cleanup()
+        raise HTTPException(status_code=409, detail=exc.outcome) from None
     except Exception:
         logger.exception("Originate failed")
         job_id = None
 
-    if not job_id:
+    if job_id != handler.call_id:
         from core.call_handler import CallState
         handler.metrics.outcome = "technical_failure"
         handler.metrics.hangup_cause = "originate_failed"

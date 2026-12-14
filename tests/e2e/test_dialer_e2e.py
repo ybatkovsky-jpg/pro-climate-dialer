@@ -24,7 +24,9 @@ def harness(monkeypatch, isolated_repos, crm_transport):
     monkeypatch.setattr(api, "bitrix_client", crm_transport.client)
     monkeypatch.setattr(auth, "API_KEY", "offline-test-key")
     monkeypatch.setattr(call_module, "_active_handler", None)
-    originate = AsyncMock(return_value="offline-job")
+    async def acknowledged(**kwargs):
+        return kwargs["session_uuid"]
+    originate = AsyncMock(side_effect=acknowledged)
     monkeypatch.setattr(esl_client, "originate", originate)
     return queue, originate
 
@@ -44,14 +46,16 @@ async def start_simulated_call(api_client, harness, repos, monkeypatch, *, phone
                                     json={"phone": phone, "scenario": "cold_call", "deal_id": deal_id})
     assert response.status_code == 200
     assert response.json()["status"] == "calling"
-    assert response.json()["job_id"] == "offline-job"
+    assert response.json()["job_id"] == response.json()["call_id"]
     handler = call_module.get_active_handler()
     assert handler is not None
     assert response.json()["call_id"] == handler.call_id
     assert handler.metrics.phone == phone
     assert handler.metrics.deal_id == deal_id
-    originate.assert_awaited_once_with(destination=phone, caller_id="74212929876",
-                                      variables={"AI_Call": "1", "AI_Scenario": "cold_call"})
+    from core.esl_client import CALLER_ID
+    originate.assert_awaited_once_with(destination=phone, caller_id=CALLER_ID,
+                                      variables={"AI_Call": "1", "AI_Scenario": "cold_call"},
+                                      session_uuid=handler.call_id)
     handler.metrics.started_at = time.time()
     handler.metrics.answered_at = handler.metrics.started_at
     await handler._set_state(CallState.ACTIVE)
@@ -176,6 +180,7 @@ class TestCompleteFailedFlow:
         item = QueueItem(phone=phone, deal_id=deal_id)
         queue.add(item)
         assert queue.get_next() is item
+        originate.side_effect = None
         originate.return_value = None
         monkeypatch.setattr(api, "require_verified_media_route", lambda: None)
         response = await api_client.post("/api/call/start", headers={"X-API-Key": "offline-test-key"},
@@ -268,3 +273,38 @@ def test_recording_alert_does_not_pause_or_change_circuit(caplog):
     reason = queue.stats["paused_reason"]
     queue.record_recording_failure()
     assert queue.stats["paused_reason"] == reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply,outcome,status", [
+    ("-ERR USER_BUSY", "busy", 409),
+    ("-ERR NO_ANSWER", "no_answer", 409),
+    ("-ERR CALL_REJECTED", "rejected", 409),
+    ("-ERR +OK", "technical_failure", 503),
+    ("+OK", "technical_failure", 503),
+    ("+OK 00000000-0000-0000-0000-000000000001", "technical_failure", 503),
+])
+async def test_real_esl_originate_contract_at_api(
+    isolated_repos, api_client, harness, crm_transport, monkeypatch, reply, outcome, status,
+):
+    from core.esl_client import ESLClient, ESLMessage
+    client = ESLClient()
+    client._connected = True
+    client._authenticated = True
+    client._running = True
+    msg = ESLMessage()
+    msg.body = reply
+    send = AsyncMock(return_value=msg)
+    monkeypatch.setattr(client, "_send_api", send)
+    monkeypatch.setattr(esl_client, "originate", client.originate)
+    monkeypatch.setattr(api, "require_verified_media_route", lambda: None)
+    phone = "79000000011"
+    response = await api_client.post("/api/call/start", headers={"X-API-Key": "offline-test-key"},
+                                     json={"phone": phone})
+    assert response.status_code == status
+    send.assert_awaited_once()
+    record, = isolated_repos.calls.get_by_phone(phone)
+    assert record.outcome == outcome
+    assert record.answered_at == 0
+    assert "origination_uuid=" + record.call_id in send.call_args.args[0]
+    assert call_module.get_active_handler() is None
