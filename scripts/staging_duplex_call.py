@@ -109,7 +109,11 @@ async def run(args):
                         dialogue = None
                         if args.scenario == "qualification":
                             from core.sales_dialogue import QualificationDialogue
-                            dialogue = QualificationDialogue()
+                            async def persist(snapshot):
+                                await asyncio.to_thread(store.save_sales_snapshot,
+                                                        self.uuid, args.call, snapshot)
+                            dialogue = QualificationDialogue(persist=persist)
+                            await dialogue.save()
                         result = await duplex_conversation(self.media, *providers, dialogue=dialogue)
                         result["usage"] = usage.snapshot()
                     print(json.dumps(result, ensure_ascii=False), flush=True)
@@ -148,6 +152,7 @@ def main():
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--init-state", action="store_true")
     action.add_argument("--status", action="store_true")
+    action.add_argument("--result", metavar="SESSION_UUID", help="read redacted persisted qualification result")
     action.add_argument("--call", metavar="AUTHORIZED_TEST_PHONE")
     parser.add_argument("--state", required=True)
     parser.add_argument("--confirm-internal-test", action="store_true")
@@ -173,6 +178,13 @@ def main():
     if args.status:
         with store.transaction() as state:
             print("reserved_session=" + (state.active[0] if state.active else "none"))
+        return
+    if args.result:
+        result = store.sales_result(args.result)
+        if result is None:
+            parser.error("result not found")
+        result["snapshot"].pop("answers", None)
+        print(json.dumps(result, ensure_ascii=False))
         return
     if not (args.confirm_internal_test and args.confirm_commercial_module and args.caller_id and args.gateway):
         parser.error("explicit internal test, licensed commercial module, caller ID and gateway required")
