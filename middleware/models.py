@@ -225,6 +225,17 @@ CREATE TABLE IF NOT EXISTS crm_outbox (
 );
 CREATE INDEX IF NOT EXISTS idx_crm_outbox_state ON crm_outbox(state,id);
 
+CREATE TABLE IF NOT EXISTS crm_recordings (
+    session_uuid TEXT PRIMARY KEY REFERENCES calls(call_id),
+    storage_id TEXT NOT NULL, portal TEXT NOT NULL,
+    local_deal_id INTEGER NOT NULL REFERENCES deals(id),
+    bitrix_deal_id TEXT NOT NULL, phone TEXT NOT NULL,
+    name TEXT NOT NULL, size INTEGER NOT NULL CHECK(size>0),
+    sha256 TEXT NOT NULL, file_id TEXT, comment_id TEXT,
+    phase TEXT NOT NULL CHECK(phase IN ('upload','attach')),
+    status TEXT NOT NULL CHECK(status IN ('pending','sending','confirmed','unknown')),
+    reason TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     deal_id INTEGER,

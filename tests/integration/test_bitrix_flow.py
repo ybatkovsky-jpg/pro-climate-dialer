@@ -194,23 +194,17 @@ class TestRecordingUpload:
 
     @pytest.mark.asyncio
     async def test_upload_recording_with_file(self, crm_transport, tmp_path):
-        """Legacy method only adds a reference comment, NOT a Disk upload."""
-        wav = tmp_path / "recording.wav"
-        wav.write_bytes(b"RIFF" + b"\x00" * 100)
-        assert await crm_transport.client.upload_recording("42", str(wav)) is True
-        assert_rest_call(crm_transport, "crm.timeline.comment.add", {"fields": {
-            "ENTITY_ID": "42", "ENTITY_TYPE": "deal",
-            "COMMENT": "🎙 Запись звонка: recording.wav (файл не загружен в Bitrix24 Disk)",
-        }})
-        assert "disk.storage.uploadfile" not in repr(crm_transport.session.post.call_args)
+        wav=tmp_path/"recording.wav"
+        wav.write_bytes(b"RIFF"+b"\x00"*100)
+        assert await crm_transport.client.upload_recording("42",str(wav)) is False
+        crm_transport.session.post.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_recording_reference_failure_is_not_success(self, crm_transport, tmp_path):
-        wav = tmp_path / "recording.wav"
-        wav.write_bytes(b"RIFF" + b"\x00" * 100)
-        crm_transport.response.json.return_value = {"result": False}
-        assert await crm_transport.client.upload_recording("42", str(wav)) is False
-        assert crm_transport.session.post.call_count == 1
+        wav=tmp_path/"recording.wav"
+        wav.write_bytes(b"RIFF"+b"\x00"*100)
+        assert await crm_transport.client.upload_recording("42",str(wav)) is False
+        crm_transport.session.post.assert_not_called()
 
 
 @pytest.mark.asyncio

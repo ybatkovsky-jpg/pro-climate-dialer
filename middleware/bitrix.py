@@ -126,7 +126,8 @@ class Bitrix24Client:
 
     async def outbox_call(self, expected_domain, method, params):
         allowed = {"crm.deal.get","crm.deal.contact.items.get","crm.contact.get",
-                   "crm.timeline.comment.add","crm.timeline.comment.get","crm.deal.update"}
+                   "crm.timeline.comment.add","crm.timeline.comment.get","crm.deal.update",
+                   "disk.storage.uploadfile","disk.file.get"}
         if method not in allowed:
             raise ValueError("unsupported outbox method")
         if not isinstance(expected_domain,str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*\.bitrix24\.(?:ru|com|de|eu|kz|by)",expected_domain):
@@ -139,7 +140,8 @@ class Bitrix24Client:
                 json={**params,"auth":tokens.access_token},allow_redirects=False,
                 timeout=aiohttp.ClientTimeout(total=5,connect=2)) as response:
             if response.status!=200:
-                raise RuntimeError("CRM response not confirmed")
+                from core.provider_contract import http_failure
+                raise http_failure("bitrix",response.status,"bitrix")
             data=await response.json()
             if not isinstance(data,dict) or "error" in data or "result" not in data:
                 raise RuntimeError("CRM operation not confirmed")
@@ -347,29 +349,53 @@ class Bitrix24Client:
     # ------------------------------------------------------------------
     # Disk operations (for call recordings)
     # ------------------------------------------------------------------
-    async def upload_recording(self, deal_id: str, file_path: str,
-                               file_name: Optional[str] = None) -> bool:
-        """
-        INCOMPLETE: legacy recording-reference helper, not a Disk upload.
+    @staticmethod
+    def validate_upload(portal,target):
+        from urllib.parse import urlsplit
+        url=target["uploadUrl"]
+        field=target["field"]
+        parts=urlsplit(url)
+        if (parts.scheme!="https" or parts.hostname!=portal or parts.username or parts.password
+                or parts.port not in (None,443) or parts.fragment
+                or not re.fullmatch(r"[A-Za-z0-9_]{1,64}",field)):
+            raise ValueError("unsafe upload target")
+        return url,field
 
-        True only confirms the reference comment. No file is transferred,
-        no file_id exists, and sync_call_result does not invoke this helper.
-        """
-        if not os.path.exists(file_path):
-            logger.error("Recording file not found: %s", file_path)
-            return False
+    async def recording_upload(self,portal,url,field,name,data):
+        self.validate_upload(portal,{"uploadUrl":url,"field":field})
+        await self._ensure_session()
+        form=aiohttp.FormData()
+        form.add_field(field,data,filename=name,content_type="audio/wav")
+        async with self._session.post(url,data=form,allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=60,connect=5)) as response:
+            if response.status!=200:
+                from core.provider_contract import http_failure
+                raise http_failure("bitrix",response.status,"bitrix")
+            result=await response.json()
+            if "error" in result or not isinstance(result.get("result"),dict):
+                raise ValueError("upload not confirmed")
+            return result["result"]
 
-        # For MVP, we add a comment with a link
-        # Full Disk upload requires multi-step API:
-        # 1. disk.storage.uploadfile
-        # 2. Upload file to returned URL
-        name = file_name or os.path.basename(file_path)
-        comment = f"🎙 Запись звонка: {name} (файл не загружен в Bitrix24 Disk)"
-        if not await self.add_deal_comment(deal_id, comment):
-            return False
-        logger.info("Recording reference added to B24 deal %s (Disk upload incomplete)", deal_id)
-        return True
+    async def recording_download(self,portal,url,size):
+        self.validate_upload(portal,{"uploadUrl":url,"field":"file"})
+        await self._ensure_session()
+        async with self._session.get(url,allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=60,connect=5)) as response:
+            if response.status!=200:
+                from core.provider_contract import http_failure
+                raise http_failure("bitrix",response.status,"bitrix")
+            data=bytearray()
+            async for chunk in response.content.iter_chunked(65536):
+                data.extend(chunk)
+                if len(data)>size:
+                    raise ValueError("download size mismatch")
+            if len(data)!=size:
+                raise ValueError("download size mismatch")
+            return bytes(data)
+
+    async def upload_recording(self, deal_id, file_path, file_name=None):
+        """Legacy path-only API disabled; use authenticated session delivery."""
+        return False
 
 
-# Singleton
 bitrix_client = Bitrix24Client()

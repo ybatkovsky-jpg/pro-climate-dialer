@@ -78,6 +78,8 @@ def create_app() -> FastAPI:
         init_db()
         from . import crm_outbox
         crm_outbox.recover_interrupted()
+        from . import crm_recording
+        crm_recording.recover()
         call_queue.restore_circuit()
 
         # Load default DEF codes

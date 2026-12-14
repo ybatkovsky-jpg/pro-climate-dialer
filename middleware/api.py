@@ -321,6 +321,34 @@ async def crm_outbox_reconcile(session_uuid: str, req: CRMReconcileRequest, requ
         raise HTTPException(status_code=409, detail="CRM reconciliation not confirmed") from None
 
 
+class RecordingDeliveryRequest(BaseModel):
+    storage_id: str
+
+
+class RecordingReconcileRequest(BaseModel):
+    remote_id: str
+
+
+@router.post("/api/crm/recordings/{session_uuid}/dispatch")
+async def recording_dispatch(session_uuid: str, req: RecordingDeliveryRequest, request: Request):
+    check_api_key(request)
+    from . import crm_recording
+    try:
+        return await crm_recording.dispatch(bitrix_client, session_uuid, req.storage_id)
+    except (ValueError, RuntimeError, OSError):
+        raise HTTPException(status_code=409, detail="recording delivery unavailable") from None
+
+
+@router.post("/api/crm/recordings/{session_uuid}/reconcile")
+async def recording_reconcile(session_uuid: str, req: RecordingReconcileRequest, request: Request):
+    check_api_key(request)
+    from . import crm_recording
+    try:
+        return await crm_recording.reconcile(bitrix_client, session_uuid, req.remote_id)
+    except (ValueError, RuntimeError, OSError):
+        raise HTTPException(status_code=409, detail="recording reconciliation unconfirmed") from None
+
+
 @router.post("/api/call/stop")
 async def stop_call(request: Request):
     """Stop the current call."""
