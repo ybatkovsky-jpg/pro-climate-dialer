@@ -139,6 +139,26 @@ SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS contact_opt_out (
     phone TEXT PRIMARY KEY, session_uuid TEXT NOT NULL, requested_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS outbound_queue_jobs (
+    job_id TEXT PRIMARY KEY, phone TEXT NOT NULL, phone_key TEXT NOT NULL,
+    deal_id INTEGER, scenario TEXT NOT NULL, priority INTEGER NOT NULL,
+    attempt INTEGER NOT NULL CHECK(attempt>=0), next_allowed_at REAL NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending','scheduled','in_progress',
+        'completed','failed','interrupted','cancelled')),
+    contact_name TEXT, reason TEXT NOT NULL DEFAULT '', session_uuid TEXT UNIQUE,
+    added_at REAL NOT NULL, updated_at REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS outbound_queue_open_phone
+    ON outbound_queue_jobs(phone_key) WHERE status IN ('pending','scheduled','in_progress');
+CREATE UNIQUE INDEX IF NOT EXISTS outbound_queue_single_claim
+    ON outbound_queue_jobs(status) WHERE status='in_progress';
+CREATE TABLE IF NOT EXISTS outbound_phone_attempts (
+    phone_key TEXT PRIMARY KEY, attempts INTEGER NOT NULL CHECK(attempts>=0)
+);
+CREATE TABLE IF NOT EXISTS outbound_queue_runtime (
+    id INTEGER PRIMARY KEY CHECK(id=1), last_call_at REAL NOT NULL
+);
+INSERT OR IGNORE INTO outbound_queue_runtime VALUES(1,0);
 CREATE TABLE IF NOT EXISTS outbound_session (
     slot INTEGER PRIMARY KEY CHECK(slot=1),
     session_uuid TEXT NOT NULL UNIQUE,

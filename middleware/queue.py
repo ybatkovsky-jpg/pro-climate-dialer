@@ -13,6 +13,9 @@ import asyncio
 import logging
 import os
 import time
+import sqlite3
+from contextlib import closing, contextmanager
+from uuid import uuid4
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
@@ -35,7 +38,10 @@ CALLING_TZ = os.getenv("CALLING_TZ", "Asia/Vladivostok")
 
 # Retry policy
 MAX_RETRY_ATTEMPTS = int(os.getenv("MAX_RETRY_ATTEMPTS", "3"))
-RETRY_INTERVALS = [3600, 86400, 604800]  # 1h, 24h, 7d
+
+class QueueRejected(RuntimeError):
+    """Explicit admission refusal; no automatic retry."""
+
 
 
 class QueueItemStatus(Enum):
@@ -43,7 +49,9 @@ class QueueItemStatus(Enum):
     IN_PROGRESS = "in_progress"
     COMPLETED = "completed"
     FAILED = "failed"
-    SCHEDULED = "scheduled"  # Callback scheduled for later
+    SCHEDULED = "scheduled"
+    INTERRUPTED = "interrupted"
+    CANCELLED = "cancelled"
 
 
 @dataclass
@@ -59,6 +67,9 @@ class QueueItem:
     contact_name: Optional[str] = None
     deal_data: Optional[dict] = None
     added_at: float = field(default_factory=time.time)
+    job_id: str = field(default_factory=lambda: str(uuid4()))
+    next_allowed_at: float = 0.0
+    reason: str = ""
 
 
 class CallQueue:
@@ -86,12 +97,95 @@ class CallQueue:
         self._recording_failure_threshold = 3
         self._recording_storage_error = False
         self._circuit_store = circuit_store
+        self._last_rejection = None
+        self._attempt_counts = {}
         if circuit_store is not None:
             self._paused_reason = "circuit_not_initialized"
 
     @property
     def paused(self) -> bool:
         return self._paused_reason is not None
+
+    @property
+    def durable(self):
+        return self._circuit_store is not None
+
+    @contextmanager
+    def _db(self):
+        with closing(sqlite3.connect(self._circuit_store.path, timeout=5)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    def _reject(self, reason):
+        self._last_rejection = reason
+        raise QueueRejected(reason)
+
+    @staticmethod
+    def _key(phone):
+        from .contact_consent import normalized
+        return normalized(phone)
+
+    @staticmethod
+    def _attempts(db, key):
+        row = db.execute("SELECT attempts FROM outbound_phone_attempts WHERE phone_key=?", (key,)).fetchone()
+        return row[0] if row else 0
+
+    def _insert(self, item, confirm_retry):
+        from .contact_consent import assert_allowed
+        key, now = self._key(item.phone), time.time()
+        with self._db() as db:
+            assert_allowed(item.phone, db)
+            count = self._attempts(db, key)
+            if count >= MAX_RETRY_ATTEMPTS:
+                self._reject("phone_attempt_limit_reached")
+            if count and not confirm_retry:
+                self._reject("explicit_retry_confirmation_required")
+            if db.execute("SELECT 1 FROM outbound_queue_jobs WHERE phone_key=? AND status IN ('pending','scheduled','in_progress')", (key,)).fetchone():
+                self._reject("phone_already_queued")
+            item.attempt = count
+            item.next_allowed_at = max(now, item.scheduled_at or 0, item.next_allowed_at)
+            db.execute("""INSERT INTO outbound_queue_jobs(job_id,phone,phone_key,deal_id,scenario,priority,
+                attempt,next_allowed_at,status,contact_name,added_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (item.job_id,item.phone,key,item.deal_id,item.scenario,item.priority,count,
+                 item.next_allowed_at,item.status.value,item.contact_name,item.added_at,now))
+
+    def _claim(self, item, now):
+        from .contact_consent import assert_allowed
+        key = self._key(item.phone)
+        with self._db() as db:
+            assert_allowed(item.phone, db)
+            if db.execute("SELECT 1 FROM outbound_session").fetchone():
+                self._reject("unresolved_outbound_session")
+            if db.execute("SELECT 1 FROM outbound_queue_jobs WHERE status='in_progress'").fetchone():
+                self._reject("concurrent_call_limit_reached")
+            last = db.execute("SELECT last_call_at FROM outbound_queue_runtime WHERE id=1").fetchone()[0]
+            if now-last < CALL_INTERVAL_S:
+                self._reject("call_interval_not_elapsed")
+            count = self._attempts(db,key)
+            if count >= MAX_RETRY_ATTEMPTS:
+                self._reject("phone_attempt_limit_reached")
+            changed = db.execute("""UPDATE outbound_queue_jobs SET status='in_progress',attempt=?,updated_at=?
+                WHERE job_id=? AND status IN ('pending','scheduled') AND next_allowed_at<=?""",
+                (count+1,now,item.job_id,now)).rowcount
+            if changed != 1:
+                self._reject("job_not_available")
+            db.execute("INSERT INTO outbound_phone_attempts VALUES(?,?) ON CONFLICT(phone_key) DO UPDATE SET attempts=excluded.attempts", (key,count+1))
+            db.execute("UPDATE outbound_queue_runtime SET last_call_at=? WHERE id=1", (now,))
+        item.attempt = count+1
+
+    def _finish(self, item, status, reason, *, expected):
+        now = time.time()
+        if self.durable:
+            with self._db() as db:
+                changed = db.execute("UPDATE outbound_queue_jobs SET status=?,reason=?,updated_at=? WHERE job_id=? AND status=?",
+                    (status.value,reason,now,item.job_id,expected.value)).rowcount
+                if changed != 1:
+                    self._reject("job_state_conflict")
+                if expected == QueueItemStatus.IN_PROGRESS:
+                    db.execute("UPDATE outbound_queue_runtime SET last_call_at=? WHERE id=1", (now,))
+        item.status, item.reason = status, reason
 
     def restore_circuit(self):
         if self._circuit_store is None:
@@ -178,10 +272,19 @@ class CallQueue:
     # ------------------------------------------------------------------
     # Queue management
     # ------------------------------------------------------------------
-    def add(self, item: QueueItem):
+    def add(self, item: QueueItem, *, confirm_retry=False):
         """Add an item to the queue."""
         from .contact_consent import assert_allowed
         assert_allowed(item.phone)
+        if self.durable:
+            self._insert(item, confirm_retry)
+        else:
+            count = self._attempt_counts.get(self._key(item.phone), 0)
+            if count >= MAX_RETRY_ATTEMPTS:
+                self._reject("phone_attempt_limit_reached")
+            if count and not confirm_retry:
+                self._reject("explicit_retry_confirmation_required")
+            item.attempt = count
         # Check if phone is already in queue
         for existing in self._queue:
             if existing.phone == item.phone:
@@ -206,6 +309,7 @@ class CallQueue:
         """Remove an item from the queue by phone number."""
         for i, item in enumerate(self._queue):
             if item.phone == phone:
+                self._finish(item, QueueItemStatus.CANCELLED, "operator_cancelled", expected=item.status)
                 self._queue.remove(item)
                 return True
         return False
@@ -245,6 +349,8 @@ class CallQueue:
             try:
                 assert_allowed(item.phone)
             except ContactSuppressed:
+                self._finish(item, QueueItemStatus.CANCELLED, "contact_suppressed", expected=item.status)
+                self._last_rejection = "contact_suppressed"
                 self._queue.remove(item)
                 continue
             if item.status != QueueItemStatus.PENDING:
@@ -256,12 +362,24 @@ class CallQueue:
 
             # Check max attempts
             if item.attempt >= MAX_RETRY_ATTEMPTS:
-                item.status = QueueItemStatus.FAILED
+                self._finish(item, QueueItemStatus.FAILED, "phone_attempt_limit_reached", expected=item.status)
+                self._queue.remove(item)
                 continue
 
             # Found an eligible item
+            if self.durable:
+                try:
+                    self._claim(item, now)
+                except QueueRejected:
+                    return None
+                except ContactSuppressed:
+                    self._finish(item, QueueItemStatus.CANCELLED, "contact_suppressed", expected=item.status)
+                    self._queue.remove(item)
+                    continue
+            else:
+                item.attempt += 1
+                self._attempt_counts[self._key(item.phone)] = item.attempt
             item.status = QueueItemStatus.IN_PROGRESS
-            item.attempt += 1
             self._current_item = item
             self._queue.remove(item)
             return item
@@ -271,7 +389,7 @@ class CallQueue:
     def mark_completed(self, phone: str, outcome: str):
         """Mark a call as completed."""
         if self._current_item and self._current_item.phone == phone:
-            self._current_item.status = QueueItemStatus.COMPLETED
+            self._finish(self._current_item, QueueItemStatus.COMPLETED, outcome, expected=QueueItemStatus.IN_PROGRESS)
             self._completed_count += 1
             self._last_call_at = time.time()
 
@@ -290,40 +408,13 @@ class CallQueue:
 
             self._current_item = None
 
-    def mark_failed(self, phone: str, reason: str = "", *, retry: bool = True):
-        """Mark a call as failed."""
+    def mark_failed(self, phone: str, reason: str = "", *, retry: bool = False):
+        """Terminal failure, even if a legacy caller requests retry=True."""
         if self._current_item and self._current_item.phone == phone:
-            item = self._current_item
+            self._finish(self._current_item, QueueItemStatus.FAILED, reason,
+                         expected=QueueItemStatus.IN_PROGRESS)
             self._failed_count += 1
             self._last_call_at = time.time()
-
-            # Re-queue with retry if attempts remain
-            from .contact_consent import assert_allowed, ContactSuppressed
-            if retry:
-                try:
-                    assert_allowed(phone)
-                except ContactSuppressed:
-                    retry = False
-            if retry and item.attempt < MAX_RETRY_ATTEMPTS:
-                retry_item = QueueItem(
-                    phone=item.phone,
-                    deal_id=item.deal_id,
-                    scenario=item.scenario,
-                    priority=max(item.priority - 1, 0),  # Lower priority on retry
-                    attempt=item.attempt,
-                    scheduled_at=time.time() + RETRY_INTERVALS[max(0, min(item.attempt - 1, len(RETRY_INTERVALS) - 1))],
-                    status=QueueItemStatus.PENDING,
-                    contact_name=item.contact_name,
-                    deal_data=item.deal_data,
-                )
-                self._queue.append(retry_item)
-                logger.info("Re-queued %s for retry (attempt %d, next at %s)",
-                            phone, item.attempt,
-                            time.strftime("%H:%M", time.localtime(retry_item.scheduled_at)))
-            else:
-                item.status = QueueItemStatus.FAILED
-                logger.info("Call marked failed without retry: reason=%s", reason)
-
             self._current_item = None
 
     # ------------------------------------------------------------------
@@ -331,7 +422,7 @@ class CallQueue:
     # ------------------------------------------------------------------
     def schedule_callback(self, phone: str, callback_at: float,
                           deal_id: Optional[int] = None,
-                          scenario: str = "follow_up"):
+                          scenario: str = "follow_up", *, confirm_retry=False):
         """Schedule a callback for a specific time."""
         from .contact_consent import assert_allowed
         assert_allowed(phone)
@@ -343,8 +434,7 @@ class CallQueue:
             scheduled_at=callback_at,
             status=QueueItemStatus.SCHEDULED,
         )
-        self._queue.append(item)
-        self._sort_queue()
+        self.add(item, confirm_retry=confirm_retry)
         logger.info("Scheduled callback for %s at %s",
                      phone, time.strftime("%Y-%m-%d %H:%M", time.localtime(callback_at)))
 
@@ -359,11 +449,12 @@ class CallQueue:
             try:
                 assert_allowed(item.phone)
             except ContactSuppressed:
+                self._finish(item, QueueItemStatus.CANCELLED, "contact_suppressed", expected=item.status)
                 continue
             if (item.status == QueueItemStatus.SCHEDULED
                     and item.scheduled_at
                     and item.scheduled_at <= now):
-                item.status = QueueItemStatus.PENDING
+                self._finish(item, QueueItemStatus.PENDING, "", expected=QueueItemStatus.SCHEDULED)
                 item.scheduled_at = None
                 due_items.append(item)
             remaining.append(item)
@@ -401,6 +492,7 @@ class CallQueue:
         scheduled = sum(1 for i in self._queue if i.status == QueueItemStatus.SCHEDULED)
         return {
             "queue_size": len(self._queue),
+            "last_rejection": self._last_rejection,
             "paused": self.paused,
             "paused_reason": self._paused_reason,
             "consecutive_technical_failures": self._technical_failures,
@@ -416,38 +508,28 @@ class CallQueue:
         }
 
     def load_from_db(self):
-        """Load pending deals from database into the queue."""
-        # Load deals that need calling
-        from .contact_consent import assert_allowed, ContactSuppressed
-        deals = deal_repo.get_by_status(DealStatus.NEW.value)
-        for deal in deals:
-            try:
-                assert_allowed(deal.phone)
-            except ContactSuppressed:
-                continue
-            self.add(QueueItem(
-                phone=deal.phone,
-                deal_id=deal.id,
-                scenario=deal.scenario,
-                priority=3,
-                contact_name=deal.contact_name,
-            ))
-
-        # Load due callbacks
-        callbacks = deal_repo.get_due_callbacks()
-        for deal in callbacks:
-            try:
-                assert_allowed(deal.phone)
-            except ContactSuppressed:
-                continue
-            self.schedule_callback(
-                phone=deal.phone,
-                callback_at=deal.callback_at,
-                deal_id=deal.id,
-                scenario="follow_up",
-            )
-
-        logger.info("Loaded %d deals + %d callbacks from DB", len(deals), len(callbacks))
+        """Exclusive startup only. Never infer jobs from deal status."""
+        if not self.durable:
+            return
+        with self._db() as db:
+            now = time.time()
+            interrupted = db.execute("""UPDATE outbound_queue_jobs SET status='interrupted',
+                reason='restart_during_call',updated_at=? WHERE status='in_progress'""", (now,)).rowcount
+            if interrupted:
+                db.execute("UPDATE outbound_queue_runtime SET last_call_at=? WHERE id=1", (now,))
+            db.execute("""UPDATE outbound_queue_jobs SET status='cancelled',reason='contact_suppressed',updated_at=?
+                WHERE status IN ('pending','scheduled') AND phone_key IN (SELECT phone FROM contact_opt_out)""", (now,))
+            self._last_call_at = db.execute("SELECT last_call_at FROM outbound_queue_runtime WHERE id=1").fetchone()[0]
+            self._queue = deque(QueueItem(phone=r['phone'],deal_id=r['deal_id'],scenario=r['scenario'],
+                priority=r['priority'],attempt=r['attempt'],scheduled_at=r['next_allowed_at'],
+                status=QueueItemStatus(r['status']),contact_name=r['contact_name'],added_at=r['added_at'],
+                job_id=r['job_id'],next_allowed_at=r['next_allowed_at'],reason=r['reason'])
+                for r in db.execute("SELECT * FROM outbound_queue_jobs WHERE status IN ('pending','scheduled')"))
+            counts = dict(db.execute("SELECT status,count(*) FROM outbound_queue_jobs GROUP BY status"))
+            self._completed_count = counts.get('completed',0)
+            self._failed_count = counts.get('failed',0)+counts.get('interrupted',0)
+            self._current_item = None
+        self._sort_queue()
 
 
 # Singleton
