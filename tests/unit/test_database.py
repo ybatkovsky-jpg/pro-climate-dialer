@@ -1,305 +1,137 @@
-"""
-Unit tests for Database.
-
-Tests cover:
-- Table creation
-- Enqueue/dequeue
-- Call history
-- Callbacks
-- Metrics
-- Deal caching
-"""
-
-import os
+"""Actual repository CRUD, integrity and scheduling regressions on private SQLite."""
+import sqlite3
+import time
 import pytest
-import pytest_asyncio
-import asyncio
-from datetime import datetime, timezone, timedelta
-
-from middleware.database import Database
-from middleware.models import (
-    CallResult,
-    CallStatus,
-    CallbackRequest,
-    DealData,
-)
-
-
-# ══════════════════════════════════════════════════════════════════════
-#  Fixtures
-# ══════════════════════════════════════════════════════════════════════
-
-@pytest_asyncio.fixture
-async def db(tmp_path):
-    """Create a temporary database for testing."""
-    db_path = str(tmp_path / "test_dialer.db")
-    database = Database(db_path=db_path)
-    await database.initialize()
-    yield database
-    await database.close()
+import middleware.database as database
+from middleware.models import CallRecord, Deal, DealStatus, MessageRecord, init_db
 
 
 @pytest.fixture
-def sample_deal():
-    return DealData(
-        deal_id="123",
-        title="Test Deal",
-        stage="NEW",
-        contact_phone="79001234567",
-        contact_name="Иван Иванов",
-        assigned_by="1",
-        custom_fields={"UF_CRM_TEST": "value"},
-    )
+def repos(tmp_path, monkeypatch):
+    path = str(tmp_path / "test.sqlite")
+    init_db(path)
+    monkeypatch.setattr(database, "DB_PATH", path)
+    return database.CallRepository(), database.DealRepository(), database.MessageRepository(), path
 
 
-@pytest.fixture
-def sample_callback():
-    return CallbackRequest(
-        phone="79001234567",
-        preferred_time=datetime.now(timezone.utc) + timedelta(hours=1),
-        scenario="follow_up",
-        deal_id="123",
-    )
+def test_initialization_and_reinitialization_preserve_data(repos):
+    calls, deals, messages, path = repos
+    identifier = deals.create(Deal(phone="79000000000", bitrix_deal_id="42"))
+    init_db(path)
+    assert deals.get_by_id(identifier).bitrix_deal_id == "42"
+    with database.get_connection() as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert {"calls", "deals", "messages", "def_codes"} <= tables
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
 
 
-# ══════════════════════════════════════════════════════════════════════
-#  Test: table creation
-# ══════════════════════════════════════════════════════════════════════
-
-class TestTableCreation:
-    """Tests for database initialization and table creation."""
-
-    @pytest.mark.asyncio
-    async def test_initialize_creates_tables(self, db):
-        """Database should be initialized with all required tables."""
-        assert db._initialized is True
-        assert db._db is not None
-
-    @pytest.mark.asyncio
-    async def test_double_initialize_is_safe(self, db):
-        """Calling initialize() twice should not raise."""
-        await db.initialize()
-        assert db._initialized is True
-
-    @pytest.mark.asyncio
-    async def test_db_file_exists(self, tmp_path):
-        """Database file should exist after initialization."""
-        db_path = str(tmp_path / "test_exists.db")
-        database = Database(db_path=db_path)
-        await database.initialize()
-        assert os.path.exists(db_path)
-        await database.close()
+def test_deal_roundtrip_and_updates(repos):
+    _, deals, _, _ = repos
+    identifier = deals.create(Deal(bitrix_deal_id="42", phone="79000000000", contact_name="Тест"))
+    deal = deals.get_by_bitrix_id("42")
+    assert deal.id == identifier
+    assert deal.contact_name == "Тест"
+    deal.notes = "Уточнить площадь"
+    deal.status = DealStatus.IN_PROGRESS.value
+    deals.update(deal)
+    assert deals.get_by_phone(deal.phone).notes == deal.notes
+    assert deals.get_by_status("in_progress")[0].id == identifier
+    assert deals.get_by_id(999) is None
+    assert deals.get_by_bitrix_id("missing") is None
 
 
-# ══════════════════════════════════════════════════════════════════════
-#  Test: enqueue/dequeue
-# ══════════════════════════════════════════════════════════════════════
-
-class TestEnqueueDequeue:
-    """Tests for call queue operations."""
-
-    @pytest.mark.asyncio
-    async def test_enqueue_returns_call_id(self, db):
-        call_id = await db.enqueue_call("79001234567", scenario="cold_call")
-        assert call_id is not None
-        assert isinstance(call_id, str)
-
-    @pytest.mark.asyncio
-    async def test_dequeue_returns_call(self, db):
-        call_id = await db.enqueue_call("79001234567", scenario="cold_call")
-        call = await db.dequeue_call()
-        assert call is not None
-        assert call.phone == "79001234567"
-        assert call.scenario_name == "cold_call"
-
-    @pytest.mark.asyncio
-    async def test_dequeue_empty_returns_none(self, db):
-        call = await db.dequeue_call()
-        assert call is None
-
-    @pytest.mark.asyncio
-    async def test_priority_ordering(self, db):
-        """Lower priority number = higher priority = dequeued first."""
-        await db.enqueue_call("79001111111", priority=5)
-        await db.enqueue_call("79002222222", priority=1)
-        await db.enqueue_call("79003333333", priority=3)
-
-        call = await db.dequeue_call()
-        assert call.phone == "79002222222"  # priority 1
-
-    @pytest.mark.asyncio
-    async def test_update_call_status(self, db):
-        call_id = await db.enqueue_call("79001234567")
-        updated = await db.update_call_status(call_id, "ringing")
-        assert updated is True
-
-        call = await db.get_call(call_id)
-        assert call["status"] == "ringing"
-
-    @pytest.mark.asyncio
-    async def test_get_queue_size(self, db):
-        await db.enqueue_call("79001111111")
-        await db.enqueue_call("79002222222")
-        assert await db.get_queue_size() == 2
-
-    @pytest.mark.asyncio
-    async def test_remove_from_queue(self, db):
-        call_id = await db.enqueue_call("79001234567")
-        removed = await db.remove_from_queue(call_id)
-        assert removed is True
-        assert await db.get_queue_size() == 0
+def test_call_roundtrip_and_status_update(repos):
+    calls, deals, _, _ = repos
+    deal = deals.create(Deal(phone="79000000000"))
+    record = CallRecord(call_id="call-1", phone="79000000000", deal_id=deal, scenario="follow_up")
+    record.intents = ["question", "refusal"]
+    identifier = calls.create(record)
+    assert calls.get_pending()[0].id == identifier
+    assert calls.get_by_call_id("call-1").intents == record.intents
+    record.status = "completed"
+    record.outcome = "refusal"
+    record.duration_s = 42.5
+    record.ttfa_ms = 900
+    record.turns = 3
+    calls.update(record)
+    saved = calls.get_by_call_id("call-1")
+    assert (saved.status, saved.outcome, saved.duration_s, saved.ttfa_ms, saved.turns) == (
+        "completed", "refusal", 42.5, 900, 3)
+    assert calls.get_pending() == []
+    assert calls.get_by_call_id("unknown") is None
 
 
-# ══════════════════════════════════════════════════════════════════════
-#  Test: call history
-# ══════════════════════════════════════════════════════════════════════
-
-class TestCallHistory:
-    """Tests for call history saving and retrieval."""
-
-    @pytest.mark.asyncio
-    async def test_save_call_result(self, db):
-        result = CallResult(
-            call_id="test-call-1",
-            phone="79001234567",
-            scenario="cold_call",
-            status=CallStatus.COMPLETED,
-            duration_sec=120,
-            intents=["согласен", "подтвердил"],
-            result_state="appointment",
-            deal_id="123",
-        )
-        saved = await db.save_call_result(result)
-        assert saved is True
-
-    @pytest.mark.asyncio
-    async def test_get_call_history(self, db):
-        result = CallResult(
-            call_id="test-call-2",
-            phone="79001234567",
-            scenario="cold_call",
-            status=CallStatus.COMPLETED,
-            duration_sec=60,
-            intents=["отказ"],
-            result_state="refusal",
-        )
-        await db.save_call_result(result)
-
-        history = await db.get_call_history("79001234567")
-        assert len(history) >= 1
-        assert history[0]["phone"] == "79001234567"
-
-    @pytest.mark.asyncio
-    async def test_call_history_limit(self, db):
-        for i in range(5):
-            result = CallResult(
-                call_id=f"test-call-limit-{i}",
-                phone="79009999999",
-                scenario="cold_call",
-                status=CallStatus.COMPLETED,
-                duration_sec=30,
-            )
-            await db.save_call_result(result)
-
-        history = await db.get_call_history("79009999999", limit=3)
-        assert len(history) == 3
+def test_duplicate_call_uuid_is_rejected_without_overwrite(repos):
+    calls, _, _, _ = repos
+    calls.create(CallRecord(call_id="unique", phone="79000000000"))
+    with pytest.raises(sqlite3.IntegrityError):
+        calls.create(CallRecord(call_id="unique", phone="79000000001"))
+    assert calls.get_by_call_id("unique").phone == "79000000000"
 
 
-# ══════════════════════════════════════════════════════════════════════
-#  Test: callbacks
-# ══════════════════════════════════════════════════════════════════════
-
-class TestCallbacks:
-    """Tests for callback operations."""
-
-    @pytest.mark.asyncio
-    async def test_add_callback(self, db, sample_callback):
-        callback_id = await db.add_callback(sample_callback)
-        assert callback_id is not None
-        assert isinstance(callback_id, int)
-
-    @pytest.mark.asyncio
-    async def test_get_pending_callbacks_future(self, db):
-        """Callbacks with future preferred_time should not be returned."""
-        callback = CallbackRequest(
-            phone="79001234567",
-            preferred_time=datetime.now(timezone.utc) + timedelta(hours=24),
-            scenario="follow_up",
-        )
-        await db.add_callback(callback)
-        pending = await db.get_pending_callbacks()
-        # Future callback should not be returned
-        assert len(pending) == 0
-
-    @pytest.mark.asyncio
-    async def test_get_pending_callbacks_past(self, db):
-        """Callbacks with past preferred_time should be returned."""
-        callback = CallbackRequest(
-            phone="79001234567",
-            preferred_time=datetime.now(timezone.utc) - timedelta(hours=1),
-            scenario="follow_up",
-        )
-        await db.add_callback(callback)
-        pending = await db.get_pending_callbacks()
-        assert len(pending) >= 1
+def test_invalid_foreign_keys_rollback(repos):
+    calls, _, messages, _ = repos
+    with pytest.raises(sqlite3.IntegrityError):
+        calls.create(CallRecord(call_id="orphan", deal_id=999))
+    with pytest.raises(sqlite3.IntegrityError):
+        messages.create(MessageRecord(deal_id=999, text="orphan"))
+    assert calls.get_by_call_id("orphan") is None
 
 
-# ══════════════════════════════════════════════════════════════════════
-#  Test: deal cache
-# ══════════════════════════════════════════════════════════════════════
-
-class TestDealCache:
-    """Tests for deal caching operations."""
-
-    @pytest.mark.asyncio
-    async def test_save_and_get_deal(self, db, sample_deal):
-        saved = await db.save_deal(sample_deal)
-        assert saved is True
-
-        deal = await db.get_deal("123")
-        assert deal is not None
-        assert deal.deal_id == "123"
-        assert deal.title == "Test Deal"
-        assert deal.contact_phone == "79001234567"
-
-    @pytest.mark.asyncio
-    async def test_get_nonexistent_deal(self, db):
-        deal = await db.get_deal("nonexistent")
-        assert deal is None
-
-    @pytest.mark.asyncio
-    async def test_find_deal_by_phone(self, db, sample_deal):
-        await db.save_deal(sample_deal)
-        deal = await db.find_deal_by_phone("79001234567")
-        assert deal is not None
-        assert deal.deal_id == "123"
+def test_history_ties_are_deterministic(repos):
+    calls, deals, messages, _ = repos
+    phone = "79000000000"
+    first = deals.create(Deal(phone=phone))
+    second = deals.create(Deal(phone=phone))
+    for n in range(5):
+        calls.create(CallRecord(call_id=f"call-{n}", phone=phone, deal_id=first))
+        messages.create(MessageRecord(deal_id=first, text=str(n)))
+    # Force same timestamp, as the schema stores default time in seconds.
+    with database.get_connection() as conn:
+        for table in ("calls", "deals", "messages"):
+            conn.execute(f"UPDATE {table} SET created_at=100")
+        conn.commit()
+    assert deals.get_by_phone(phone).id == second
+    assert [r.call_id for r in calls.get_by_phone(phone, 3)] == ["call-4", "call-3", "call-2"]
+    assert [r.call_id for r in calls.get_pending(2)] == ["call-0", "call-1"]
+    assert [m.text for m in messages.get_by_deal(first, 2)] == ["4", "3"]
 
 
-# ══════════════════════════════════════════════════════════════════════
-#  Test: metrics
-# ══════════════════════════════════════════════════════════════════════
+def test_callbacks_respect_status_and_explicit_cutoff(repos):
+    _, deals, _, _ = repos
+    scheduled = DealStatus.CALLBACK_SCHEDULED.value
+    first = deals.create(Deal(status=scheduled, callback_at=10))
+    second = deals.create(Deal(status=scheduled, callback_at=10))
+    deals.create(Deal(status=scheduled, callback_at=20))
+    deals.create(Deal(status=scheduled))
+    deals.create(Deal(status="new", callback_at=5))
+    assert deals.get_due_callbacks(now=0) == []
+    assert [d.id for d in deals.get_due_callbacks(now=10)] == [first, second]
+    assert len(deals.get_due_callbacks(now=20)) == 3
 
-class TestMetrics:
-    """Tests for daily metrics computation."""
 
-    @pytest.mark.asyncio
-    async def test_daily_metrics_empty(self, db):
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        metrics = await db.get_daily_metrics(today)
-        assert metrics.total_calls == 0
+def test_metrics_empty_and_nonempty(repos):
+    calls, _, _, _ = repos
+    assert calls.get_stats() == {"total_calls": 0, "outcomes": {}, "avg_duration_s": 0, "avg_ttfa_ms": 0}
+    calls.create(CallRecord(call_id="a", outcome="refusal", duration_s=20, ttfa_ms=800))
+    calls.create(CallRecord(call_id="b", outcome="refusal", duration_s=40, ttfa_ms=1000))
+    calls.create(CallRecord(call_id="c", outcome="error"))
+    result = calls.get_stats()
+    assert result == {"total_calls": 3, "outcomes": {"refusal": 2, "error": 1},
+                      "avg_duration_s": 30, "avg_ttfa_ms": 900}
+    assert calls.get_stats(since=time.time()+3600)["total_calls"] == 0
 
-    @pytest.mark.asyncio
-    async def test_daily_metrics_with_calls(self, db):
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        result = CallResult(
-            call_id="metrics-test-1",
-            phone="79001234567",
-            scenario="cold_call",
-            status=CallStatus.COMPLETED,
-            duration_sec=60,
-            result_state="appointment",
-        )
-        await db.save_call_result(result)
 
-        metrics = await db.get_daily_metrics(today)
-        assert metrics.total_calls >= 1
+def test_messages_are_linked_only_to_requested_deal(repos):
+    _, deals, messages, _ = repos
+    first = deals.create(Deal(phone="79000000000"))
+    second = deals.create(Deal(phone="79000000001"))
+    mid = messages.create(MessageRecord(deal_id=first, direction="inbound",
+        channel="telegram", phone="79000000000", text="Нужен кондиционер"))
+    messages.create(MessageRecord(deal_id=second, text="other"))
+    result = messages.get_by_deal(first)
+    assert len(result) == 1
+    assert result[0].id == mid
+    assert result[0].text == "Нужен кондиционер"
+    assert result[0].direction == "inbound"
