@@ -5,6 +5,7 @@ Keep the Ollama server on loopback; a remote deployment needs an authenticated
 private transport. Local endpoint does not itself prove local model execution.
 """
 import json
+from .conversation_context import ConversationWindow, clean_text
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -17,7 +18,7 @@ class OllamaStreamingLLM:
     capabilities = OLLAMA
 
     def __init__(self, model, system_prompt, base_url="http://127.0.0.1:11434",
-                 max_tokens=160, timeout_s=30.0, usage=None):
+                 max_tokens=160, timeout_s=30.0, usage=None, history=None, safe_speech=False):
         url = urlsplit(base_url)
         if (url.scheme != "http" or url.hostname not in ("127.0.0.1", "::1", "localhost")
                 or url.username or url.password or url.path not in ("", "/")
@@ -35,16 +36,25 @@ class OllamaStreamingLLM:
         self.max_tokens = max_tokens
         self.timeout_s = timeout_s
         self.usage = usage
+        self.history = history if history is not None else ConversationWindow()
+        self.last_generation_reason = None
+        self.safe_speech = safe_speech
 
     async def generate(self, transcript):
         if not isinstance(transcript, str) or not transcript.strip() or len(transcript) > 4000:
             raise ValueError("invalid transcript")
+        transcript = clean_text(transcript)
+        self.last_generation_reason = None
+        if not transcript:
+            self.last_generation_reason = "empty_input"
+            yield SpokenDelta("Уточните, пожалуйста, ваш вопрос.")
+            return
+        parts = []
+        chars = events = 0
+        pending = ""
         payload = {
             "model": self.model,
-            "messages": [
-                {"role": "system", "content": self.system_prompt},
-                {"role": "user", "content": transcript},
-            ],
+            "messages": self.history.messages(self.system_prompt, transcript),
             "stream": True,
             "think": False,
             "options": {"num_predict": self.max_tokens},
@@ -58,6 +68,11 @@ class OllamaStreamingLLM:
                     if response.status != 200:
                         raise http_failure("ollama", response.status, "ollama")
                     async for raw in response.content:
+                        events += 1
+                        if events > 512:
+                            self.last_generation_reason = 'generation_limit'
+                            yield SpokenDelta(' Не могу продолжить ответ. Требуется уточнение.')
+                            return
                         if not raw.strip():
                             continue
                         if len(raw) > 65536:
@@ -84,8 +99,39 @@ class OllamaStreamingLLM:
                                     if type(value) is int and value >= 0:
                                         operation.set(target, value)
                                 operation.finish()
-                        if text:
-                            yield SpokenDelta(text)
+                        # Hold incomplete bracket tokens across NDJSON deltas.
+                        pending += text
+                        if not done and (pending.rfind("[") > pending.rfind("]") or pending.rfind("<") > pending.rfind(">")):
+                            cut = max(pending.rfind("[") if pending.rfind("[") > pending.rfind("]") else -1,
+                                      pending.rfind("<") if pending.rfind("<") > pending.rfind(">") else -1)
+                            ready, pending = pending[:cut], pending[cut:]
+                        else:
+                            ready, pending = pending, ""
+                        chars += len(text)
+                        if chars > 3600 or (done and type(event.get("eval_count")) is int
+                                             and event["eval_count"] > self.max_tokens):
+                            self.last_generation_reason = "generation_limit"
+                            yield SpokenDelta(" Не могу продолжить ответ. Требуется уточнение.")
+                            return
+                        # Preserve whitespace in valid streaming deltas.
+                        if ready:
+                            from .conversation_context import TAG, ROLE_MARKER
+                            spoken = ROLE_MARKER.sub(" ", TAG.sub(" ", ready))
+                            if spoken.strip():
+                                parts.append(spoken)
+                                if not self.safe_speech:
+                                    yield SpokenDelta(spoken)
                         if done:
+                            if not "".join(parts).strip():
+                                self.last_generation_reason = "empty_response"
+                                yield SpokenDelta("Не удалось получить ответ. Требуется уточнение.")
+                                return
+                            self.last_generation_reason = "complete"
+                            answer = "".join(parts)
+                            if self.safe_speech:
+                                from .conversation_context import safe_draft
+                                answer = safe_draft(answer)
+                                yield SpokenDelta(answer)
+                            self.history.remember(transcript, answer)
                             return
                     raise ConnectionError("ollama_incomplete_stream")

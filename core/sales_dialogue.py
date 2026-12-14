@@ -8,6 +8,7 @@ Only advance a question when playback completed at the transport boundary.
 import re
 import asyncio
 from .streaming_contracts import SpokenDelta
+from .conversation_context import clean_text
 
 GREETING = "Добрый день! Это автоматический помощник компании Про Климат. Вам удобно сейчас говорить о кондиционировании?"
 QUESTIONS = {
@@ -87,9 +88,12 @@ class QualificationDialogue:
     def decide(self, transcript):
         if not isinstance(transcript, str) or not transcript.strip() or len(transcript) > 4000:
             raise ValueError("invalid customer utterance")
+        transcript = clean_text(transcript)
         t = normalized(transcript)
         if self.terminal:
             raise RuntimeError("dialogue already terminal")
+        if not t:
+            return self.repair('Уточните, пожалуйста.')
         # A clear opt-out overrides all other intents, including a price question.
         if STOP.search(t):
             self.opt_out = True
@@ -154,8 +158,10 @@ class QualificationDialogue:
 
     async def generate(self, transcript):
         phrase = self.decide(transcript)
+        transcript = clean_text(transcript)
         # Only the existing price branch may invoke a read-only source. An
         # exact spoken model code is required; do not send whole transcripts.
+        self.catalog_observation = None
         if (self.catalog is not None and not self.terminal and self.stage != "permission"
                 and phrase.startswith("Точная цена зависит")):
             from .commercial_sources import CommercialUnavailable, valid_sku

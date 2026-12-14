@@ -4,6 +4,7 @@ Do not infer model suitability, missing parameters or availability. Prices are
 observations, not reserved stock or a confirmed offer. No customer PII is sent.
 """
 import json
+import math
 import re
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -26,6 +27,7 @@ class ReadService:
     def __init__(self, base_url, token):
         url = urlsplit(base_url or "")
         if (not url.hostname or url.username or url.password or url.query or url.fragment
+                or url.path not in ('', '/')
                 or not (url.scheme == "https" or
                         (url.scheme == "http" and url.hostname in ("127.0.0.1", "::1")))):
             raise ValueError("HTTPS or numeric loopback service URL required")
@@ -35,6 +37,8 @@ class ReadService:
         self.token = token
 
     async def request(self, method, path, **kwargs):
+        if (method, path) not in {('GET', '/wp-json/mp-ai/v1/catalog/search'), ('POST', '/v1/installation/calculate')}:
+            raise ValueError('commercial endpoint not allowed')
         timeout = aiohttp.ClientTimeout(total=3, connect=1)
         try:
             async with aiohttp.ClientSession(timeout=timeout, trust_env=False,
@@ -125,11 +129,30 @@ class InstallationClient(ReadService):
                 or not required <= confirmed_parameters.keys()
                 or not confirmed_parameters.keys() <= allowed):
             raise ValueError("complete technical parameters required")
+        flags = {'ours', 'inverter', 'power_on_external', 'fasad', 'dva_etapa', 'drenazh_kanalizaciya',
+                 'pompa', 'dostup_naruzhny', 'need_vysota', 'kabel_kanal', 'vilka', 'kronshtein', 'traversa_nofasad'}
+        quantities = {'steklopak_qty', 'kabel_kanal_elements', 'otv_kap', 'otv_pereg'}
+        lengths = {'trassa_len', 'fasad_trassa_len', 'kabel_kanal_len', 'drenazh_pvh_len', 'drenazh_mp_len'}
+        def length(value):
+            return type(value) in (int, float) and 0 <= value <= 1000 and math.isfinite(value)
+        for key, value in confirmed_parameters.items():
+            if key in flags and type(value) is not bool:
+                raise ValueError('invalid installation flag')
+            if key in quantities and (type(value) is not int or not 0 <= value <= 100):
+                raise ValueError('invalid installation quantity')
+            if key in lengths and not length(value):
+                raise ValueError('invalid installation length')
+            if key in ('pipe_code', 'fasad_type', 'kronshtein_type', 'alpinist') and (not isinstance(value, str) or not re.fullmatch(r'[A-Za-zА-Яа-яЁё0-9_./-]{1,32}', value)):
+                raise ValueError('invalid technical identifier')
+        if confirmed_parameters['model'] not in ('07', '09', '12', '18', '24', '30', '36'):
+            raise ValueError('invalid equipment model')
         # No nested arbitrary text objects in trench rows.
         for key in ("shtroby", "shtroby_drenazh"):
             rows = confirmed_parameters[key]
             if (not isinstance(rows, list) or len(rows) > 2
-                    or any(not isinstance(row, dict) or set(row) != {"wall", "len"} for row in rows)):
+                    or any(not isinstance(row, dict) or set(row) != {"wall", "len"}
+                           or not isinstance(row["wall"], str) or not re.fullmatch(r"[A-Za-zА-Яа-яЁё_-]{1,32}", row["wall"])
+                           or not length(row["len"]) for row in rows)):
                 raise ValueError("invalid trench rows")
         result = await self.request("POST", "/v1/installation/calculate", json=confirmed_parameters)
         if (result.get("status") != "preliminary" or result.get("currency") != "RUB"

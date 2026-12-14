@@ -336,6 +336,8 @@ class CallHandler:
     async def _handle_transcript(self, text: str, is_final: bool):
         """Handle STT transcript from Yandex."""
         if is_final:
+            from core.conversation_context import clean_text
+            text = clean_text(text)
             from core.sales_dialogue import STOP, normalized
             if self._durable_session and STOP.search(normalized(text)):
                 from middleware.contact_consent import suppress
@@ -358,6 +360,10 @@ class CallHandler:
     async def _handle_intent(self, intent: IntentResult):
         """Handle parsed intent from LLM response."""
         if self._state in (CallState.HANGING_UP, CallState.COMPLETED, CallState.FAILED):
+            return
+        if getattr(intent, 'advisory_only', False):
+            # Free-form model output cannot authorize transfer, suppression,
+            # scheduling, or any other state mutation. Raw STT opt-out is separate.
             return
         logger.info("Call %s: Intent=%s", self._call_id[:8], intent.intent)
 

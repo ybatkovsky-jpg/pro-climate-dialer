@@ -69,6 +69,7 @@ class IntentResult:
     """Parsed intent from LLM response."""
     intent: str
     text: str
+    advisory_only: bool = False
 
 
 @dataclass
@@ -414,12 +415,15 @@ class YandexRealtimeClient:
 
         elif msg_type == "transcript.partial":
             text = data.get("data", {}).get("text", "")
+            from .conversation_context import clean_text
+            text = clean_text(text)[:4000]
             self._state.transcript_buffer = text
             if self._on_transcript:
                 await self._on_transcript(text, is_final=False)
 
         elif msg_type == "transcript.final":
-            text = data.get("data", {}).get("text", "")
+            from .conversation_context import clean_text
+            text = clean_text(data.get("data", {}).get("text", ""))[:4000]
             self._state.transcript_buffer = text
             if self._on_transcript:
                 await self._on_transcript(text, is_final=True)
@@ -429,7 +433,9 @@ class YandexRealtimeClient:
             self._state.response_buffer = text
 
             # Parse intent tag
-            intent_result = self._parse_intent(text)
+            intent_result = self._parse_intent(text[:4000])
+            # Provider text is advisory, never authorization for a privileged action.
+            intent_result.advisory_only = True
             self._state.last_intent = intent_result
 
             if self._state.first_response_at is None:
@@ -507,13 +513,14 @@ class YandexRealtimeClient:
         Regex: ^[INTENT:(.*?)](.*)
         Falls back to intent="unknown" if no tag found.
         """
+        from .conversation_context import clean_text
         match = INTENT_REGEX.match(text.strip())
         if match:
             return IntentResult(
                 intent=match.group(1).strip(),
-                text=match.group(2).strip(),
+                text=clean_text(match.group(2)),
             )
-        return IntentResult(intent="unknown", text=text.strip())
+        return IntentResult(intent="unknown", text=clean_text(text))
 
     # ------------------------------------------------------------------
     # State access

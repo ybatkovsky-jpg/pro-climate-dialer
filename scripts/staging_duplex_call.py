@@ -94,7 +94,7 @@ async def run(args, *, observation=None):
             OllamaStreamingLLM(args.llm_model,
                 "Ты автоматический голосовой помощник Про Климат. "
                 "Говори по-русски кратко, не выдумывай цены, скидки или наличие. "
-                "Это испытание, не принимай заказы.", usage=usage),
+                "Это испытание, не принимай заказы.", usage=usage, safe_speech=True),
             TelephoneTTS(QwenOmniStreamingTTS(args.tts_model, args.voice, usage=usage)),
         )
 

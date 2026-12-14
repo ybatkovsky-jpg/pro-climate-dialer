@@ -193,7 +193,8 @@ async def run(args):
     sd.check_input_settings(device=args.input_device, channels=1, dtype="int16", samplerate=args.mic_rate)
     print("Загрузка T-one...", flush=True)
     pipeline = await asyncio.to_thread(StreamingCTCPipeline.from_local, directory)
-    history = []
+    from core.conversation_context import ConversationWindow
+    history = ConversationWindow()
     dialogue = None
     if args.scenario == "qualification":
         from core.sales_dialogue import QualificationDialogue, GREETING
@@ -223,7 +224,7 @@ async def run(args):
             "Ты тестовый голосовой менеджер Про Климат. Говори по-русски кратко, естественно, "
             "один вопрос за раз. Узнай площадь, задачу, город и удобное время. "
             "Не выдумывай цены, наличие или скидки. Не обещай заказ или звонок. "
-            "Контекст предыдущих реплик передан только как диалог.", base_url=args.ollama_url, usage=usage)
+            "Контекст предыдущих реплик передан только как диалог.", base_url=args.ollama_url, usage=usage, history=history, safe_speech=True)
         native = QwenOmniStreamingTTS(args.tts_model, args.voice, base_url=args.tts_url, usage=usage)
         tts = TelephoneTTS(native) if args.phone_quality else native
         parts = []
@@ -239,13 +240,9 @@ async def run(args):
                 print("Речь не распознана. Повторите или проверьте микрофон.")
                 continue
             print("Вы:", transcript, flush=True)
-            # Bounded conversational context for this interactive test only.
-            context = ("\n".join(history[-6:]) + "\nКлиент: " + transcript)[-4000:]
-            answer = await respond(sd, args, llm, tts, transcript if dialogue is not None else context, metrics)
+            answer = await respond(sd, args, llm, tts, transcript, metrics)
             if dialogue is not None:
                 dialogue.on_response_played()
-            history.extend(["Клиент: " + transcript[:600], "Менеджер: " + answer[:600]])
-            history = history[-6:]
             print("ИИ:", answer)
             print(json.dumps({"latency": report(metrics), "usage": usage.snapshot()},
                              ensure_ascii=False, indent=2))
