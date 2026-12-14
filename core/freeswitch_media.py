@@ -7,6 +7,7 @@ The command and actual acoustic behavior require FreeSWITCH verification.
 import asyncio
 import hmac
 import math
+import re
 import secrets
 from uuid import UUID
 
@@ -39,6 +40,9 @@ class MediaBridge:
         self._terminal_confirmed = False
         self._last_send = None
         self.frames_in = self.frames_out = 0
+        self.input_queue_peak = 0
+        self.input_overflows = 0
+        self.flushes = 0
 
     async def listen(self):
         if self._runner is not None or self.closed.is_set():
@@ -54,7 +58,7 @@ class MediaBridge:
 
     async def _command(self, command):
         result = await self.esl.api(command)
-        if not isinstance(result, str) or not result.strip().startswith("+OK"):
+        if not isinstance(result, str) or not re.match(r"^\+OK(?:\s|$)", result.strip()):
             raise ConnectionError("FreeSWITCH media command rejected")
 
     async def start(self):
@@ -103,7 +107,12 @@ class MediaBridge:
                     raise ValueError("invalid PCM16 message")
                 pending.extend(msg.data)
                 while len(pending) >= 320:
-                    self._queue.put_nowait(bytes(pending[:320]))
+                    try:
+                        self._queue.put_nowait(bytes(pending[:320]))
+                    except asyncio.QueueFull:
+                        self.input_overflows += 1
+                        raise BufferError("media_input_overflow") from None
+                    self.input_queue_peak = max(self.input_queue_peak, self._queue.qsize())
                     del pending[:320]
                     self.frames_in += 1
             if pending:
@@ -182,6 +191,7 @@ class MediaBridge:
             try:
                 await self._command(f"uuid_audio_stream {self.uuid} break")
                 self._last_send = None
+                self.flushes += 1
             except BaseException:
                 self.closed.set()
                 raise

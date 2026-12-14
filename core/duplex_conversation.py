@@ -5,6 +5,7 @@ is provisional and must be tuned with real calls (including acoustic echo).
 No external tools, prices, CRM writes or outbound call initiation.
 """
 import asyncio
+import math
 from collections import deque
 from contextlib import aclosing
 from .streaming_contracts import TELEPHONY_PCM, SpokenDelta
@@ -17,7 +18,8 @@ class Greeting:
 
 
 async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frames=25,
-                              threshold_db=-38, max_frames=1500, dialogue=None, observation=None):
+                              threshold_db=-38, max_frames=1500, dialogue=None, observation=None,
+                              stt_timeout_s=75, input_timeout_s=3, response_timeout_s=60):
     """Run on a verified media bridge. One STT turn and response at a time."""
     import numpy as np
     if stt.input_format != TELEPHONY_PCM or tts.output_format != TELEPHONY_PCM:
@@ -26,6 +28,9 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
         raise ValueError("invalid endpointing settings")
     if not 1 <= max_turns <= 30 or not 100 <= max_frames <= 3000:
         raise ValueError("invalid turn limits")
+    for timeout in (stt_timeout_s, input_timeout_s, response_timeout_s):
+        if not math.isfinite(timeout) or not 0 < timeout <= 90:
+            raise ValueError("invalid pipeline timeout")
     cutoff = 32768 * 10 ** (threshold_db / 20)
     prefix = deque(maxlen=10)
     speech_frames = 0
@@ -35,8 +40,30 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
     frames = 0
     phase = "speaking"
     input_queue = None
+    stats = {"turns": 0, "barge_in": 0, "ttfa_samples_ms": [],
+             "stt_queue_peak": 0, "stt_queue_overflows": 0,
+             "text_queue_peak": 0, "text_backpressure_waits": 0,
+             "endpoint_count": 0, "last_endpoint": None,
+             "finalizing_voiced_frames": 0, "preroll_overwritten_frames": 0, "phase": phase,
+             "termination_reason": "unconfirmed"}
     if observation is not None:
-        observation.update(turns=0, barge_in=0, ttfa_samples_ms=[])
+        observation.update(stats)
+        stats = observation
+
+    def change_phase(value):
+        nonlocal phase
+        phase = value
+        stats["phase"] = value
+
+    def enqueue(frame):
+        try:
+            input_queue.put_nowait(frame)
+            stats["stt_queue_peak"] = max(stats["stt_queue_peak"], input_queue.qsize())
+        except asyncio.QueueFull:
+            stats["stt_queue_overflows"] += 1
+            stats["termination_reason"] = "stt_input_overflow"
+            raise BufferError("stt_input_overflow") from None
+
     endpoint_at = None
     if dialogue is not None:
         from .sales_dialogue import GREETING
@@ -49,11 +76,16 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
         greeting = Greeting()
 
     async def respond(transcript, model):
-        nonlocal phase
-        phase = "speaking"
+        change_phase("speaking")
         # Separate generation from playback using a bounded text queue.
         queue = asyncio.Queue(maxsize=32)
         end = object()
+        async def put_text(item):
+            if queue.full():
+                stats["text_backpressure_waits"] += 1
+            await queue.put(item)
+            stats["text_queue_peak"] = max(stats["text_queue_peak"], queue.qsize())
+
         async def generate():
             chars = 0
             async with aclosing(model.generate(transcript)) as source:
@@ -63,8 +95,8 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
                     chars += len(delta.text)
                     if chars > 4000:
                         raise ValueError("response exceeds staging limit")
-                    await queue.put(delta)
-            await queue.put(end)
+                    await put_text(delta)
+            await put_text(end)
         class BufferedLLM:
             async def generate(self, _):
                 while True:
@@ -72,7 +104,7 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
                     if item is end:
                         return
                     yield item
-        async with asyncio.timeout(60):
+        async with asyncio.timeout(response_timeout_s):
             async with asyncio.TaskGroup() as group:
                 group.create_task(generate())
                 class MeasuredSink:
@@ -93,10 +125,9 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
                 dialogue.greeting_played()
             else:
                 dialogue.on_response_played()
-        phase = "idle"
+        change_phase("idle")
 
     async def recognize_and_reply(queue):
-        nonlocal phase
         async def audio():
             while True:
                 frame = await queue.get()
@@ -105,24 +136,35 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
                 yield frame
         parts = []
         chars = 0
-        async with aclosing(audio()) as source, aclosing(stt.recognize(source)) as result:
-            async for item in result:
-                if item.final and item.text.strip():
-                    chars += len(item.text) + 1
-                    if chars > 4000:
-                        raise ValueError("transcript exceeds staging limit")
-                    parts.append(item.text.strip())
+        try:
+            # Bounds capture plus native finalization, even with no final STT event.
+            async with asyncio.timeout(stt_timeout_s):
+                async with aclosing(audio()) as source, aclosing(stt.recognize(source)) as result:
+                    async for item in result:
+                        if item.final and item.text.strip():
+                            chars += len(item.text) + 1
+                            if chars > 4000:
+                                raise ValueError("transcript exceeds staging limit")
+                            parts.append(item.text.strip())
+        except TimeoutError:
+            stats["termination_reason"] = "stt_turn_timeout"
+            raise TimeoutError("stt_turn_timeout") from None
         if parts:
             await respond(" ".join(parts), llm)
         else:
-            phase = "idle"
+            change_phase("idle")
 
     async def interrupt(task):
         # Wait for cancellation and stream_turn's flush before new generation.
         # An uncooperative provider or flush failure aborts the whole session.
-        task.cancel()
+        if not task.cancelling():
+            task.cancel()
         done, _ = await asyncio.wait([task], timeout=3)
         if not done:
+            stats["termination_reason"] = "provider_cancellation_stalled"
+            # Cancellation-resistant native work cannot be forcibly killed.
+            # Do not reuse the media/session; observe any eventual exception.
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
             raise TimeoutError("response cancellation stalled")
         try:
             task.result()
@@ -130,67 +172,123 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
             if dialogue is not None:
                 dialogue.on_response_interrupted()
 
-    task = asyncio.create_task(respond("greeting", greeting))
+    async def receive_frame():
+        try:
+            return await asyncio.wait_for(media.receive(), input_timeout_s)
+        except TimeoutError:
+            raise TimeoutError("media_input_timeout") from None
+
+    task = asyncio.create_task(respond("greeting", greeting), name="voice-response")
+    reader = None
     try:
-        while turn_count < max_turns or phase != "idle":
+        while True:
             if task is not None and task.done():
-                task.result()
-                task = None
+                completed, task = task, None
+                completed.result()
                 if phase != "idle":
                     raise RuntimeError("unexpected completed voice task")
             if phase == "idle" and (turn_count >= max_turns or (dialogue is not None and dialogue.terminal)):
+                stats["termination_reason"] = "max_turns" if turn_count >= max_turns else "dialogue_terminal"
                 break
-            pcm = await media.receive()
-            if len(pcm) != 320:
+            if reader is None:
+                reader = asyncio.create_task(receive_frame(), name="voice-input")
+            waiting = {reader}
+            if task is not None:
+                waiting.add(task)
+            await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+            # Observe provider failure or completion even without new input audio.
+            if task is not None and task.done():
+                completed, task = task, None
+                completed.result()
+                if phase != "idle":
+                    raise RuntimeError("unexpected completed voice task")
+                if turn_count >= max_turns or (dialogue is not None and dialogue.terminal):
+                    continue
+            if not reader.done():
+                continue
+            completed_reader, reader = reader, None
+            pcm = completed_reader.result()
+            if not isinstance(pcm, bytes) or len(pcm) != 320:
                 raise ValueError("expected 20 ms telephone PCM frame")
             samples = np.frombuffer(pcm, dtype="<i2").astype(np.float64)
             voiced = float(np.sqrt(np.mean(samples**2))) >= cutoff
-            prefix.append(pcm)
             if phase == "capture":
-                input_queue.put_nowait(pcm)
+                enqueue(pcm)
                 frames += 1
                 silence_frames = 0 if voiced else silence_frames + 1
-                if silence_frames >= pause_frames or frames >= max_frames:
+                if silence_frames >= pause_frames:
                     endpoint_at = asyncio.get_running_loop().time()
-                    phase = "finalizing"
-                    input_queue.put_nowait(None)
+                    change_phase("finalizing")
+                    stats["endpoint_count"] += 1
+                    stats["last_endpoint"] = "silence"
+                    stats["last_eos_frames"] = silence_frames
+                    enqueue(None)
                     speech_frames = 0
                     idle_frames = 0
+                    prefix.clear()
+                elif frames >= max_frames:
+                    stats["termination_reason"] = "utterance_limit"
+                    raise TimeoutError("utterance_limit")
                 continue
+            if len(prefix) == prefix.maxlen:
+                stats["preroll_overwritten_frames"] += 1
+            prefix.append(pcm)
             if phase == "finalizing":
                 # Never reuse STT while its native worker is finalizing.
-                # Continuing speech in this window remains in the pre-roll.
+                # Continuing speech in this window remains in bounded pre-roll.
+                if voiced:
+                    stats["finalizing_voiced_frames"] += 1
                 speech_frames = speech_frames + 1 if voiced else 0
                 continue
             idle_frames = 0 if voiced or phase == "speaking" else idle_frames + 1
             if idle_frames >= 500:
+                stats["termination_reason"] = "caller_silence_timeout"
                 break
             speech_frames = speech_frames + 1 if voiced else 0
             if speech_frames < 3 or turn_count >= max_turns or (dialogue is not None and dialogue.terminal):
                 continue
             if phase == "speaking" and task is not None:
+                # Retain task ownership if terminal cancellation races with break.
                 await interrupt(task)
-                if observation is not None:
-                    observation["barge_in"] += 1
                 task = None
+                stats["barge_in"] += 1
             if phase not in ("idle", "speaking"):
                 raise RuntimeError("invalid voice phase")
-            # At most one second of unconsumed STT input, fail rather than
-            # silently lose speech or build multi-second latency.
+            # Fail closed rather than silently lose unconsumed STT input.
             input_queue = asyncio.Queue(maxsize=50)
             for item in prefix:
-                input_queue.put_nowait(item)
+                enqueue(item)
             frames = len(prefix)
+            prefix.clear()
             silence_frames = speech_frames = idle_frames = 0
             turn_count += 1
-            if observation is not None:
-                observation["turns"] = turn_count
-            phase = "capture"
-            task = asyncio.create_task(recognize_and_reply(input_queue))
+            stats["turns"] = turn_count
+            change_phase("capture")
+            task = asyncio.create_task(recognize_and_reply(input_queue), name="voice-recognition")
+    except asyncio.CancelledError:
+        stats["termination_reason"] = "cancelled"
+        raise
+    except Exception as exc:
+        if stats["termination_reason"] == "unconfirmed":
+            stats["termination_reason"] = ("media_input_timeout" if str(exc) == "media_input_timeout"
+                                           else "pipeline_timeout" if isinstance(exc, TimeoutError)
+                                           else "pipeline_error")
+        raise
     finally:
-        if task is not None and not task.done():
-            await interrupt(task)
-    result = {"turns": turn_count, "frames_in": media.frames_in, "frames_out": media.frames_out}
+        if reader is not None:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+        if task is not None:
+            if not task.done():
+                await interrupt(task)
+            else:
+                # Retrieve its exception if teardown raced with completion.
+                await asyncio.gather(task, return_exceptions=True)
+    result = {"turns": turn_count, "frames_in": media.frames_in, "frames_out": media.frames_out,
+              "termination_reason": stats["termination_reason"], "pipeline_metrics": {
+                  key: stats[key] for key in ("stt_queue_peak", "stt_queue_overflows",
+                      "text_queue_peak", "text_backpressure_waits", "endpoint_count",
+                      "finalizing_voiced_frames", "preroll_overwritten_frames", "barge_in", "last_endpoint")}}
     if dialogue is not None:
         result["sales"] = dialogue.summary()
     return result

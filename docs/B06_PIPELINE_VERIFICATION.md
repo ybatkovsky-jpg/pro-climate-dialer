@@ -1,0 +1,37 @@
+# B06 — офлайн-проверка голосового конвейера
+
+## Что именно проверено
+Единственный существующий staging path:
+MediaBridge (реальный loopback WebSocket mod_audio_stream contract) →
+duplex_conversation → ToneStreamingSTT (мок только native inference) →
+OllamaStreamingLLM (реальный HTTP/NDJSON, локальный эмулятор сервера) →
+QwenOmniStreamingTTS (реальный HTTP PCM24 kHz, локальный эмулятор) →
+TelephoneTTS/PCM24To8 → stream_turn → MediaBridge.
+В эмуляторе внешнего FreeSWITCH выход записывается существующим
+PersistentFifoWriter в настоящий POSIX FIFO, читается побайтно и сравнивается
+с ожидаемым PCM. FIFO — проверка границы, не новый production route.
+На Windows проверяются WS и те же байты, POSIX FIFO не доступен.
+ 
+- 100 полных новых сессий с измерением общего числа входных/выходных samples,
+  сравнением байтов FIFO, PCM16 и амплитуды, сверкой задач asyncio.
+- Отдельно 100 двунаправленных конверсий SoXR 8↔48 kHz, переменный размер
+  фрагментов, точная суммарная длительность и отсутствие насыщения на тестовом
+  сигнале. Native Qwen использует 24→8 kHz, а не 48 kHz.
+- 100 отмен активного HTTP TTS и перезапусков. Старый поток закрывается до
+  flush, приём новой реплики после ACK; leak check сравнивает наборы задач.
+- STT input 50 frames, media input configurable bounded frames, text queue 32
+  deltas. Переполнение отклоняется явно, генерация текста ждёт потребителя.
+- VAD: 3 voiced frames (60 ms), настраиваемый threshold и pause_frames
+  (20 ms/frame), max utterance fails closed, timeout STT incl. finalization,
+  timeout waiting input; completion observed without an extra caller frame.
+- Native worker cancellation cannot stop the native thread itself; executor
+  future observed, adapter quarantined, no reuse. Cooperative async tasks
+  are joined. Uncooperative external code remains a process-level failure.
+ 
+## Ограничения
+ACK break + simulated FIFO drain proves local ordering at the emulated peer,
+not actual FreeSWITCH cross-channel ordering, remote sound buffer or audible
+stop. The deployed middleware's production FIFO transport is still gated;
+the test does not connect real FreeSWITCH or verify physical PCM routing.
+No paid providers, real numbers, production deployment or CRM write.
+Actual acoustic timing and hardware verification stay in E01–E03.

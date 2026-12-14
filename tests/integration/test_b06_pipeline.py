@@ -1,0 +1,578 @@
+"""B06: actual staged pipeline; only the external FS/model boundaries are emulated.
+
+POSIX uses a real FIFO at the simulated FreeSWITCH playback boundary.
+Windows exercises the same WebSocket and providers but has no POSIX FIFO.
+No real calls, models, accounts or credentials.
+"""
+import asyncio
+from contextlib import asynccontextmanager
+import json
+import os
+from types import SimpleNamespace
+import threading
+from uuid import uuid4
+
+import aiohttp
+from aiohttp import web
+import numpy as np
+import pytest
+
+from core.duplex_conversation import duplex_conversation
+from core.esl_client import PersistentFifoWriter
+from core.freeswitch_media import MediaBridge
+from core.ollama_streaming import OllamaStreamingLLM
+from core.pcm_resampler import PCM24To8, TelephoneTTS
+from core.qwen_omni_tts import QwenOmniStreamingTTS
+from core.streaming_contracts import TELEPHONY_PCM, Recognition, SpokenDelta
+from core.tone_streaming import ToneStreamingSTT
+from scripts.local_voice_chat import device_resampler, convert_pcm
+
+SILENCE = bytes(320)
+VOICE = np.full(160, 4000, dtype="<i2").tobytes()
+QUIET = np.full(160, 100, dtype="<i2").tobytes()
+OLD_NATIVE = np.full(480, 1500, dtype="<i2").tobytes()
+NEW_NATIVE = np.full(480, 9000, dtype="<i2").tobytes()
+
+
+async def until(predicate, timeout=5):
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            await asyncio.sleep(.001)
+
+
+async def no_task_leaks(baseline):
+    # Let real HTTP/WS close callbacks finish, not merely hide provider tasks.
+    async with asyncio.timeout(3):
+        while asyncio.all_tasks() - baseline:
+            await asyncio.sleep(.005)
+    leaked = asyncio.all_tasks() - baseline
+    assert not leaked, [task.get_name() for task in leaked]
+    assert asyncio.all_tasks() == baseline
+
+
+class NativeSTT:
+    """Only native inference is replaced; ToneStreamingSTT remains real."""
+    CHUNK_SIZE = 2400
+
+    def __init__(self):
+        self.samples = []
+        self.finalized = 0
+
+    def forward(self, samples, state):
+        assert samples.dtype == np.int32 and len(samples) == 2400
+        self.samples.append(samples.copy())
+        return [], (state or 0) + 1
+
+    def finalize(self, state):
+        self.finalized += 1
+        return [SimpleNamespace(text="Кондиционер")], state
+
+
+class ProviderBoundary:
+    def __init__(self):
+        self.llm_requests = []
+        self.tts_requests = []
+        self.hold_greeting = False
+        self.hold_reply = False
+        self.release = asyncio.Event()
+        self.blocked = asyncio.Event()
+        self.long_reply = False
+
+    def reset_hold(self, *, greeting=False, reply=False):
+        self.hold_greeting, self.hold_reply = greeting, reply
+        self.release = asyncio.Event()
+        self.blocked = asyncio.Event()
+
+    async def chat(self, request):
+        payload = await request.json()
+        self.llm_requests.append(payload)
+        events = ([{"message": {"content": "Фраза. "}, "done": False}] * 70
+                  if self.long_reply else [{"message": {"content": "Ответ."}, "done": False}])
+        events.append({"message": {"content": "", "thinking": "never speak"}, "done": True})
+        return web.Response(body=b"".join(json.dumps(e).encode() + b"\n" for e in events),
+                            content_type="application/x-ndjson")
+
+    async def speech(self, request):
+        payload = await request.json()
+        self.tts_requests.append(payload)
+        is_reply = payload["input"] in ("Ответ.", "Фраза.")
+        data = NEW_NATIVE if is_reply else OLD_NATIVE
+        should_hold = ((self.hold_reply if is_reply else self.hold_greeting)
+                       and not self.blocked.is_set())
+        if not should_hold:
+            return web.Response(body=data, content_type="audio/pcm")
+        response = web.StreamResponse(headers={"Content-Type": "audio/pcm"})
+        await response.prepare(request)
+        await response.write(data)
+        self.blocked.set()
+        try:
+            await asyncio.wait_for(self.release.wait(), 10)
+            # Old provider may have another chunk, but cancellation has closed
+            # its stream. Never forward that chunk into the new generation.
+            await response.write(data)
+            await response.write_eof()
+        except (ConnectionResetError, aiohttp.ClientConnectionError):
+            pass
+        return response
+
+    def providers(self, native=None):
+        native = native or NativeSTT()
+        return (ToneStreamingSTT(native), OllamaStreamingLLM("fake", "test", base_url=self.url),
+                TelephoneTTS(QwenOmniStreamingTTS("fake", "test", base_url=self.url)))
+
+
+@pytest.fixture
+async def boundary():
+    server = ProviderBoundary()
+    app = web.Application()
+    app.router.add_post("/api/chat", server.chat)
+    app.router.add_post("/v1/audio/speech", server.speech)
+    runner = web.AppRunner(app, access_log=None, shutdown_timeout=2)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    server.url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+    try:
+        yield server
+    finally:
+        server.release.set()
+        await runner.cleanup()
+
+
+class FreeSwitchBoundary:
+    """Simulated external peer; actual media bridge, WS and POSIX FIFO writer."""
+    def __init__(self, http, directory, provider=None, capacity=50):
+        self.http = http
+        self.provider = provider
+        self.commands = []
+        self.peer = None
+        self.bridge = MediaBridge(self, str(uuid4()), max_in_frames=capacity, timeout_s=5)
+        self.writer = None
+        self.reader = None
+        self.fifo_buffer = bytearray()
+        self.discarded = bytearray()
+        if os.name == "posix":
+            path = directory / (self.bridge.uuid + ".fifo")
+            os.mkfifo(path, 0o600)
+            self.reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            self.writer = PersistentFifoWriter(str(path))
+        else:
+            assert not hasattr(os, "mkfifo"), "non-POSIX FIFO contract changed"
+
+    async def api(self, command):
+        self.commands.append(command)
+        if " start ws://" in command:
+            url = command.split()[3]
+            self.peer = await self.http.ws_connect(
+                url, headers={"Authorization": "Bearer " + self.bridge.token})
+        elif command.endswith(" break"):
+            # External reader is stopped and drained before ACK. This emulates
+            # the required FreeSWITCH flush contract, not its acoustic proof.
+            self.discarded.extend(self.drain_fifo())
+            if self.provider is not None:
+                self.provider.release.set()
+        return "+OK"
+
+    async def read_ws_into_fifo(self, count):
+        raw = bytearray()
+        for _ in range(count):
+            message = await self.peer.receive(timeout=5)
+            assert message.type == aiohttp.WSMsgType.BINARY
+            assert 0 < len(message.data) <= 320 and len(message.data) % 2 == 0
+            raw.extend(message.data)
+            if self.writer is not None:
+                await self.writer.write(message.data)
+            else:
+                self.fifo_buffer.extend(message.data)
+        return bytes(raw)
+
+    def drain_fifo(self):
+        if self.reader is None:
+            data = bytes(self.fifo_buffer)
+            self.fifo_buffer.clear()
+            return data
+        data = bytearray()
+        while True:
+            try:
+                chunk = os.read(self.reader, 65536)
+            except BlockingIOError:
+                break
+            if not chunk:
+                break
+            data.extend(chunk)
+        return bytes(data)
+
+    async def send(self, *frames):
+        # Split arbitrary WS chunks without breaking PCM16 alignment.
+        raw = b"".join(frames)
+        await self.peer.send_bytes(raw[:80])
+        if len(raw) > 80:
+            await self.peer.send_bytes(raw[80:])
+
+    async def close(self):
+        try:
+            if self.peer is not None:
+                await self.peer.close()
+            await self.bridge.close()
+        finally:
+            if self.writer is not None:
+                await self.writer.close()
+            if self.reader is not None:
+                os.close(self.reader)
+                self.reader = None
+
+
+@asynccontextmanager
+async def freeswitch(directory, provider=None, capacity=50):
+    async with aiohttp.ClientSession() as http:
+        peer = FreeSwitchBoundary(http, directory, provider, capacity)
+        try:
+            await peer.bridge.listen()
+            await peer.bridge.start()
+            yield peer
+        finally:
+            await peer.close()
+
+
+def expected_audio(raw):
+    converter = PCM24To8()
+    return converter.feed(raw) + converter.finish()
+
+
+@pytest.mark.asyncio
+async def test_real_pipeline_100_sessions_to_fifo_no_drift_or_tasks(tmp_path, boundary):
+    baseline = asyncio.all_tasks()
+    input_samples = output_samples = expected_samples = 0
+    for _ in range(100):
+        native = NativeSTT()
+        observation = {}
+        before = len(boundary.tts_requests)
+        async with freeswitch(tmp_path, boundary) as peer:
+            task = asyncio.create_task(duplex_conversation(
+                peer.bridge, *boundary.providers(native), max_turns=1,
+                pause_frames=5, observation=observation, input_timeout_s=5))
+            try:
+                await until(lambda: observation.get("phase") == "idle")
+                await peer.send(VOICE, VOICE, VOICE, *([SILENCE] * 5))
+                # No extra PCM frame is needed to observe response completion.
+                result = await asyncio.wait_for(task, 5)
+                raw = await peer.read_ws_into_fifo(peer.bridge.frames_out)
+                assert peer.drain_fifo() == raw
+                requests = boundary.tts_requests[before:]
+                assert requests[-1]["input"] == "Ответ."
+                greeting_count = len(requests) - 1
+                assert greeting_count >= 1
+                expected = expected_audio(OLD_NATIVE * greeting_count) + expected_audio(NEW_NATIVE)
+                assert raw == expected
+                assert native.finalized == 1
+                assert native.samples[0].tolist() == [0] * 2400
+                captured = np.concatenate(native.samples[1:])
+                np.testing.assert_array_equal(captured[:480], np.full(480, 4000))
+                assert np.all(captured[480:] == 0)
+                assert boundary.llm_requests[-1]["messages"][-1]["content"] == "Кондиционер"
+                assert result["turns"] == 1 and result["termination_reason"] == "max_turns"
+                assert observation["last_eos_frames"] == 5
+                assert observation["stt_queue_overflows"] == 0
+                assert len(observation["ttfa_samples_ms"]) == 1
+                assert peer.bridge.input_overflows == 0
+                input_samples += peer.bridge.frames_in * 160
+                output_samples += len(raw) // 2
+                expected_samples += len(expected) // 2
+                peak = np.max(np.abs(np.frombuffer(raw, dtype="<i2").astype(np.int32)))
+                assert 1000 < peak < 32767
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+    assert input_samples == 100 * 8 * 160
+    assert output_samples == expected_samples
+    assert len(boundary.llm_requests) == 100
+    await no_task_leaks(baseline)
+
+
+def test_actual_soxr_8_48_khz_roundtrip_100_cycles():
+    total_in = total_48 = total_out = 0
+    for i in range(100):
+        count = 800 + i * 7
+        t = np.arange(count) / 8000
+        original = (10000 * np.sin(2 * np.pi * 1000 * t)).astype("<i2").tobytes()
+        up = device_resampler(8000, 48000)
+        high = b"".join(convert_pcm(up, original[j:j+318], last=j+318>=len(original))
+                        for j in range(0, len(original), 318))
+        down = device_resampler(48000, 8000)
+        restored = b"".join(convert_pcm(down, high[j:j+958], last=j+958>=len(high))
+                            for j in range(0, len(high), 958))
+        assert len(high) == len(original) * 6
+        assert len(restored) == len(original)
+        for raw in (high, restored):
+            samples = np.frombuffer(raw, dtype="<i2").astype(np.int32)
+            assert 9000 < np.max(np.abs(samples)) < 32767
+        total_in += count
+        total_48 += len(high) // 2
+        total_out += len(restored) // 2
+    assert total_48 == total_in * 6
+    assert total_out == total_in
+
+
+@pytest.mark.asyncio
+async def test_barge_in_flushes_old_fifo_before_new_response(tmp_path, boundary):
+    boundary.reset_hold(greeting=True)
+    observation = {}
+    async with freeswitch(tmp_path, boundary) as peer:
+        task = asyncio.create_task(duplex_conversation(
+            peer.bridge, *boundary.providers(), max_turns=1, pause_frames=5,
+            observation=observation, input_timeout_s=5))
+        try:
+            await asyncio.wait_for(boundary.blocked.wait(), 5)
+            await until(lambda: peer.bridge.frames_out == 1)
+            old = await peer.read_ws_into_fifo(1)
+            assert old == expected_audio(OLD_NATIVE)
+            # Deliberately leave old audio queued in the actual FIFO.
+            await peer.send(VOICE, VOICE, VOICE, *([SILENCE] * 5))
+            result = await asyncio.wait_for(task, 5)
+            assert peer.discarded == old
+            assert peer.bridge.flushes == 1
+            assert result["pipeline_metrics"]["barge_in"] == 1
+            assert peer.bridge.frames_out == 2
+            new = await peer.read_ws_into_fifo(1)
+            assert new == expected_audio(NEW_NATIVE)
+            assert peer.drain_fifo() == new
+            assert peer.drain_fifo() == b""
+            assert boundary.llm_requests[-1]["messages"][-1]["content"] == "Кондиционер"
+        finally:
+            boundary.release.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancel_active_provider_and_restart_100_cycles(tmp_path, boundary):
+    baseline = asyncio.all_tasks()
+    for _ in range(100):
+        boundary.reset_hold(greeting=True)
+        observation = {}
+        async with freeswitch(tmp_path, boundary) as peer:
+            task = asyncio.create_task(duplex_conversation(
+                peer.bridge, *boundary.providers(), observation=observation, input_timeout_s=5))
+            try:
+                await asyncio.wait_for(boundary.blocked.wait(), 5)
+                await until(lambda: peer.bridge.frames_out == 1)
+                old = await peer.read_ws_into_fifo(1)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 5)
+                assert observation["termination_reason"] == "cancelled"
+                assert peer.bridge.flushes == 1
+                assert peer.discarded == old
+                assert peer.drain_fifo() == b""
+            finally:
+                boundary.release.set()
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+    await no_task_leaks(baseline)
+
+
+@pytest.mark.asyncio
+async def test_vad_requires_three_voiced_frames_and_exact_eos(tmp_path, boundary):
+    observation = {}
+    async with freeswitch(tmp_path, boundary) as peer:
+        task = asyncio.create_task(duplex_conversation(
+            peer.bridge, *boundary.providers(), max_turns=1, pause_frames=5,
+            threshold_db=-38, observation=observation, input_timeout_s=5))
+        try:
+            await until(lambda: observation.get("phase") == "idle")
+            await peer.send(VOICE, VOICE, QUIET, *([QUIET] * 4))
+            await until(lambda: peer.bridge._queue.empty())
+            assert observation["turns"] == 0
+            await peer.send(VOICE, VOICE, VOICE, *([QUIET] * 4))
+            await until(lambda: observation.get("phase") == "capture")
+            assert observation["endpoint_count"] == 0
+            await peer.send(QUIET)
+            result = await asyncio.wait_for(task, 5)
+            assert observation["last_eos_frames"] == 5
+            assert result["pipeline_metrics"]["endpoint_count"] == 1
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_media_overflow_is_bounded_and_counted(tmp_path):
+    async with freeswitch(tmp_path, capacity=4) as peer:
+        await peer.send(*([VOICE] * 5))
+        await asyncio.wait_for(peer.bridge.closed.wait(), 2)
+        assert peer.bridge.input_queue_peak == 4
+        assert peer.bridge.input_overflows == 1
+        assert peer.bridge._queue.qsize() == 4
+        with pytest.raises(ConnectionError):
+            await peer.bridge.receive()
+
+
+@pytest.mark.asyncio
+async def test_slow_stt_fails_closed_at_fifty_frames(tmp_path, boundary):
+    release = threading.Event()
+    entered = threading.Event()
+    native = NativeSTT()
+    def blocked(samples, state):
+        entered.set()
+        release.wait(5)
+        return [], state
+    native.forward = blocked
+    observation = {}
+    async with freeswitch(tmp_path, boundary) as peer:
+        task = asyncio.create_task(duplex_conversation(
+            peer.bridge, *boundary.providers(native), pause_frames=5, observation=observation,
+            input_timeout_s=5))
+        try:
+            await until(lambda: observation.get("phase") == "idle")
+            await peer.send(VOICE, VOICE, VOICE)
+            await until(entered.is_set)
+            # Feed slowly enough that the media queue isn't the bottleneck.
+            for _ in range(6):
+                if task.done():
+                    break
+                await peer.send(*([VOICE] * 10))
+                await asyncio.sleep(.01)
+            with pytest.raises(BufferError, match="stt_input_overflow"):
+                await asyncio.wait_for(task, 5)
+            assert observation["stt_queue_peak"] == 50
+            assert observation["stt_queue_overflows"] == 1
+            assert observation["termination_reason"] == "stt_input_overflow"
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_slow_tts_applies_text_backpressure(tmp_path, boundary):
+    boundary.long_reply = True
+    boundary.reset_hold(reply=True)
+    observation = {}
+    async with freeswitch(tmp_path, boundary) as peer:
+        task = asyncio.create_task(duplex_conversation(
+            peer.bridge, *boundary.providers(), max_turns=1, pause_frames=5,
+            observation=observation, input_timeout_s=5))
+        try:
+            await until(lambda: observation.get("phase") == "idle")
+            await peer.send(VOICE, VOICE, VOICE, *([SILENCE] * 5))
+            await asyncio.wait_for(boundary.blocked.wait(), 5)
+            await until(lambda: observation["text_backpressure_waits"] > 0)
+            assert observation["text_queue_peak"] == 32
+            boundary.release.set()
+            result = await asyncio.wait_for(task, 5)
+            assert result["pipeline_metrics"]["text_queue_peak"] == 32
+            assert len([r for r in boundary.tts_requests if r["input"] == "Фраза."]) == 70
+            assert result["termination_reason"] == "max_turns"
+        finally:
+            boundary.release.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_stt_finalization_timeout_without_more_input(tmp_path, boundary):
+    release = threading.Event()
+    finished = threading.Event()
+    native = NativeSTT()
+    def blocked(state):
+        try:
+            release.wait(5)
+            return [], state
+        finally:
+            finished.set()
+    native.finalize = blocked
+    observation = {}
+    async with freeswitch(tmp_path, boundary) as peer:
+        stt, llm, tts = boundary.providers(native)
+        task = asyncio.create_task(duplex_conversation(
+            peer.bridge, stt, llm, tts, pause_frames=5, observation=observation,
+            stt_timeout_s=.5, input_timeout_s=5))
+        try:
+            await until(lambda: observation.get("phase") == "idle")
+            await peer.send(VOICE, VOICE, VOICE, *([SILENCE] * 5))
+            with pytest.raises(TimeoutError, match="stt_turn_timeout"):
+                await asyncio.wait_for(task, 3)
+            assert observation["termination_reason"] == "stt_turn_timeout"
+            assert stt._quarantined
+            assert not boundary.llm_requests
+        finally:
+            release.set()
+            assert await asyncio.to_thread(finished.wait, 2)
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_missing_media_has_explicit_timeout(tmp_path, boundary):
+    observation = {}
+    async with freeswitch(tmp_path, boundary) as peer:
+        with pytest.raises(TimeoutError, match="media_input_timeout"):
+            await duplex_conversation(peer.bridge, *boundary.providers(),
+                                      observation=observation, input_timeout_s=.25)
+        assert observation["termination_reason"] == "media_input_timeout"
+
+
+@pytest.mark.asyncio
+async def test_maximum_utterance_has_explicit_failure_not_partial_reply(tmp_path, boundary):
+    observation = {}
+    async with freeswitch(tmp_path, boundary) as peer:
+        task = asyncio.create_task(duplex_conversation(
+            peer.bridge, *boundary.providers(), pause_frames=5, max_frames=100,
+            observation=observation, input_timeout_s=5))
+        try:
+            await until(lambda: observation.get("phase") == "idle")
+            for _ in range(10):
+                await peer.send(*([VOICE] * 10))
+                await asyncio.sleep(.01)
+            with pytest.raises(TimeoutError, match="utterance_limit"):
+                await asyncio.wait_for(task, 5)
+            assert observation["termination_reason"] == "utterance_limit"
+            assert observation["endpoint_count"] == 0
+            assert observation["stt_queue_overflows"] == 0
+            assert not boundary.llm_requests
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_flush_rejection_never_starts_new_response(tmp_path, boundary, monkeypatch):
+    boundary.reset_hold(greeting=True)
+    observation = {}
+    async with freeswitch(tmp_path, boundary) as peer:
+        original = peer.api
+        async def reject_break(command):
+            if command.endswith(" break"):
+                peer.commands.append(command)
+                boundary.release.set()
+                return "+OKmalformed"
+            return await original(command)
+        monkeypatch.setattr(peer, "api", reject_break)
+        task = asyncio.create_task(duplex_conversation(
+            peer.bridge, *boundary.providers(), max_turns=1, pause_frames=5,
+            observation=observation, input_timeout_s=5))
+        try:
+            await asyncio.wait_for(boundary.blocked.wait(), 5)
+            await until(lambda: peer.bridge.frames_out == 1)
+            await peer.read_ws_into_fifo(1)
+            await peer.send(VOICE, VOICE, VOICE, *([SILENCE] * 5))
+            with pytest.raises(ExceptionGroup) as exc:
+                await asyncio.wait_for(task, 5)
+            assert "FreeSWITCH media command rejected" in str(exc.value.exceptions)
+            assert peer.bridge.closed.is_set()
+            assert observation["turns"] == 0
+            assert not boundary.llm_requests
+            assert peer.bridge.flushes == 0
+        finally:
+            boundary.release.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)

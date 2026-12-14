@@ -26,7 +26,9 @@ class ToneStreamingSTT:
 
     async def _invoke(self, fn, *args):
         # Native inference must never run on the telephony event loop.
-        task = asyncio.create_task(asyncio.to_thread(fn, *args))
+        # Executor future is not a detached asyncio Task. A native worker may
+        # still run after cancellation; quarantine prevents unsafe reuse.
+        task = asyncio.get_running_loop().run_in_executor(None, fn, *args)
         try:
             return await asyncio.wait_for(asyncio.shield(task), self.timeout_s)
         except (asyncio.CancelledError, asyncio.TimeoutError):
