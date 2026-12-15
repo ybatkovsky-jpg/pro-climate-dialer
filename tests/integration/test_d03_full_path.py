@@ -422,3 +422,92 @@ async def test_d06_media_disconnect_during_provider(tmp_path, monkeypatch, envir
     while set(asyncio.all_tasks()) - baseline and loop.time() < deadline:
         await asyncio.sleep(.01)
     assert not (set(asyncio.all_tasks()) - baseline)
+
+
+@pytest.mark.asyncio
+async def test_d06_cancel_during_durable_reservation(tmp_path, monkeypatch, environment):
+    """Cancellation of the await cannot cancel an already running SQLite worker."""
+    import asyncio
+    import threading
+    from contextlib import contextmanager
+    from core import smoke_crm, voice_accounting
+    from core.provider_state_store import ProviderStateStore
+    from core.voice_budget import VoiceBudget
+    from scripts import staging_smoke
+
+    loop = asyncio.get_running_loop()
+    baseline = set(asyncio.all_tasks())
+    entered = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    reserved = []
+    original = ProviderStateStore.transaction
+
+    @contextmanager
+    def transaction(store, **kwargs):
+        if kwargs.get("budget_hold") is None:
+            with original(store, **kwargs) as state:
+                yield state
+            return
+        try:
+            with original(store, **kwargs) as state:
+                yield state
+                assert state.active is not None
+                reserved.append(state.active[0])
+                loop.call_soon_threadsafe(entered.set)
+                if not release.wait(10):
+                    raise RuntimeError("reservation barrier expired")
+        finally:
+            finished.set()
+
+    stand = D01Stand(tmp_path, monkeypatch)
+    await stand.start()
+    call = None
+    try:
+        await stand.begin()
+        peer = stand.peer
+        monkeypatch.setattr(ProviderStateStore, "transaction", transaction)
+        call = asyncio.create_task(staging_smoke.run(stand.args))
+        await asyncio.wait_for(entered.wait(), 5)
+        assert not finished.is_set()
+        call.cancel()
+        with pytest.raises(staging_smoke.SmokeFailure) as error:
+            await asyncio.wait_for(call, 5)
+        assert isinstance(error.value.__cause__, asyncio.CancelledError)
+        assert error.value.result["termination_cause"] == "unconfirmed"
+        assert not any(c.startswith("originate ") for c in peer.commands)
+        assert peer.peer_task is None
+        release.set()
+        assert await asyncio.to_thread(finished.wait, 5)
+        assert len(reserved) == 1
+        uid = reserved[0]
+        store = ProviderStateStore(stand.args.state)
+        with store.transaction() as st:
+            assert st.active is not None and st.active[0] == uid
+        with store._db() as db:
+            assert db.execute("SELECT session_id FROM voice_budget_call").fetchall() == [(uid,)]
+            assert not db.execute("SELECT session_id FROM staging_budget_terminal").fetchall()
+        with VoiceBudget(stand.args.state)._transaction() as db:
+            assert voice_accounting.status(db, uid)["terminal"] == 0
+        assert VoiceBudget(stand.args.state).summary("test")["reserved_micro"] == 5000000
+        assert smoke_crm.state(store, uid) is None
+        assert not stand.crm_calls and not stand.provider_calls
+        commands = list(peer.commands)
+        with pytest.raises(staging_smoke.SmokeFailure) as retry:
+            await asyncio.wait_for(staging_smoke.run(stand.args), 5)
+        assert "unreconciled session" in str(retry.value.__cause__)
+        assert peer.commands == commands
+        assert not stand.crm_calls
+    finally:
+        release.set()
+        if call is not None and not call.done():
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+        await stand.close_session()
+        await stand.stop()
+    assert not peer.handlers and not peer.writers
+    assert peer.peer_task is None and stand._esl is None
+    deadline = loop.time() + 2
+    while set(asyncio.all_tasks()) - baseline and loop.time() < deadline:
+        await asyncio.sleep(.01)
+    assert not (set(asyncio.all_tasks()) - baseline)
