@@ -236,3 +236,42 @@ def test_migration_v5_to_v6(tmp_path):
         assert conn.execute("PRAGMA user_version").fetchone()[0]==6
         assert conn.execute("SELECT COUNT(*) FROM recording_originals").fetchone()[0]==0
     assert len(list(root.glob("*.backup")))==1
+
+
+# Exact 289-byte prefix of synthetic Chromium MediaRecorder output recovered
+# from CI 49575514886, trace resource c6e2a11b34bf749a9bbb759e8be9d2d7532d4ddc.weba.
+# Ends at a complete SimpleBlock; includes two unknown-size clusters.
+# SHA-256 of prefix: 3d0cdb8f2b8392dacd16fbbd7309fb0a0155b67da67e915ac401dacbda62c703.
+CHROMIUM_STREAM_PREFIX = bytes.fromhex(
+    "1a45dfa39f4286810142f7810142f2810442f381084282847765626d4287810442858102"
+    "1853806701ffffffffffffff1549a966992ad7b1830f42404d80864368726f6d655741864368726f6d65"
+    "1654ae6bbfaebdd7810173c587fb85f2317508248381028686415f4f505553"
+    "63a2934f707573486561640101000080bb0000000000e18db584473b80009f810162648120"
+    "1f43b67501ffffffffffffffe78100"
+    "a38c81000080fb03fffefffefffea38c81003c80fb03fffefffefffe"
+    "a38c81007880fb03fffefffefffea38c8100b480fb03fffefffefffe"
+    "a38c8100f080fb03fffefffefffe"
+    "1f43b67501ffffffffffffffe782012c"
+    "a38c81000080fb03fffefffefffea38c81003c80fb03fffefffefffe"
+    "a38c81007880fb03fffefffefffe"
+)
+
+
+def test_real_chromium_stream_cluster_boundaries():
+    assert sha256(CHROMIUM_STREAM_PREFIX).hexdigest()=="3d0cdb8f2b8392dacd16fbbd7309fb0a0155b67da67e915ac401dacbda62c703"
+    assert inspect_audio(CHROMIUM_STREAM_PREFIX)==("audio/webm",480)
+    for malformed in (CHROMIUM_STREAM_PREFIX[:-1], CHROMIUM_STREAM_PREFIX+b"\x1f\x43",
+                      CHROMIUM_STREAM_PREFIX+b"\xa3\xff"):
+        with pytest.raises(InvalidAudio):
+            inspect_audio(malformed)
+
+
+def test_unknown_cluster_packet_payload_and_duration_bound():
+    # The next Cluster ID in compressed bytes is not a real boundary.
+    data=webm(packet=b"\xf8\x1f\x43\xb6\x75")
+    assert inspect_audio(data)==("audio/webm",20)
+    # A complete additional cluster with a timestamp beyond the limit.
+    late=ebml(0x1F43B675,ebml(0xE7,(60000).to_bytes(4,"big"))+
+              ebml(0xA3,b"\x81\x00\x00\x80\xf8\xff\xfe"))
+    with pytest.raises(InvalidAudio):
+        inspect_audio(CHROMIUM_STREAM_PREFIX+late)

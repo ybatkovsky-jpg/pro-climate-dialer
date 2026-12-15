@@ -94,6 +94,46 @@ def elements(data,start,end,*,unknown=()):
         pos=finish
 
 
+# Unknown-length streaming clusters end at the next segment-level element,
+# not at EOF. Walk EBML child boundaries; never search for an ID byte pattern
+# inside compressed audio. Global Void/CRC belong to the current level.
+SEGMENT_LEVEL = frozenset({0x114D9B74,0x1549A966,0x1654AE6B,0x1F43B675,
+                           0x1C53BB6B,0x1254C367,0x1043A770,0x1941A469})
+
+
+def segment_elements(data,start,end):
+    pos=start
+    count=0
+    while pos<end:
+        count+=1
+        if count>20000:
+            fail()
+        ident,pos=vint(data,pos,end,identifier=True)
+        size,pos=vint(data,pos,end)
+        if size is not None:
+            finish=pos+size
+            if finish>end:
+                fail()
+        else:
+            if ident!=0x1F43B675:
+                fail()
+            finish=pos
+            children=0
+            while finish<end:
+                child,next_pos=vint(data,finish,end,identifier=True)
+                if child in SEGMENT_LEVEL:
+                    break
+                children+=1
+                if children>20000:
+                    fail()
+                child_size,next_pos=vint(data,next_pos,end)
+                if child_size is None or next_pos+child_size>end:
+                    fail()
+                finish=next_pos+child_size
+        yield ident,pos,finish
+        pos=finish
+
+
 def uint(data,a,b):
     if not 1<=b-a<=8:
         fail()
@@ -181,7 +221,7 @@ def webm(data):
     last=None
     first=None
     blocks=0
-    for ident,a,b in elements(data,segment[1],segment[2],unknown=(0x1F43B675,)):
+    for ident,a,b in segment_elements(data,segment[1],segment[2]):
         if ident==0x1549A966:
             if info_seen or blocks:
                 fail()

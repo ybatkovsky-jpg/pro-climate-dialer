@@ -1,4 +1,5 @@
 import {test,expect,type Page} from '@playwright/test';
+import {createHash} from 'node:crypto';
 // Use the full bundled Chromium for actual MediaRecorder/WebRTC capture.
 test.use({channel:'chromium'});
 const P='/studio/api/v1';
@@ -75,10 +76,19 @@ test('real browser capture, preview, re-record, private upload, WAV import and d
   await expect(d.getByText(/^Запись · [1-9]\d* с$/)).toBeVisible();
   await d.getByRole('button',{name:'Остановить запись',exact:true}).click();
   await expect(audio).toBeVisible();await expect(audio).not.toHaveAttribute('src',first!);
+  // Preserve the actual second MediaRecorder result independently of trace
+  // request-body capture. Synthetic mic only; never export production audio.
+  const captured=await audio.evaluate(async(a:HTMLAudioElement)=>Array.from(new Uint8Array(await (await fetch(a.src)).arrayBuffer())));
+  const originalBytes=Buffer.from(captured);
+  await info.attach('chromium-original.webm',{body:originalBytes,contentType:'audio/webm'});
   const saving=d.waitForResponse(r=>r.url().includes('/audio/assets?')&&r.request().method()==='POST');
   await d.getByRole('button',{name:'Сохранить оригинал',exact:true}).click();
   const response=await saving;expect(response.status(),await response.text()).toBe(201);
   const original=await response.json();expect(original.media_type).toBe('audio/webm');expect(original.qc_state).toBe('pending');
+  expect(original.original_size).toBe(originalBytes.length);
+  expect(original.original_sha256).toBe(createHash('sha256').update(originalBytes).digest('hex'));
+  const stored=await d.request.get(P+'/audio/assets/'+original.id+'/original');
+  expect(stored.status()).toBe(200);expect(await stored.body()).toEqual(originalBytes);
   await expect(d.getByText('Оригинал сохранён:',{exact:false})).toBeVisible();
   await expect(d.getByRole('button',{name:'Прослушать оригинал',exact:true})).toHaveCount(1);
   await d.getByRole('button',{name:'Прослушать оригинал',exact:true}).click();
