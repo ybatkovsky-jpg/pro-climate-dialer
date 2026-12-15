@@ -316,3 +316,17 @@ def sample(conn,actor,org,f,seed,limit,rid):
     result["digest"]=digest({k:v for k,v in result.items() if k!="items"}|{"ids":[x["id"] for x in chosen]})
     audit(conn,rid,actor,org,"experience_sample",None)
     return result
+
+
+def collect_safely(conn,actor,org,rid,collector,*args):
+    """Isolate journal writes from the already persisted source transaction."""
+    conn.execute("SAVEPOINT experience_collect")
+    try:
+        result=collector(conn,actor,org,*args,rid)
+    except Exception:
+        conn.execute("ROLLBACK TO experience_collect")
+        conn.execute("RELEASE experience_collect")
+        auth.audit(conn,rid,"experience_collect","failure",org_id=org,actor_id=actor)
+        return None
+    conn.execute("RELEASE experience_collect")
+    return result
