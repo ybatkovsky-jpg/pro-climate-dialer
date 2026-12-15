@@ -41,6 +41,14 @@ with tempfile.TemporaryDirectory(prefix="studio-f03-") as directory:
             user = str(uuid4())
             db.execute("INSERT INTO users VALUES(?,?,?,1)",(user,login,encoded))
             db.execute("INSERT INTO memberships VALUES(?,?,?,1)",(experiment_org,user,role))
+        # F13 has independent source runs and users; never pollute F07/F11/F12 fixtures.
+        experience_org = str(uuid4())
+        db.execute("INSERT INTO organizations VALUES(?,?)",(experience_org,"Учебная компания F13"))
+        for login, role in (("studio-experience-owner","owner"),("studio-experience-dictor","dictor"),
+                            ("studio-experience-manager","manager")):
+            user = str(uuid4())
+            db.execute("INSERT INTO users VALUES(?,?,?,1)",(user,login,encoded))
+            db.execute("INSERT INTO memberships VALUES(?,?,?,1)",(experience_org,user,role))
         for login, role in (("studio-admin","admin"),("studio-manager","manager"),("studio-dictor","dictor"),
                             ("studio-expiry","owner"),("studio-network","owner"),
                             ("studio-visual","owner"),("studio-errors","owner"),
