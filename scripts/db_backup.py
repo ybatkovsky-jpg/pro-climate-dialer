@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -333,11 +334,9 @@ def _restore_previous(stash, out_path, manifest):
 
 
 def _drop_previous(stash):
+    # A failed cleanup must preserve the journal for a subsequent repair.
     for prev in stash.values():
-        try:
-            prev.unlink()
-        except OSError:
-            pass
+        prev.unlink(missing_ok=True)
 
 
 def _create_private_temp(parent, prefix):
@@ -452,6 +451,45 @@ def _verify_candidate(db_path, json_path, out_path):
             raise ValueError("candidate pair failed verification: " + "; ".join(result["problems"]))
 
 
+def _normalize_link_publication(target, temp, expected, lock):
+    """Recover precisely the two names created by an interrupted os.link.
+
+    This is NOT a general relaxation of private_fd's one-link invariant.
+    Both journal-owned names must refer to the same regular private inode,
+    with exactly two links and the journaled digest; any third link fails.
+    """
+    if not os.path.lexists(target) or not os.path.lexists(temp):
+        return
+    target, temp = checked_path(target), checked_path(temp)
+    info = target.lstat()
+    other = temp.lstat()
+    if _identity(info) != _identity(other):
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 2 or other.st_nlink != 2:
+        raise PermissionError("unexpected publication links")
+    if os.name == "posix" and (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600):
+        raise PermissionError("publication inode is not private")
+    fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    with os.fdopen(fd, "rb") as source:
+        actual = os.fstat(source.fileno())
+        if _identity(actual) != _identity(info) or actual.st_nlink != 2:
+            raise PermissionError("publication inode changed")
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+        if digest.hexdigest() != expected:
+            raise ValueError("publication artifact digest mismatch")
+    if lock is not None:
+        lock.assert_owned()
+    _assert_identity(target, _identity(info))
+    _assert_identity(temp, _identity(info))
+    if target.lstat().st_nlink != 2 or temp.lstat().st_nlink != 2:
+        raise PermissionError("publication links changed")
+    temp.unlink()
+    _sync_directory(target.parent)
+    _require_private(target)
+
+
 def _recover_locked(out_path, *, prefer_previous=False, lock=None):
     """Recover using the pre-publication journal. Caller owns the target lock."""
     manifest = manifest_path(out_path)
@@ -459,6 +497,26 @@ def _recover_locked(out_path, *, prefer_previous=False, lock=None):
     previous = _previous_paths(out_path)
     temps = tuple(out_path.parent / name for name in journal["temps"])
     targets = (out_path, manifest)
+    # First-publication link/unlink can be interrupted between the two
+    # syscalls. Validate all ordinary artifacts before normalizing links.
+    for i in range(2):
+        allowed = {journal["new"][i]}
+        if journal["old"] is not None:
+            allowed.add(journal["old"][i])
+        for path in (targets[i], previous[i], temps[i]):
+            if not os.path.lexists(path):
+                continue
+            if (journal["old"] is None and path in (targets[i], temps[i])
+                    and os.path.lexists(targets[i]) and os.path.lexists(temps[i])
+                    and _same_target(targets[i], temps[i])):
+                # Normalization below checks digest and exact link count.
+                continue
+            _require_private(path)
+            if sha256_file(path) not in allowed:
+                raise ValueError("publication artifact digest mismatch")
+    if journal["old"] is None:
+        for i in range(2):
+            _normalize_link_publication(targets[i], temps[i], journal["new"][i], lock)
     # Reject unexpected bytes before mutating anything. Never overwrite an
     # unrelated or tampered artifact even when the other generation is valid.
     for i in range(2):
