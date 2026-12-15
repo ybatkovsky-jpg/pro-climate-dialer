@@ -126,3 +126,104 @@ def test_filters_pagination_and_sampling(client,env):
     report=expect(c.get(E+"/analytics",params=params),200)
     assert report["event_count"]==4 and report["groups"]["kind"]=={"unknown_question":4}
     assert report["denominators"]["experiment_assigned"]==0
+
+
+# Reuse the real F10/F12 publication fixtures, not invented manifest rows.
+from tests.integration.test_f09_duplex import ready
+from tests.integration.test_f10_simulation import published,run,turn
+from tests.integration.test_f12_experiments import variants,create,assign_api,observe_api,observation
+
+def test_simulation_collection_and_pin_validation(client,env,published):
+    c,h=client;org=env[1];_,_,m=published
+    for intent,kind in (("unknown","unknown_question"),("interested","positive_moment"),
+                        ("refusal","refusal"),("opt_out","opt_out")):
+        r=run(c,h,m,[turn(intent)])
+        assert r["status"]=="complete"
+        rows=expect(c.get(E+"/events",params={"org_id":org,"source":"offline_simulation"}),200)["items"]
+        items=[x for x in rows if x["source_id"]==r["id"]]
+        assert kind in {x["kind"] for x in items}
+        assert {x["kind"] for x in items}<={kind,"manual_note"}
+        for x in items:
+            assert x["session_id"]==r["id"] and x["version_id"]==m["version_id"]
+            assert x["graph_digest"]==m["graph_digest"] and x["manifest_digest"]==m["digest"]
+            assert x["evidence"] and x["evidence"][0]["start_ms"] is None
+        replay=expect(c.post(E+"/events",headers=h,json={"org_id":org,
+            "source":"offline_simulation","simulation_id":r["id"]}),201)
+        assert replay["created"]==0 and replay["duplicates"]==len(items)
+        assert {x["id"] for x in replay["items"]}=={x["id"] for x in items}
+    pin=dict(version_id=m["version_id"],graph_digest=m["graph_digest"],manifest_digest=m["digest"])
+    asset=m["entries"][0]
+    evidence=[{"evidence_id":"pcm-review","asset_id":asset["pcm_id"],"asset_digest":asset["pcm_sha256"],
+               "start_ms":0,"end_ms":10}]
+    collect(client,org,[event(**pin,evidence=evidence)])
+    collect(client,org,[event(**(pin|{"graph_digest":"0"*64}))],409)
+    collect(client,org,[event(**pin,evidence=[evidence[0]|{"asset_digest":"0"*64}])],422)
+    collect(client,org,[event(**(pin|{"version_id":str(uuid4())}))],404)
+
+def test_collection_failure_does_not_rollback_simulation(client,env,published,monkeypatch):
+    c,h=client;db,org,ids,*_=env;_,_,m=published
+    def damaged(conn,actor,org,run_id,rid):
+        e.insert(conn,actor,org,e.Event.model_validate(event()),rid)
+        raise RuntimeError("synthetic collection fault")
+    with monkeypatch.context() as patch:
+        patch.setattr(e,"collect_simulation",damaged)
+        r=run(c,h,m,[turn("unknown")])
+    assert r["status"]=="complete"
+    with db.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM simulation_runs WHERE id=?",(r["id"],)).fetchone()[0]==1
+        assert conn.execute("SELECT count(*) FROM offline_experience_events").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM audit_log WHERE action='experience_insert'").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM audit_log WHERE action='experience_collect' AND outcome='failure'").fetchone()[0]==1
+    repaired=expect(c.post(E+"/events",headers=h,json={"org_id":org,"source":"offline_simulation",
+        "simulation_id":r["id"]}),201)
+    assert repaired["created"]>=1
+
+def test_experiment_collection_and_cohort_denominators(client,env,variants):
+    c,h=client;org=env[1]
+    row=create(client,env,variants)
+    a=assign_api(client,row,1,"north")
+    b=assign_api(client,row,2,"north")
+    assign_api(client,row,3,"south")
+    o=observation(1,a["assigned_at"])
+    first=observe_api(client,row,o)
+    assert observe_api(client,row,o)==first
+    observe_api(client,row,observation(2,b["assigned_at"],answered=False,converted=False))
+    params={"org_id":org,"experiment_id":row["id"]}
+    items=expect(c.get(E+"/events",params=params),200)["items"]
+    assert len(items)==2 and {x["reason"] for x in items}=={"offline_conversion","offline_unanswered"}
+    replay=expect(c.post(E+"/events",headers=h,json={"org_id":org,"source":"experiment_observation",
+        "experiment_id":row["id"],"identity":a["identity"]}),201)
+    assert replay["created"]==0 and replay["duplicates"]==1
+    # Another experiment with the same identity is a separate assignment unit.
+    other=create(client,env,variants)
+    assign_api(client,other,1,"north")
+    # Simulation/manual events without a linked assignment cannot inflate rates.
+    collect(client,org,[event(kind="crm_outcome")])
+    report=expect(c.get(E+"/analytics",params=params),200)
+    assert report["denominators"]=={"experiment_assigned":3,"experiment_answered":1,
+        "campaign_assigned":0,"campaign_answered":None}
+    assert report["groups"]["source"]=={"experiment_observation":2}
+    assert report["groups"]["segment"]=={"north":2}
+    rates={x["kind"]:x for x in report["rates"]}
+    assert rates["crm_outcome"]["rate_assigned"]==pytest.approx(2/3)
+    assert rates["crm_outcome"]["rate_answered"]==1
+    north=expect(c.get(E+"/analytics",params=params|{"segment":"north"}),200)
+    assert north["denominators"]["experiment_assigned"]==2
+    contact=expect(c.get(E+"/analytics",params=params|{"identity":a["identity"]}),200)
+    assert contact["denominators"]["experiment_assigned"]==1 and contact["event_count"]==1
+    version=next(x["version_id"] for x in items if x["identity"]==a["identity"])
+    by_version=expect(c.get(E+"/analytics",params=params|{"version_id":version}),200)
+    assert by_version["event_count"]==sum(x["version_id"]==version for x in items)
+    future=expect(c.get(E+"/analytics",params=params|{"from_at":4102444800}),200)
+    assert future["event_count"]==future["denominators"]["experiment_assigned"]==0
+    all_report=expect(c.get(E+"/analytics",params={"org_id":org}),200)
+    assert all_report["denominators"]["experiment_assigned"]==4
+    assert all_report["event_count"]==3
+
+def test_query_validation_and_strict_sample_body(client,env):
+    c,h=client;org=env[1]
+    for path in ("/events","/analytics"):
+        for bad in ({"from_at":20,"to_at":10},{"identity":"1234"},{"kind":"bogus"}):
+            expect(c.get(E+path,params={"org_id":org}|bad),422)
+    expect(c.post(E+"/sample",headers=h,json={"org_id":org,"seed":"x","limit":1,
+        "filters":{"unexpected":True}}),422)
