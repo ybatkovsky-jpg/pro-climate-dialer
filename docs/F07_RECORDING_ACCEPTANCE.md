@@ -1,6 +1,6 @@
 # F07 — студия записи оригиналов: отчёт приёмки
 
-Статус: F07a/b/c реализованы и предъявляются владельцу. F08 не начат. Ветка dev/voice-scenario-studio; база F06 18c00550389c82a417a6fa5aa21b8b644e8b6e95. Полностью зелёная программная ревизия ab423abd9d6585183129a6c3b10335d8ec198757; дополнительная программная ревизия a966914451aee67bacbde46ad7a15f7382713329. Только офлайн, без звонков, ESL, STT/TTS и клиентских данных. Документ не даёт разрешения на коммерческое использование голосов.
+Статус: F07a/b/c реализованы и предъявляются владельцу. F08 не начат. Ветка dev/voice-scenario-studio; база F06 18c00550389c82a417a6fa5aa21b8b644e8b6e95. Финальная полностью зелёная программная ревизия a966914451aee67bacbde46ad7a15f7382713329; промежуточная зелёная ревизия ab423abd9d6585183129a6c3b10335d8ec198757. Только офлайн, без звонков, ESL, STT/TTS и клиентских данных. Документ не даёт разрешения на коммерческое использование голосов.
 
 ## 1. Коммиты и CI
 
@@ -13,7 +13,7 @@
 | F07c — полный Chromium | d2ff43762162b1a01743dba40230298916b518bd | [49575514606](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/runs/49575514606) success | [49575514886](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/runs/49575514886) failure |
 | F07c — WebM cluster boundaries | bf5f5cf006115cca16634a48d908321d1946a320 | [49577270477](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/runs/49577270477) success | [49577270338](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/runs/49577270338) failure |
 | F07c — Studio DB lifecycle | ab423abd9d6585183129a6c3b10335d8ec198757 | [49578750351](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/runs/49578750351) success | [49578750326](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/runs/49578750326) success |
-| F07c — SQLite advisory locks | a966914451aee67bacbde46ad7a15f7382713329 | [49579955019](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/runs/49579955019) in_progress | [49579955021](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/runs/49579955021) success |
+| F07c — SQLite advisory locks | a966914451aee67bacbde46ad7a15f7382713329 | [49579955019](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/runs/49579955019) success | [49579955021](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/runs/49579955021) success |
 
 Подтверждённый ab423ab:
 
@@ -26,13 +26,20 @@
 | offline | 152663988727 | success |
 | d06-long | 152663991726 | штатно skipped |
 
-744 = 631 исторический baseline D06 + 113 Studio F, из них 91 до F07 + 22 F07. Browser E2E отдельно. На дополнительном a966914 добавлен ещё один тест (ожидаемые 745 collected / 114 F). Фактический CI на момент оформления: Studio frontend 49579955021 success, 14/14 E2E (54.2 s), F06 6.7 s, F07 11.4 s. Voice stability 49579955019: полный прогон ещё не завершён.
-- 152668300898: success
-- 152668300178: success
-- 152668300648: success
-- 152668300879: in_progress
-- legacy-collection: 160 passed in 2.43s; 745 tests collected in 2.46s; 585 passed, 21 warnings in 154.05s (0:02:34)
-- windows-smoke: 114 passed, 1 warning in 95.66s (0:01:35)
+744 = 631 исторический baseline D06 + 113 Studio F, из них 91 до F07 + 22 F07. Browser E2E отдельно.
+
+Итоговая подтверждённая программная ревизия a966914:
+
+| Job | ID | Фактический результат |
+|---|---|---|
+| chromium-linux | 152668298850 | success; 14/14 E2E (54.2 s); F06 6.7 s, F07 11.4 s |
+| legacy-collection | 152668300178 | success; 745 collected, 585 integration/e2e passed (21 warnings), 160 unit passed |
+| windows-smoke | 152668300648 | success; 114 F passed (1 warning) |
+| windows-b06 | 152668300879 | success; 114 F passed (1 warning) |
+| offline | 152668300898 | success |
+| d06-long | 152668303399 | штатно skipped |
+
+745 = 631 baseline + 114 Studio F (91 предыдущих + 23 F07). Оба финальных CI success; все четыре обязательных Python jobs завершены. Независимый локальный Windows-прогон владельца: 19 F07 на efe824c и 21 на bf5f5cf; финальные 23 F07 подтверждены CI, не приписываются прежнему локальному прогону.
 
 Документационный коммит имеет собственный push CI; результат не переносится автоматически с программного SHA.
 
@@ -65,7 +72,7 @@ d2ff437 (frontend 49575514886) решил проблему захвата: по�
 
 Причина: Chromium выдаёт Segment и несколько Cluster с unknown size, предыдущий алгоритм считал первый Cluster до EOF и отклонял следующий Cluster как дочерний. bf5f5cf добавляет segment_elements: проход по EBML element boundaries, завершение unknown Cluster перед следующим segment-level ID, без поиска сигнатуры в compressed payload. Не ослабляет проверку TOC, размер и длительность. Локальное воспроизведение прежнего/исправленного алгоритмов на обоих полных файлах: старый отказ, новый audio/webm 1860 ms, удаление последнего байта отказ. В pytest добавлен точный 289-byte prefix на полной границе SimpleBlock с двумя unknown clusters, ожидаемая длительность 480 ms, SHA-256 3d0cdb8f2b8392dacd16fbbd7309fb0a0155b67da67e915ac401dacbda62c703; дополнительные malformed и late timestamp. Сохранены прежние negative cases. F07 E2E на bf5f5cf success (13.7 s), полный frontend run красный из-за отдельного F06 HTTP 503 storage_unavailable.
 
-ab423ab: trace показал 503 при validate карточки F06 одновременно с GET списка/версий; точное исключение старого лога неизвестно. Устранён риск конкурентной проверки SQLite sidecar при lifecycle open/close: RLock внутри экземпляра StudioDB охватывает synchronous connection и initialize, без снятия private path/inode checks; без await в transaction. Добавлен тест конкурентных чтений/записей и безопасный лог exception class/request_id без содержимого. Дополнительный a966914, обнаруженный на HEAD при оформлении документа, сохраняет живые POSIX SQLite advisory locks: _check_sqlite_files использует lstat вместо open/close DB и sidecars в доверенном приватном каталоге; тип, число ссылок, uid/mode проверяются, обязательная БД должна существовать. Независимый subprocess проверяет, что BEGIN IMMEDIATE остаётся locked при _checked и nested reader, затем acquired после commit. F06 E2E дополнен явной проверкой HTTP 200 и digest/revision. Не доказательство первопричины конкретного 503; не поддержка многопроцессного/многоэкземплярного доступа. D06 core не изменён.
+ab423ab: trace показал HTTP 503 storage_unavailable при validate карточки F06 за 17.137 ms (request_id ed92584b-3b6e-4aec-ac28-67693b5abe6a) одновременно с GET списка/версий; не 429, не медленный ответ. Точное исключение старого лога неизвестно. Устранён риск конкурентной проверки SQLite sidecar при lifecycle open/close: RLock внутри экземпляра StudioDB охватывает synchronous connection и initialize, без снятия private path/inode checks; без await в transaction. Добавлен тест конкурентных чтений/записей и безопасный лог exception class/request_id без содержимого. Локальный эксперимент на временной SQLite WAL: независимый процесс получает SQLITE_BUSY при BEGIN IMMEDIATE в родителе, затем raw open/close DB/WAL/SHM в родителе снимает блокировку; после lstat вместо raw open/close и чтения committed snapshot блокировка сохраняется. a966914 сохраняет живые POSIX SQLite advisory locks: _check_sqlite_files использует lstat вместо open/close DB и sidecars в доверенном приватном каталоге; тип, число ссылок, uid/mode проверяются, обязательная БД должна существовать. Независимый subprocess проверяет, что BEGIN IMMEDIATE остаётся locked при _checked и nested reader, затем acquired после commit. F06 E2E дополнен явной проверкой HTTP 200, exact digest/revision, valid=true, issues=[] и прежнего UI success. Серверный лог дополнен sqlite_errorcode без текста исключения. Таймауты и rate limits не ослаблены. Не доказательство первопричины конкретного 503; не поддержка многопроцессного/многоэкземплярного доступа. D06 core не изменён.
 
 ## 5. F07b: браузер
 
@@ -73,13 +80,13 @@ ab423ab: trace показал 503 при validate карточки F06 одно�
 
 ## 6. F07c: тестирование
 
-tests/integration/test_f07_recording.py — 22 cases на ab423ab, дополнительный lock-probe на a966914: допустимые контейнеры, 14 malformed inputs с короткими test IDs (исправление Windows collection), consent/RBAC/cross-org, CSRF, size, idempotency, actual signature versus MIME, SHA-256/permissions/readback, corruption/missing, immutable metadata, revocation, quota/rate, migration v5→v6, реальный Chromium prefix и truncated block/cluster payload/late timestamp, concurrent DB lifecycle, межпроцессная проверка advisory lock. Все 631 baseline + 91 предыдущий F сохранены.
+tests/integration/test_f07_recording.py — 23 cases на финальном a966914 (22 на ab423ab и дополнительный lock-probe): допустимые контейнеры, 14 malformed inputs с короткими test IDs (исправление Windows collection), consent/RBAC/cross-org, CSRF, size, idempotency, actual signature versus MIME, SHA-256/permissions/readback, corruption/missing, immutable metadata, revocation, quota/rate, migration v5→v6, реальный Chromium prefix и truncated block/cluster payload/late timestamp, concurrent DB lifecycle, межпроцессная проверка advisory lock. Все 631 baseline + 91 предыдущий F сохранены.
 
 frontend/voice-studio/e2e/recording.spec.ts — настоящий API, временная БД, синтетические owner/dictor, approved scenario через F05/F04. Owner назначает реплику, dictor видит блокировку без согласия. Owner подтверждает учебный документ, диктор обновляет очередь. Полный Chromium (channel chromium) с --use-fake-device-for-media-stream и grantPermissions microphone; без подмены getUserMedia/MediaRecorder. Проверка настоящего capture, воспроизведения audio, изменения playback currentTime, rerecord, отсутствия upload до Save. Второй фактический blob прикрепляется к тестовому отчёту как chromium-original.webm; API 201, metadata SHA-256/size совпадают, GET /original побайтово равен browser blob. Импорт синтетического WAV 500 ms, оба оригинала в истории, QC pending. Реальный запрет Chromium permissions через CDP, ошибка в UI, третий asset не создан. Без retries/skip, без глобального fake UI permission bypass. Только синтетическая аудиозапись.
 
 ## 7. Скриншоты и артефакты
 
-[Артефакт ab423ab 16898928469](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/runs/49578750326/artifacts/16898928469), 5415273 bytes; [артефакт a966914 16899802975](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/runs/49579955021/artifacts/16899802975), 5423447 bytes. Оба скачаны, пять PNG в каждом. Визуально проверена композиция ab423ab. Из test-results/recording-real-browser-cap-135d7-mport-and-denied-permission:
+[Артефакт ab423ab 16898928469](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/runs/49578750326/artifacts/16898928469), 5415273 bytes; [артефакт a966914 16899802975](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/runs/49579955021/artifacts/16899802975), 5423447 bytes. Оба скачаны, пять PNG в каждом. Визуально проверена композиция финального a966914: pending consent, owner approval, local preview, два originals, permission denied. Из test-results/recording-real-browser-cap-135d7-mport-and-denied-permission:
 
 | PNG | Размер | Экран |
 |---|---|---|
