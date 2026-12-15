@@ -3,6 +3,8 @@ provider/CRM boundary and staging_smoke.run. Only external peers and native
 inference are emulated; the production smoke path is exercised end to end.
 """
 import asyncio
+import copy
+import time
 import functools
 import json
 import os
@@ -28,7 +30,7 @@ COMMENT_ID = "91"
 
 
 class D01Stand:
-    def __init__(self, tmp_path, monkeypatch):
+    def __init__(self, tmp_path, monkeypatch, *, shared_sessions=None):
         self.tmp_path = Path(tmp_path)
         self.monkeypatch = monkeypatch
         self.peer = None
@@ -41,6 +43,8 @@ class D01Stand:
         self._url = None
         self._esl = None
         self._session = 0
+        self.shared_sessions = shared_sessions
+        self._shared_args = None
 
     # -- setup ---------------------------------------------------------
     async def start(self):
@@ -103,8 +107,30 @@ class D01Stand:
         self._session += 1
         directory = self.tmp_path / f"session{self._session}"
         directory.mkdir(mode=0o700, exist_ok=True)
-        self.args = arguments(directory)
-        register_tariff(self.args)
+        if self.shared_sessions is None:
+            self.args = arguments(directory)
+            register_tariff(self.args)
+        elif self._shared_args is None:
+            from core.voice_budget import VoiceBudget
+            from core.voice_cost import Rate
+            from core import voice_accounting
+            self.args = arguments(directory)
+            with VoiceBudget(self.args.state)._transaction() as db:
+                # The synthetic test budget intentionally covers every call
+                # without inventing CDR evidence or releasing unknown charges.
+                db.execute("UPDATE voice_budget_period SET limit_micro=? WHERE period='test'",
+                           (self.shared_sessions * 5000000,))
+                now = int(time.time())
+                voice_accounting.register(db, "test", now-60, now+86400,
+                                          {"telephony": Rate("ms", 1000, "0.01", False)})
+            self._shared_args = copy.copy(self.args)
+        else:
+            self.args = copy.copy(self._shared_args)
+            records = directory / "records"
+            records.mkdir(mode=0o700)
+            self.args.record_dir = records
+        if self.shared_sessions is not None:
+            self.args.session_artifact = str(directory / "correlation.json")
         self.args.confirm_test_crm = True
         self.args.crm_portal = CRM_PORTAL
         self.args.crm_deal_id = CRM_DEAL_ID
