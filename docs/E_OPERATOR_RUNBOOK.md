@@ -120,7 +120,7 @@ GET /api/call/reconciliation с X-API-Key. Контролировать один
 При аварии прекратить новые задания, установить внешний pause по разделу
 10, оставить управляющий контур для сверки. A02: POST
 /api/call/reconcile/{uuid} с X-API-Key только при отсутствии локального
-handler и возможности старого originate; 200 confirmed absent, 409
+handler и после исключения возможности старого originate; 200 confirmed absent, 409
 slot retained/conflict, 503 unavailable. A02 действует только на
 middleware outbound_session. Для staging отдельно --status --state
 "$STATE"; A02 не освобождает voice_reservation. При unknown сохранять
