@@ -141,3 +141,125 @@ def test_concurrent_assign(session,env,variants):
     with db.connection() as conn:
         assert conn.execute("SELECT count(*) FROM offline_experiment_assignments WHERE experiment_id=?",(row["id"],)).fetchone()[0]==1
         assert conn.execute("SELECT count(*) FROM audit_log WHERE entity_id=? AND action='experiment_assign'",(row["id"],)).fetchone()[0]==1
+
+
+def observation(i,when,**changes):
+    return dict(identity=phone(i),request_key=str(uuid4()),observed_at=when,
+                answered=True,converted=True,evidence_ref="synthetic observation") | changes
+
+def observe_api(session,row,body,status=201):
+    c,h=session
+    return expect(c.post(endpoint(row,"/observe"),headers=h,json=body),status)
+
+def test_outcomes_window_denominators_and_replay(session,env,variants):
+    row=create(session,env,variants)
+    db=env[0]
+    actor=env[2]["owner"]
+    eid=row["id"]
+    now=int(time.time())
+    # Inject deterministic evaluation times; no sleeps or wall-clock race.
+    with db.connection(write=True) as conn:
+        for i in range(20):
+            e.assign(conn,actor,eid,e.Assign(identity=phone(i),stratum="north"),str(uuid4()),now=now-120)
+        assignments=[dict(x) for x in conn.execute(
+            "SELECT * FROM offline_experiment_assignments WHERE experiment_id=? ORDER BY identity",(eid,))]
+        groups={k:[a for a in assignments if a["arm"]==k] for k in ("A","B")}
+        assert all(len(g)>=3 for g in groups.values())
+    for arm,group in groups.items():
+        indexes=[int(a["identity"][-4:]) for a in group]
+        a=observation(indexes[0],now-60) # exactly at the inclusive boundary
+        first=observe_api(session,row,a)
+        assert observe_api(session,row,a)==first
+        observe_api(session,row,a|{"converted":False},409)
+        observe_api(session,row,a|{"request_key":str(uuid4())},409)
+        observe_api(session,row,observation(indexes[1],now-59)) # outside window
+        observe_api(session,row,observation(indexes[2],now-100,converted=False))
+    observe_api(session,row,observation(99,now),404)
+    observe_api(session,row,observation(0,now,answered=False),422)
+    with db.connection() as conn:
+        report=e.report(conn,actor,eid,now=now)
+    for arm in report["arms"]:
+        assert arm["assigned"]==len(groups[arm["arm"]])
+        assert arm["answered"]==2
+        assert arm["converted_in_window"]==1
+        assert arm["conversion_assigned"]==pytest.approx(1/arm["assigned"])
+        assert arm["conversion_answered"]==.5
+        assert arm["mature"]==arm["assigned"]
+    assert report["sample_size_equal_groups"]==e.sample_size(.1,.05)
+    assert report["mde"]==.05 and report["alpha"]==.05 and report["target_power"]==.8
+    assert report["screening_only"] and not report["sample_adequate"]
+    assert report["winner"] is None and report["status"]=="open"
+    assert not report["live_authorized"]
+
+@pytest.mark.parametrize("critical",["unsafe","opt_out_violation","consent_violation","privacy_violation"])
+def test_hard_stop_independent_of_kpi(session,env,variants,critical):
+    row=create(session,env,variants)
+    a=assign_api(session,row,1)
+    b=assign_api(session,row,2)
+    body=observation(1,a["assigned_at"],critical=critical)
+    saved=observe_api(session,row,body)
+    assert observe_api(session,row,body)==saved
+    assert assign_api(session,row,1)==a
+    assign_api(session,row,3,status=409)
+    observe_api(session,row,observation(2,b["assigned_at"]),409)
+    c,h=session
+    report=expect(c.get(endpoint(row,"/report")),200)
+    assert report["status"]=="critical_stop"
+    assert report["stop"]["reason"]=="critical_violation"
+    assert report["stop"]["evidence_ref"]==body["evidence_ref"]
+    assert sum(x["critical"] for x in report["arms"])==1
+    assert sum(x["converted_in_window"] for x in report["arms"])==1
+
+def test_manual_stop_and_fixed_sample_followup(session,env,variants):
+    c,h=session
+    row=create(session,env,variants,max_assignments=2)
+    a=assign_api(session,row,1)
+    b=assign_api(session,row,2)
+    assign_api(session,row,3,status=409)
+    r=expect(c.get(endpoint(row,"/report")),200)
+    assert r["stop"]["reason"]=="sample_limit"
+    observe_api(session,row,observation(1,a["assigned_at"]))
+    other=create(session,env,variants)
+    x=assign_api(session,other,1)
+    stop=expect(c.post(endpoint(other,"/stop"),headers=h,json={"evidence_ref":"manual pause evidence"}),200)
+    assert stop["reason"]=="manual"
+    assert expect(c.post(endpoint(other,"/stop"),headers=h,json={"evidence_ref":"repeat"}),200)==stop
+    assign_api(session,other,2,status=409)
+    observe_api(session,other,observation(1,x["assigned_at"]),409)
+    assert expect(c.get(endpoint(other,"/report")),200)["status"]=="stopped"
+
+@pytest.mark.parametrize("role,read,write",[
+    ("owner",200,201),("admin",200,201),("manager",200,403),("dictor",403,403),("foreign",404,404),
+])
+def test_rbac_org_scope(session,env,variants,role,read,write):
+    row=create(session,env,variants)
+    with TestClient(create_app(env[0]),base_url="https://localhost") as c:
+        h=signin(c,role)
+        for suffix in ("","/assignments","/report"):
+            expect(c.get(endpoint(row,suffix)),read)
+        expect(c.get(P+"/experiments",params={"org_id":env[1]}),read)
+        assign_api((c,h),row,1,status=write)
+        if write!=201:
+            expect(c.post(P+"/experiments",headers=h,json={"org_id":env[1],"design":design(variants)}),write)
+            expect(c.post(endpoint(row,"/stop"),headers=h,json={"evidence_ref":"test"}),write)
+            observe_api((c,h),row,observation(1,int(time.time())),write)
+
+def test_csrf_audit_no_live(session,env,variants):
+    c,h=session
+    row=create(session,env,variants)
+    for path,body in ((P+"/experiments",{"org_id":env[1],"design":design(variants)}),
+                      (endpoint(row,"/assign"),{"identity":phone(1),"stratum":"north"}),
+                      (endpoint(row,"/observe"),observation(1,int(time.time()))),
+                      (endpoint(row,"/stop"),{"evidence_ref":"test"})):
+        expect(c.post(path,json=body),403)
+    a=assign_api(session,row,1)
+    body=observation(1,a["assigned_at"])
+    observe_api(session,row,body)
+    observe_api(session,row,body)
+    expect(c.post(endpoint(row,"/stop"),headers=h,json={"evidence_ref":"test"}),200)
+    with env[0].connection() as conn:
+        counts=dict(conn.execute("SELECT action,count(*) FROM audit_log WHERE entity_id=? AND outcome='success' GROUP BY action",(row["id"],)).fetchall())
+    for action in ("experiment_create","experiment_assign","experiment_observe","experiment_stop"):
+        assert counts[action]==1
+    for path in ("/originate","/esl","/start-call",endpoint(row,"/start").removeprefix(P)):
+        expect(c.post(P+path,headers=h,json={}),404)
