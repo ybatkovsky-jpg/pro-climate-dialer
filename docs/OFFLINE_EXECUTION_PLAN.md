@@ -119,3 +119,15 @@ A03: бюджетный snapshot берётся только из операто
 Запись D06-R1 выше историческая: её открытые матрица отказов и
 инфраструктурные пункты закрыты этапами 2–3. Открыты нагрузочная
 атрибуция/приёмка и итоговый D06-аудит; E01–E03 остаются отдельно.
+
+
+Дополнение D06-R4: CI 49499470278 (eec6534), Windows 100 stream, job
+152385955352 success, artifact 16859033582 независимо прочитан:
+manifest.ok=true, 7/7 подпрогонов. 100/100, 92.904 s, CPU 9.641 s
+(10.37%), RSS 75313152→77037568 bytes, private bytes 91148288→91537408,
+handles 226/266/252. p95/p99 цикла 1034.761/1341.556 ms; 64/64
+перегрузок, 15/15 faults, 3/3 A02 и 3/3 D01 restart, 0 дублей/cleanup
+violations. SQLite commit p95 328.120 ms, reserve 5.282 ms; live
+bridge/esl/http=0 после GC. Длинные 500/1000 A/B и handle attribution
+остаются открыты; 714f02a добавляет named handle types, executor
+shutdown diagnostic и parity-тест. Stage 4/6 не приняты.
