@@ -224,3 +224,95 @@ def manual_import(conn,actor,org,entries,rid):
     if not 1<=len(entries)<=200 or any(x.source!="manual_import" for x in entries):
         raise HTTPException(422,"invalid_request")
     return save_batch(conn,actor,org,entries,rid)
+
+
+def filtered(conn,org,f):
+    where=["org_id=?"];args=[org]
+    for key,value in f.model_dump().items():
+        if value is None:continue
+        column,op=("occurred_at",">=") if key=="from_at" else ("occurred_at","<=") if key=="to_at" else (key,"=")
+        where.append(column+op+"?");args.append(value)
+    return conn.execute("SELECT * FROM offline_experience_events WHERE "+" AND ".join(where)+" ORDER BY occurred_at DESC,id",args)
+
+def list_events(conn,actor,org,f,limit=50,offset=0):
+    auth.membership(conn,actor,org,roles=READERS)
+    from itertools import islice
+    return {"items":[row_event(x) for x in islice(filtered(conn,org,f),offset,offset+limit)],
+            "limit":limit,"offset":offset,"offline_only":True}
+
+def analytics(conn,actor,org,f):
+    auth.membership(conn,actor,org,roles=READERS)
+    from collections import Counter,defaultdict
+    events=list(filtered(conn,org,f))
+    # Cohort = assigned units, not event rows. A campaign assignment and an
+    # experiment assignment are different units and must not be pooled.
+    cohort={}
+    for a in conn.execute("""SELECT a.experiment_id,a.identity,a.stratum,a.assigned_at,v.version_id,
+        o.answered,o.observed_at,e.design_json FROM offline_experiment_assignments a
+        JOIN offline_experiment_arms v ON v.org_id=a.org_id AND v.experiment_id=a.experiment_id AND v.arm=a.arm
+        JOIN offline_experiments e ON e.org_id=a.org_id AND e.id=a.experiment_id
+        LEFT JOIN offline_experiment_observations o ON o.org_id=a.org_id AND o.experiment_id=a.experiment_id AND o.identity=a.identity
+        WHERE a.org_id=?""",(org,)):
+        if any(value is not None and a[key]!=value for key,value in
+               (("experiment_id",f.experiment_id),("identity",f.identity),("stratum",f.segment),("version_id",f.version_id))):continue
+        if f.from_at is not None and a["assigned_at"]<f.from_at:continue
+        if f.to_at is not None and a["assigned_at"]>f.to_at:continue
+        window=json.loads(a["design_json"])["window_seconds"]
+        answered=bool(a["answered"] and a["observed_at"]<=a["assigned_at"]+window
+                      and (f.to_at is None or a["observed_at"]<=f.to_at))
+        cohort[(a["experiment_id"],a["identity"])]=answered
+    campaigns=0
+    if f.experiment_id is None and f.segment is None:
+        for a in conn.execute("""SELECT a.identity,c.version_id,r.evaluated_at FROM offline_campaign_assignments a
+            JOIN offline_campaigns c ON c.org_id=a.org_id AND c.id=a.campaign_id
+            JOIN offline_campaign_runs r ON r.org_id=a.org_id AND r.id=a.run_id WHERE a.org_id=?""",(org,)):
+            if f.identity is not None and a["identity"]!=f.identity:continue
+            if f.version_id is not None and a["version_id"]!=f.version_id:continue
+            if f.from_at is not None and a["evaluated_at"]<f.from_at:continue
+            if f.to_at is not None and a["evaluated_at"]>f.to_at:continue
+            campaigns+=1
+    assigned=len(cohort);answered=sum(cohort.values())
+    groups={key:dict(sorted(Counter(x[key] for x in events).items())) for key in ("kind","source","reason","segment")}
+    rates=[]
+    for kind in KINDS:
+        units={(x["experiment_id"],x["identity"]) for x in events if x["kind"]==kind and (x["experiment_id"],x["identity"]) in cohort}
+        yes=sum(cohort[u] for u in units)
+        rates.append({"kind":kind,"events":groups["kind"].get(kind,0),"assigned_units_with_event":len(units),
+                      "answered_units_with_event":yes,"rate_assigned":len(units)/assigned if assigned else None,
+                      "rate_answered":yes/answered if answered else None})
+    return {"offline_only":True,"event_count":len(events),"groups":groups,"rates":rates,
+            "denominators":{"experiment_assigned":assigned,"experiment_answered":answered,
+                            "campaign_assigned":campaigns,"campaign_answered":None},
+            "filters":f.model_dump(mode="json"),
+            "limitations":["event filters restrict numerators; cohort filters restrict denominators",
+                           "period filters assignment time for cohort and occurrence time for events",
+                           "campaign plans have no observed answer denominator",
+                           "simulation events without assigned identity are counts only"]}
+
+def sample(conn,actor,org,f,seed,limit,rid):
+    auth.membership(conn,actor,org,roles=LEADERS)
+    if not 1<=limit<=200 or not 1<=len(seed)<=128 or not seed.strip():
+        raise HTTPException(422,"invalid_request")
+    from collections import defaultdict
+    rows=list(filtered(conn,org,f))
+    # Proportional stratification by kind/source/segment, largest remainder.
+    strata=defaultdict(list)
+    for row in rows:
+        strata[(row["kind"],row["source"],row["segment"])].append(row)
+    n=min(limit,len(rows));chosen=[]
+    if rows:
+        quotas={k:n*len(v)//len(rows) for k,v in strata.items()}
+        remainder=n-sum(quotas.values())
+        order=sorted(strata,key=lambda k:(-(n*len(strata[k])%len(rows)),digest([seed,k])))
+        for k in order[:remainder]:quotas[k]+=1
+        for k,v in sorted(strata.items()):
+            chosen.extend(sorted(v,key=lambda x:(digest([seed,x["id"]]),x["id"]))[:quotas[k]])
+    chosen.sort(key=lambda x:x["id"])
+    snapshot=digest(sorted((x["id"],x["input_digest"]) for x in rows))
+    result={"seed":seed,"limit":limit,"size":len(chosen),"population":len(rows),
+            "population_digest":snapshot,"filters":f.model_dump(mode="json"),
+            "items":[row_event(x) for x in chosen],"offline_only":True,
+            "method":"proportional_kind_source_segment_v1"}
+    result["digest"]=digest({k:v for k,v in result.items() if k!="items"}|{"ids":[x["id"] for x in chosen]})
+    audit(conn,rid,actor,org,"experience_sample",None)
+    return result
