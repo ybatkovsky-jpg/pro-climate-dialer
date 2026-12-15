@@ -97,11 +97,33 @@ class Probe:
             self.sample(stand)
             await asyncio.sleep(.1)
 
-    async def assert_closed(self, stand, baseline):
+    @staticmethod
+    def _provider_accept_tasks(stand):
+        """Windows Proactor rotates the accept future of the *one* live provider listener.
+
+        Match by the actual future of that socket, not by coroutine/task name.
+        No other accept task is excluded, and after stop even these must end.
+        """
+        loop = asyncio.get_running_loop()
+        futures = getattr(loop, "_accept_futures", {})
+        owned = {futures[sock.fileno()] for site in stand._runner.sites
+                 for sock in site._server.sockets if sock.fileno() in futures} if stand._runner else set()
+        return {task for task in asyncio.all_tasks()
+                if getattr(task.get_coro(), "cr_frame", None) is not None
+                and any(task.get_coro().cr_frame.f_locals.get("future") is future for future in owned)}
+
+    @staticmethod
+    async def assert_tasks_closed(baseline, stand=None):
+        def pending():
+            infrastructure = Probe._provider_accept_tasks(stand) if stand is not None else set()
+            return set(asyncio.all_tasks()) - baseline - infrastructure
         deadline = asyncio.get_running_loop().time() + 2
-        while set(asyncio.all_tasks()) - baseline and asyncio.get_running_loop().time() < deadline:
+        while pending() and asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(.01)
-        assert not (set(asyncio.all_tasks()) - baseline)
+        assert not pending(), [repr(task) for task in pending()]
+
+    async def assert_closed(self, stand, baseline):
+        await self.assert_tasks_closed(baseline, stand)
         assert stand._esl is None
         peer = stand.peer
         assert not peer.handlers and not peer.writers
@@ -139,6 +161,7 @@ async def test_d06_measured_endurance(tmp_path, monkeypatch, environment):
               "python": platform.python_version(), "requested": sessions,
               "admission_limit": 1, "state": "shared_sqlite", "calls": calls,
               "samples": probe.samples, "ok": False}
+    original_tasks = set(asyncio.all_tasks())
     await stand.start()
     gc.collect()
     before = probe.sample(stand, phase="baseline")
@@ -195,6 +218,7 @@ async def test_d06_measured_endurance(tmp_path, monkeypatch, environment):
                 assert voice_accounting.status(db, uid)["terminal"] == 1
             await probe.assert_closed(stand, baseline)
             calls[-1]["resources_closed"] = True
+            gc.collect()
             probe.sample(stand, phase="after_call", index=index + 1)
         with store._db() as db:
             terminal = db.execute("SELECT session_id FROM staging_budget_terminal").fetchall()
@@ -215,6 +239,7 @@ async def test_d06_measured_endurance(tmp_path, monkeypatch, environment):
         watch.cancel()
         await asyncio.gather(watch, return_exceptions=True)
         await stand.stop()
+        await Probe.assert_tasks_closed(original_tasks)
         gc.collect()
         after = probe.sample(stand, phase="final")
         elapsed = time.perf_counter() - start
@@ -251,6 +276,7 @@ async def test_d06_measured_overload(tmp_path, monkeypatch, environment):
     assert 2 <= contenders <= 1000
     stand = D01Stand(tmp_path, monkeypatch, shared_sessions=2)
     probe = Probe(monkeypatch)
+    original_tasks = set(asyncio.all_tasks())
     await stand.start()
     await stand.begin()
     peer = stand.peer
@@ -327,6 +353,7 @@ async def test_d06_measured_overload(tmp_path, monkeypatch, environment):
         watch.cancel()
         await asyncio.gather(watch, return_exceptions=True)
         await stand.stop()
+        await Probe.assert_tasks_closed(original_tasks)
         report.update(elapsed_s=round(time.perf_counter()-start, 3),
                       rejected_observed=len(calls),
                       rejection_latency=_percentiles([c["latency_ms"] for c in calls]),
@@ -392,6 +419,7 @@ async def test_d06_measured_random_faults(tmp_path, monkeypatch, environment):
                 mp.setattr(stand, "_llm", llm)
                 mp.setattr(stand, "_tts", tts)
                 mp.setattr(stand, "_crm", crm)
+                original_tasks = set(asyncio.all_tasks())
                 await stand.start()
                 await stand.begin()
                 peer = stand.peer
@@ -474,12 +502,15 @@ async def test_d06_measured_random_faults(tmp_path, monkeypatch, environment):
                     row.update(recovery_or_block_ms=round((time.perf_counter()-recovery_start)*1000, 3),
                                crm_writes=stand.crm_calls.count("crm.timeline.comment.add"))
                 finally:
-                    await stand.close_session()
-                    await probe.assert_closed(stand, baseline)
-                    row["resource_cleanup_ok"] = True
-                    watch.cancel()
-                    await asyncio.gather(watch, return_exceptions=True)
-                    await stand.stop()
+                    try:
+                        await stand.close_session()
+                        await probe.assert_closed(stand, baseline)
+                        row["resource_cleanup_ok"] = True
+                    finally:
+                        watch.cancel()
+                        await asyncio.gather(watch, return_exceptions=True)
+                        await stand.stop()
+                        await Probe.assert_tasks_closed(original_tasks)
                     row["final"] = probe.sample(stand, phase="final")
                     row["peaks"] = {key: max((s[key] for s in probe.samples if s[key] is not None),
                                               default=None) for key in ("rss_bytes", "handles", "tasks",
