@@ -39,6 +39,11 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
 }
 export function errorText(error: unknown): string {
   if (!(error instanceof ApiError)) return 'Не удалось выполнить операцию.';
+  if (error.code === 'audio_invalid') return 'Файл не соответствует допустимому формату WAV PCM16 или WebM/Opus либо длительности до 60 секунд.';
+  if (error.code === 'audio_too_large') return 'Файл превышает лимит 20 МиБ.';
+  if (error.code === 'audio_quota') return 'Лимит приватного хранилища исчерпан. Обратитесь к администратору.';
+  if (error.code === 'audio_timeout') return 'Истекло время передачи записи. Повторите сохранение той же записи.';
+  if (error.code === 'consent_required') return 'Нет действующего согласия назначенного диктора.';
   if (error.code === 'knowledge_invalid') return 'Карточка или набор знаний не соответствует требованиям проверки.';
   if (error.code === 'knowledge_not_approved') return 'Знание не утверждено. Выберите утверждённую версию.';
   if (error.code === 'knowledge_superseded') return 'Версия знания устарела. Обновите список утверждённых версий.';
