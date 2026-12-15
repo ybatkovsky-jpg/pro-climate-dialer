@@ -10,7 +10,7 @@ import os
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from core.private_storage import checked_path, private_database, private_fd, private_parent, read_json, write_json
 
@@ -21,7 +21,11 @@ def pause_path(state):
 
 def paused(state):
     # A broken symlink or malformed marker is also a pause, not permission.
-    return os.path.lexists(pause_path(state))
+    try:
+        pause_path(state).lstat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def assert_admission_open(state):
@@ -45,9 +49,7 @@ def pause(state):
                     os.close(fd)
         # Malformed markers must never be treated as an ordinary pause
         # that an operator command could automatically clear.
-        record = read_json(marker)
-        if not isinstance(record, dict) or record.get("state") != str(state) or not record.get("epoch"):
-            raise ValueError("invalid rollback pause marker")
+        _require_paused(state)
     return str(marker)
 
 
@@ -79,7 +81,18 @@ def reconciliation_guard(state):
                 raise RuntimeError("unsupported reconciliation lock platform")
         except OSError as exc:
             raise ReconciliationBusy("reconciliation or rollback in progress") from exc
-        yield
+        info = os.fstat(fd)
+        if info.st_size != 0:
+            raise PermissionError("reconciliation guard must be an empty lock file")
+        identity = (info.st_dev, info.st_ino)
+
+        def assert_owned():
+            current = checked_path(path).lstat()
+            if (current.st_dev, current.st_ino) != identity or current.st_nlink != 1:
+                raise ReconciliationBusy("reconciliation guard changed")
+
+        assert_owned()
+        yield assert_owned
     finally:
         os.close(fd)
 
@@ -89,7 +102,13 @@ def _require_paused(state):
     if not paused(state):
         raise RuntimeError("rollback admission pause missing")
     record = read_json(marker)
-    if not isinstance(record, dict) or record.get("state") != str(checked_path(state)) or not record.get("epoch"):
+    try:
+        valid = (isinstance(record, dict) and set(record) == {"state", "epoch"}
+                 and record["state"] == str(checked_path(state))
+                 and str(UUID(record["epoch"])) == record["epoch"])
+    except (ValueError, TypeError, AttributeError):
+        valid = False
+    if not valid:
         raise ValueError("invalid rollback pause marker")
 
 
@@ -116,9 +135,13 @@ def rollback_window(middleware, staging):
     window protects against cooperating admission/reconciliation operations,
     not arbitrary external writes or an unauthorized service manager.
     """
-    with reconciliation_guard(middleware):
+    if os.path.samefile(private_database(middleware), private_database(staging)):
+        raise ValueError("rollback requires distinct middleware and staging databases")
+    with reconciliation_guard(middleware) as assert_owned:
         _check_quiescent(middleware, staging)
+        assert_owned()
         yield
+        assert_owned()
 
 
 def main(argv=None):
