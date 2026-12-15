@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - 'dev/voice-stability'
+      - 'dev/voice-scenario-studio'
   pull_request:
     branches: [main]
   workflow_dispatch:
