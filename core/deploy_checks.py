@@ -134,7 +134,7 @@ def _database_check(path):
     try:
         path = private_database(path)
     except (PermissionError, FileNotFoundError, sqlite3.Error):
-        return False, "private state path rejected (symlink, traversal or permissions)"
+        return False, "private state path rejected (symlink, traversal, single link, owner, 0700 parent or 0600 file)"
     if not path.is_file():
         return False, "state database file not found"
     if os.name == "posix":
