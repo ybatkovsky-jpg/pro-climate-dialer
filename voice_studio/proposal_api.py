@@ -13,6 +13,7 @@ class Create(StrictModel):
 
 class Edit(StrictModel):
     expected_revision: Revision
+    expected_digest: Digest
     proposal: p.Proposal
 
 class Submit(StrictModel):
@@ -61,7 +62,7 @@ def proposal_router(store):
     def edit(pid:str,body:Edit,request:Request):
         authenticated(store,request,mutation=True)
         with store.connection(write=True) as conn:
-            return p.edit(conn,actor(conn,request,True),path_id(pid),body.expected_revision,body.proposal,request.state.request_id)
+            return p.edit(conn,actor(conn,request,True),path_id(pid),body.expected_revision,body.expected_digest,body.proposal,request.state.request_id)
 
     @r.post("/proposals/{pid}/submit")
     def submit(pid:str,body:Submit,request:Request):
