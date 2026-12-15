@@ -174,3 +174,42 @@ def test_swallowed_cancel_completion_is_poisoned(pinned,completion):
         with pytest.raises(PlaybackError,match="player_closed"):
             await p.play(d.utterance_id,d.asset)
     asyncio.run(run())
+
+
+def test_write_deadline_without_barge_in(pinned):
+    async def run():
+        sink=Sink();sink.block=True;p,d=setup(pinned,sink)
+        with pytest.raises(PlaybackError,match="sink_error"):
+            await asyncio.wait_for(p.play(d.utterance_id,d.asset),timeout=2)
+        assert p.closed and sink.flushes==1 and not sink.frames
+    asyncio.run(run())
+
+def test_resistant_write_receives_only_one_cancel(pinned):
+    async def run():
+        sink=Sink();p,d=setup(pinned,sink)
+        release=asyncio.Event()
+        stopped=asyncio.Event()
+        cancellations=[]
+        async def write(data):
+            sink.entered.set()
+            try:
+                while not release.is_set():
+                    try:await release.wait()
+                    except asyncio.CancelledError:cancellations.append(1)
+            finally:stopped.set()
+        sink.write=write
+        task=asyncio.create_task(p.play(d.utterance_id,d.asset))
+        await sink.entered.wait()
+        try:
+            with pytest.raises(PlaybackError,match="playback_cancellation_stalled"):
+                await p.barge_in()
+            assert p.closed and cancellations==[1]
+            assert sink.flushes==0 and not stopped.is_set()
+            assert not sink.frames
+            with pytest.raises(PlaybackError,match="player_closed"):
+                await p.play(d.utterance_id,d.asset)
+        finally:
+            release.set()
+            await asyncio.wait_for(stopped.wait(),timeout=2)
+            assert (await task).status=="interrupted"
+    asyncio.run(run())
