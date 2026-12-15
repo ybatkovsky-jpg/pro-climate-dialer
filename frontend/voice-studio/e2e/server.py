@@ -58,4 +58,18 @@ with tempfile.TemporaryDirectory(prefix="studio-f03-") as directory:
             user = str(uuid4())
             db.execute("INSERT INTO users VALUES(?,?,?,1)",(user,login,encoded))
             db.execute("INSERT INTO memberships VALUES(?,?,?,1)",(org,user,role))
-    subprocess.run([sys.executable, "-m", "voice_studio.app"], check=True, env=env)
+    # Only this disposable E2E child raises the shared loopback peer budget.
+    # Per-login and mutation budgets remain unchanged. Production auth.py,
+    # CLI defaults and deployed process configuration are not modified.
+    launcher = """
+from voice_studio import auth
+from voice_studio.app import main
+original_limit = auth._limit
+def browser_peer_limit(conn, bucket, maximum, now, period):
+    if bucket.startswith("peer:") and maximum == 30 and period == 300:
+        maximum = 120
+    return original_limit(conn, bucket, maximum, now, period)
+auth._limit = browser_peer_limit
+main()
+"""
+    subprocess.run([sys.executable, "-c", launcher], check=True, env=env)
