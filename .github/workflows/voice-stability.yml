@@ -74,6 +74,18 @@ jobs:
         env:
           D06_SESSIONS: '10'
         run: python -m pytest -q -s tests/integration/test_d03_full_path.py
+      - name: D06 measured persistent-state endurance (short series)
+        env:
+          D06_ENDURANCE_SESSIONS: '10'
+          D06_METRICS_DIR: d06-metrics
+        run: python -m pytest -q -s tests/integration/test_d06_endurance.py
+      - name: Upload D06 measured results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: d06-metrics-${{ runner.os }}-${{ github.run_id }}
+          path: d06-metrics/
+          if-no-files-found: warn
       - name: D05 audit with live CI evidence (registry, git SHAs, CI runs)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -109,6 +121,18 @@ jobs:
         env:
           D06_SESSIONS: '10'
         run: python -m pytest -q -s tests/integration/test_d03_full_path.py
+      - name: D06 measured persistent-state endurance (short series)
+        env:
+          D06_ENDURANCE_SESSIONS: '10'
+          D06_METRICS_DIR: d06-metrics
+        run: python -m pytest -q -s tests/integration/test_d06_endurance.py
+      - name: Upload D06 measured results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: d06-metrics-${{ runner.os }}-${{ github.run_id }}
+          path: d06-metrics/
+          if-no-files-found: warn
       - name: C01 standalone binding regression
         run: python -m pytest -q tests/integration/test_c01_outbox.py::test_api_foreign_local_deal_rejected_before_originate
       - name: C01 reverse collection order
