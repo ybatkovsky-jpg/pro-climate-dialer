@@ -7,11 +7,84 @@ import os
 import time
 
 import pytest
+import pytest_asyncio
 
 from tests.integration.d01_harness import D01Stand
 from tests.integration.test_staging_smoke import environment  # noqa: F401 (fixture)
 
 SESSIONS = int(os.environ.get("D06_SESSIONS", "1"))
+
+@pytest_asyncio.fixture(autouse=True)
+async def assert_matrix_cleanup(monkeypatch):
+    """Observe every D01 session, not just the successful final peer."""
+    import asyncio
+    import aiohttp
+    from core.freeswitch_media import MediaBridge
+    from core.legacy_esl import LegacyESLClient
+
+    baseline = set(asyncio.all_tasks())
+    stands, peers, bridges, esl_clients, http_sessions = [], [], [], [], []
+    stand_init = D01Stand.__init__
+    close_session = D01Stand.close_session
+    bridge_init = MediaBridge.__init__
+    esl_init = LegacyESLClient.__init__
+    http_init = aiohttp.ClientSession.__init__
+
+    def observe_stand(self, *args, **kwargs):
+        stand_init(self, *args, **kwargs)
+        stands.append(self)
+
+    async def observe_close(self):
+        if self.peer is not None:
+            peers.append(self.peer)
+        await close_session(self)
+
+    def observe_bridge(self, *args, **kwargs):
+        bridge_init(self, *args, **kwargs)
+        bridges.append(self)
+
+    def observe_esl(self, *args, **kwargs):
+        esl_init(self, *args, **kwargs)
+        esl_clients.append(self)
+
+    def observe_http(self, *args, **kwargs):
+        http_init(self, *args, **kwargs)
+        http_sessions.append(self)
+
+    monkeypatch.setattr(D01Stand, "__init__", observe_stand)
+    monkeypatch.setattr(D01Stand, "close_session", observe_close)
+    monkeypatch.setattr(MediaBridge, "__init__", observe_bridge)
+    monkeypatch.setattr(LegacyESLClient, "__init__", observe_esl)
+    monkeypatch.setattr(aiohttp.ClientSession, "__init__", observe_http)
+    yield
+
+    # No cleanup is performed here: a leaked resource must fail the test.
+    current = asyncio.current_task()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 2
+    def pending():
+        return set(asyncio.all_tasks()) - baseline - {current}
+    while pending() and loop.time() < deadline:
+        await asyncio.sleep(.01)
+    assert not pending(), [repr(task) for task in pending()]
+    for stand in stands:
+        assert stand._runner is None and stand._esl is None
+        if stand.peer is not None:
+            assert stand.peer in peers
+    for peer in peers:
+        assert peer.peer_task is None or peer.peer_task.done()
+        assert not peer.handlers and not peer.writers
+    for bridge in bridges:
+        assert bridge.closed.is_set()
+        assert bridge._ws is None or bridge._ws.closed
+        assert bridge._runner is None or not bridge._runner.sites
+    for client in esl_clients:
+        assert client._closed
+        assert client._event_task is None or client._event_task.done()
+        for connection in (client._command, client._events):
+            assert connection is None or connection[1].is_closing()
+    assert all(session.closed for session in http_sessions)
+
 
 
 @pytest.mark.asyncio
