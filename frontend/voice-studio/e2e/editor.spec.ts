@@ -92,6 +92,8 @@ test('real graph editor lifecycle: validation, drag, keyboard, CAS conflict and 
 
  expect((await save(page)).status()).toBe(200);
  await expect(page.getByText('Редакция 2 сохранена.',{exact:true})).toBeVisible();
+ await expect(page.locator('.detail-grid dd')).toHaveText(['2','6','4','Назначен']);
+ await expect(page.locator('.detail-panel .plain-list')).toContainText('Добрый день! Голосовой помощник.');
  await validate(page,true);
  await page.getByRole('heading',{name:'Редактор графа',exact:true}).scrollIntoViewIfNeeded();
  await page.screenshot({path:info.outputPath('01-graph.png'),fullPage:true});
@@ -106,6 +108,9 @@ test('real graph editor lifecycle: validation, drag, keyboard, CAS conflict and 
   const remote=await b.request.patch(P+'/scenarios/'+sid+'/draft',{headers:{'X-CSRF-Token':await csrf(b)},data:{expected_revision:2,graph:current.graph}});
   expect(remote.status()).toBe(200);
   await selectNode(page,'n1','Реплика');await page.getByLabel('Текст реплики',{exact:true}).fill('Моя новая реплика');
+  page.once('dialog',dialog=>dialog.dismiss());
+  await page.getByRole('button',{name:'К списку сценариев'}).click();
+  await expect(page.getByLabel('Текст реплики',{exact:true})).toHaveValue('Моя новая реплика');
   expect((await save(page)).status()).toBe(409);
   await expect(page.getByRole('heading',{name:'Конфликт редакций'})).toBeFocused();
   await expect(page.locator('.compare')).toContainText('Моя новая реплика');
@@ -117,6 +122,8 @@ test('real graph editor lifecycle: validation, drag, keyboard, CAS conflict and 
   await expect(page.getByLabel('Текст реплики',{exact:true})).toHaveValue('Моя новая реплика');
   expect((await save(page)).status()).toBe(200);
   await expect(page.getByText('Редакция 4 сохранена.',{exact:true})).toBeVisible();
+  await expect(page.locator('.detail-grid dd')).toHaveText(['4','6','4','Назначен']);
+  await expect(page.locator('.detail-panel .plain-list')).toContainText('Моя новая реплика');
   await validate(page,true);
   const snapshot=page.waitForResponse(r=>r.url().endsWith('/versions')&&r.request().method()==='POST');
   await page.getByRole('button',{name:'Создать версию',exact:true}).click();
@@ -144,5 +151,9 @@ test('real graph editor lifecycle: validation, drag, keyboard, CAS conflict and 
   await expect(d.getByRole('heading',{name:'F04 Проверка ветвления',exact:true})).toBeVisible();
   await expect(d.getByRole('heading',{name:'Редактор графа',exact:true})).toHaveCount(0);
   await expect(d.getByRole('button',{name:'Утвердить текст'})).toHaveCount(0);
+  const versions=await (await d.request.get(P+'/scenarios/'+sid+'/versions')).json();
+  expect(versions.items[0].state).toBe('text_approved');
+  const denied=await d.request.post(P+'/versions/'+versions.items[0].id+'/approve',{headers:{'X-CSRF-Token':await csrf(d)},data:{expected_digest:versions.items[0].graph_digest}});
+  expect(denied.status()).toBe(403);
  }finally{await dictor.close()}
 });
