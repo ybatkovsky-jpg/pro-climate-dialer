@@ -346,6 +346,11 @@ class ProviderStateStore:
             blocked = {row[0] for row in db.execute("SELECT profile_id FROM voice_quarantine")}
             state = SelectionState(active=active, blocked=blocked.copy())
             yield state
+            if state.active is not None and state.active != active:
+                # The external marker survives restoring an older SQLite file.
+                # This check shares the reservation's BEGIN IMMEDIATE transaction.
+                from .rollback_guard import assert_admission_open
+                assert_admission_open(self.path)
             if budget_hold is not None:
                 if active is not None or state.active is None or contact_phone is None:
                     raise RuntimeError("budget hold requires a new owned call")
