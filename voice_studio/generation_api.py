@@ -4,7 +4,7 @@ import json
 import time
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Query
 from fastapi.responses import JSONResponse
 from pydantic import Field, field_validator
 
@@ -109,7 +109,8 @@ def generation_router(store, provider, *, timeout=TIMEOUT):
             base = repo.get_draft(conn,scenario)
             if base.revision != body.expected_revision:
                 raise HTTPException(409,"revision_conflict")
-            if not body.brief.goal or not body.brief.product or base.revision >= 2**31-1:
+            if (not body.brief.goal or not body.brief.product or base.revision >= 2**31-1
+                    or len(canonical_graph(base).encode('utf-8')) > 128*1024):
                 raise HTTPException(422,"invalid_request")
             repo.get_voice_profile(conn,actor,org,body.voice_profile_id)
             if slot.locked():
@@ -158,10 +159,26 @@ def generation_router(store, provider, *, timeout=TIMEOUT):
                         WHERE id=?""",(canonical_json(value),hash_json(value),job_id))
                 auth.audit(conn,request.state.request_id,"generation_complete","failed" if code else "success",
                            org_id=org,actor_id=actor,entity_id=job_id)
-            # Reauthorize before revealing provider output after an await.
+        # Commit terminal status even if session/membership changed mid-call.
+        with store.connection() as conn:
             current_actor = auth.principal(conn,request,mutation=True)["user_id"]
             row = _scoped(conn,current_actor,job_id)
             return _response(row,request,created=True)
+
+    @router.get("/generation/jobs")
+    def list_jobs(request: Request, scenario_id: str, limit: int = Query(20, ge=1, le=50),
+                  offset: int = Query(0, ge=0, le=500)):
+        with store.connection(write=True) as conn:
+            actor = auth.principal(conn,request)["user_id"]
+            scenario = repo.scoped_scenario(conn,actor,path_id(scenario_id),ROLES)
+            rows = conn.execute("""SELECT * FROM generation_jobs WHERE org_id=? AND scenario_id=?
+                ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?""",
+                (scenario["org_id"],scenario["id"],limit,offset)).fetchall()
+            items = []
+            for item in rows:
+                row = _expire(conn,dict(item))
+                items.append({k:row[k] for k in ("id","status","base_revision","provider","created_at")})
+            return {"items":items}
 
     @router.get("/generation/jobs/{job_id}")
     def get(job_id: str, request: Request):

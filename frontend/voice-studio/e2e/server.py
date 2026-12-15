@@ -14,7 +14,8 @@ from voice_studio.operator import password_hash
 
 with tempfile.TemporaryDirectory(prefix="studio-f03-") as directory:
     root = Path(directory)
-    env = dict(os.environ, STUDIO_DB_PATH=str(root / "studio.db"),
+    env = dict(os.environ, STUDIO_GENERATION_PROVIDER='mock', STUDIO_ALLOW_EXTERNAL_GENERATION='0',
+               STUDIO_DB_PATH=str(root / "studio.db"),
                DB_PATH=str(root / "unused-middleware.db"),
                STUDIO_STAGING_STATE_PATH=str(root / "unused-staging.db"),
                STATE=str(root / "unused-staging.db"))
