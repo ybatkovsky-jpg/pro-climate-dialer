@@ -75,6 +75,10 @@ def _identity(info):
     return info.st_dev, info.st_ino
 
 
+def _fingerprint(info):
+    return (*_identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def _assert_identity(path, expected):
     path = checked_path(path)
     if _identity(path.lstat()) != expected:
@@ -700,15 +704,19 @@ def _load_manifest(backup_path):
     path = manifest_path(backup_path)
     problems = []
     try:
-        manifest = read_json(path)
+        with os.fdopen(private_fd(private_parent(path), os.O_RDONLY), "r", encoding="utf-8") as handle:
+            fingerprint = _fingerprint(os.fstat(handle.fileno()))
+            manifest = json.load(handle)
+            if _fingerprint(os.fstat(handle.fileno())) != fingerprint:
+                return None, ["manifest changed during inspection"], None
     except FileNotFoundError:
-        return None, ["manifest missing"]
+        return None, ["manifest missing"], None
     except PermissionError:
-        return None, ["manifest is not a private regular file"]
+        return None, ["manifest is not a private regular file"], None
     except (OSError, ValueError):
-        return None, ["manifest unreadable"]
+        return None, ["manifest unreadable"], None
     if not isinstance(manifest, dict):
-        return None, ["manifest is not an object"]
+        return None, ["manifest is not an object"], None
     if manifest.get("format") != FORMAT:
         problems.append("unexpected manifest format")
     if not (isinstance(manifest.get("sha256"), str)
@@ -723,7 +731,7 @@ def _load_manifest(backup_path):
         problems.append("manifest tables invalid")
     if manifest.get("integrity") != "ok":
         problems.append("manifest integrity field invalid")
-    return manifest, problems
+    return manifest, problems, fingerprint
 
 
 def _inspect_snapshot(backup_path, *, workspace=None, restored=False):
@@ -731,7 +739,7 @@ def _inspect_snapshot(backup_path, *, workspace=None, restored=False):
     backup_path = checked_path(backup_path)
     if _pending(backup_path):
         return {"ok": False, "problems": ["incomplete publication; run repair"]}
-    manifest, problems = _load_manifest(backup_path)
+    manifest, problems, manifest_fingerprint = _load_manifest(backup_path)
     if problems and restored:
         return {"ok": False, "problems": problems}
     digest = hashlib.sha256()
@@ -743,6 +751,7 @@ def _inspect_snapshot(backup_path, *, workspace=None, restored=False):
     except PermissionError:
         return {"ok": False, "problems": problems + ["backup is not a private regular file"]}
     with os.fdopen(source_fd, "rb") as source:
+        backup_fingerprint = _fingerprint(os.fstat(source.fileno()))
         with tempfile.TemporaryDirectory(prefix="d04-restore-", dir=workspace) as temp_dir:
             target = Path(temp_dir) / "restored.sqlite"
             with os.fdopen(private_fd(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "wb") as destination:
@@ -773,12 +782,20 @@ def _inspect_snapshot(backup_path, *, workspace=None, restored=False):
             # The input may have been replaced while reading. Refuse to certify
             # a pathname which no longer denotes the inspected descriptor.
             try:
-                current = backup_path.lstat()
+                current = checked_path(backup_path).lstat()
                 original = os.fstat(source.fileno())
-                if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
+                if (_fingerprint(current) != backup_fingerprint
+                        or _fingerprint(original) != backup_fingerprint):
                     problems.append("backup path changed during inspection")
             except OSError:
                 problems.append("backup path changed during inspection")
+            if manifest_fingerprint is not None:
+                try:
+                    current_manifest = checked_path(manifest_path(backup_path)).lstat()
+                    if _fingerprint(current_manifest) != manifest_fingerprint:
+                        problems.append("manifest changed during inspection")
+                except OSError:
+                    problems.append("manifest changed during inspection")
             if _pending(backup_path):
                 problems.append("incomplete publication; run repair")
             if restored:
