@@ -18,6 +18,7 @@ evidence, has been verified. It never touches the network unless --check-ci.
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -151,6 +152,14 @@ def _check_runs(evidence, problems):
         for run_id in evidence[task]["ci"]:
             key = f"{task}:{run_id}"
             if key in states:
+                continue
+            # A running workflow cannot certify its own success. Never query
+            # or silently accept a self-reference in the acceptance registry.
+            if run_id == os.environ.get("GITHUB_RUN_ID"):
+                message = "current CI run cannot be historical acceptance evidence"
+                states[key] = {"ok": False, "problems": [message]}
+                problems.append(f"{task} CI {run_id}: {message}")
+                ok = False
                 continue
             info = _ci_run_info(run_id)
             run_problems = []
