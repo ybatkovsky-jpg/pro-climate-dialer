@@ -680,3 +680,254 @@ async def test_d06_slot_exhaustion_and_reuse(tmp_path, monkeypatch, environment)
     assert stand.peer.peer_task.done()
     assert not stand.peer.handlers and not stand.peer.writers
     assert stand._esl is None
+
+
+async def _wait_child_marker(process, marker, log):
+    import asyncio
+    deadline = asyncio.get_running_loop().time() + 20
+    while not marker.exists() or marker.read_text(encoding="utf-8") != "ready":
+        assert process.poll() is None, log.read_text(encoding="utf-8", errors="replace")
+        assert asyncio.get_running_loop().time() < deadline, "child did not reach active call"
+        await asyncio.sleep(.02)
+
+
+async def _kill_child(process):
+    import asyncio
+    if process is not None:
+        if process.poll() is None:
+            process.kill()
+        await asyncio.wait_for(asyncio.to_thread(process.wait, 5), 6)
+
+
+@pytest.mark.asyncio
+async def test_d06_a02_reconciliation_after_real_process_kill(
+        tmp_path, monkeypatch, environment, isolated_repos, api_client):
+    """Actual process death after ESL ACK; real A02 HTTP and TCP query boundary."""
+    import asyncio
+    import subprocess
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from core import call_handler, esl_client, voice_accounting
+    from core.voice_budget import VoiceBudget
+    from middleware import auth, outbound_session
+    from middleware.database import get_connection
+    from tests.integration.test_d01_smoke import register_tariff
+
+    monkeypatch.setattr(auth, "API_KEY", "offline-test-key")
+    monkeypatch.setattr(call_handler, "_active_handler", None)
+    monkeypatch.setenv("DIALER_REQUIRE_VERSIONED_TARIFF", "1")
+    budget = VoiceBudget(isolated_repos.path)
+    budget.initialize()
+    budget.configure_period("test", 10000000)
+    register_tariff(SimpleNamespace(state=isolated_repos.path))
+    uid = str(uuid4())
+    stand = D01Stand(tmp_path, monkeypatch)
+    process = None
+    marker = tmp_path / "middleware-child-ready"
+    log = tmp_path / "middleware-child.log"
+    child = """
+import asyncio
+import sys
+from pathlib import Path
+from middleware import database, outbound_session
+from core.esl_client import ESLClient
+
+async def main():
+    database.DB_PATH = sys.argv[1]
+    uid = sys.argv[2]
+    esl = ESLClient()
+    assert await esl.connect()
+    outbound_session.claim(uid, phone="79000000001", scenario="cold_call",
+                           budget_hold=("test", "test", 5000000))
+    assert await esl.originate("79000000001", caller_id="79000000002",
+                               session_uuid=uid) == uid
+    assert outbound_session.transition(uid, "acknowledged")
+    Path(sys.argv[3]).write_text("ready", encoding="utf-8")
+    await asyncio.Event().wait()
+
+asyncio.run(main())
+"""
+    try:
+        await stand.begin()
+        peer = stand.peer
+        monkeypatch.setattr(esl_client, "ESL_HOST", "127.0.0.1")
+        monkeypatch.setattr(esl_client, "ESL_PORT", stand.args.esl_port)
+        monkeypatch.setattr(esl_client, "ESL_PASSWORD", "offline-secret")
+        replies = iter(["true", None, "-ERR false", "false"])
+        send = peer.send
+
+        async def send_with_exists(writer, header, body=""):
+            if (header == "Content-Type: api/response" and peer.commands
+                    and peer.commands[-1].startswith("uuid_exists ")):
+                reply = next(replies)
+                if reply is None:
+                    writer.close()
+                    return
+                body = reply
+            await send(writer, header, body)
+
+        monkeypatch.setattr(peer, "send", send_with_exists)
+        env = dict(os.environ, ESL_HOST="127.0.0.1", ESL_PORT=str(stand.args.esl_port),
+                   ESL_PASSWORD="offline-secret", SIP_PROFILE="test_gateway",
+                   DIALER_REQUIRE_VERSIONED_TARIFF="1")
+        with log.open("wb") as stream:
+            process = subprocess.Popen(
+                [sys.executable, "-c", child, isolated_repos.path, uid, str(marker)],
+                cwd=Path(__file__).resolve().parents[2], env=env,
+                stdout=stream, stderr=subprocess.STDOUT)
+        await _wait_child_marker(process, marker, log)
+        assert peer.uuid == uid
+        assert sum(c.startswith("originate ") for c in peer.commands) == 1
+        snapshot = outbound_session.current()
+        assert snapshot["session_uuid"] == uid and snapshot["phase"] == "acknowledged"
+        assert budget.summary("test")["reserved_micro"] == 5000000
+        await _kill_child(process)
+        assert process.returncode != 0
+
+        # A new ESL client represents the restarted process. Its durable guard
+        # prevents reconnect/originate even though it has no in-memory call.
+        restarted = esl_client.ESLClient()
+        restarted.set_reconciliation_guard(lambda: outbound_session.current() is not None)
+        commands = list(peer.commands)
+        assert not await restarted.reconnect_idle()
+        assert peer.commands == commands
+        await restarted.disconnect()
+        headers = {"X-API-Key": "offline-test-key"}
+        response = await api_client.get("/api/call/reconciliation", headers=headers)
+        assert response.status_code == 200 and response.json()["session"] == snapshot
+        decisions = [(409, "channel_exists"), (503, "unavailable"),
+                     (503, "unavailable"), (200, "released")]
+        for index, (status, decision) in enumerate(decisions, 1):
+            response = await api_client.post("/api/call/reconcile/" + uid, headers=headers)
+            assert response.status_code == status
+            result = response.json() if status == 200 else response.json()["detail"]
+            assert result["decision"] == decision and result["session_uuid"] == uid
+            assert peer.commands == commands + ["uuid_exists " + uid] * index
+            if decision != "released":
+                assert outbound_session.current() == snapshot
+                with pytest.raises(RuntimeError, match="unresolved outbound session"):
+                    outbound_session.claim(str(uuid4()))
+                assert isolated_repos.calls.get_by_call_id(uid) is None
+            else:
+                assert outbound_session.current() is None
+            assert budget.summary("test")["reserved_micro"] == 5000000
+        record = isolated_repos.calls.get_by_call_id(uid)
+        assert record.outcome == "technical_failure"
+        assert record.hangup_cause == "confirmed_absent"
+        assert record.phone == "79000000001"
+        with get_connection() as db:
+            audit = db.execute("SELECT decision FROM outbound_reconciliation_audit "
+                               "WHERE session_uuid=? ORDER BY id", (uid,)).fetchall()
+            assert [row[0] for row in audit] == [d for _, d in decisions]
+            assert db.execute("SELECT count(*) FROM calls WHERE call_id=?", (uid,)).fetchone()[0] == 1
+            assert db.execute("SELECT count(*) FROM crm_outbox").fetchone()[0] == 0
+            assert voice_accounting.status(db, uid)["terminal"] == 1
+        response = await api_client.post("/api/call/reconcile/" + uid, headers=headers)
+        assert response.status_code == 409
+        assert peer.commands == commands + ["uuid_exists " + uid] * 4
+        uid2 = str(uuid4())
+        outbound_session.claim(uid2, budget_hold=("test", "test", 5000000))
+        assert outbound_session.current()["session_uuid"] == uid2
+        # Explicit new admission is allowed; reconciliation itself never dials.
+        assert sum(c.startswith("originate ") for c in peer.commands) == 1
+    finally:
+        await _kill_child(process)
+        await stand.close_session()
+        await stand.stop()
+
+
+@pytest.mark.asyncio
+async def test_d06_d01_real_process_kill_keeps_reservation(tmp_path, monkeypatch, environment):
+    """Kill a full D01 smoke process after audible greeting, then reopen its DB."""
+    import asyncio
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+    import aiohttp
+    from core import smoke_crm, voice_accounting
+    from core.provider_state_store import ProviderStateStore
+    from core.voice_budget import VoiceBudget
+    from scripts import staging_smoke
+
+    stand = D01Stand(tmp_path, monkeypatch)
+    process = None
+    active = asyncio.Event()
+    log = tmp_path / "d01-child.log"
+    child = """
+import asyncio
+import json
+import sys
+from types import SimpleNamespace
+from pytest import MonkeyPatch
+from scripts import staging_smoke
+from tests.integration.d01_harness import D01Stand
+from tests.integration.test_d01_smoke import NativeModel
+
+async def main():
+    with MonkeyPatch.context() as mp:
+        stand = D01Stand(sys.argv[1], mp)
+        stand.args = SimpleNamespace(**json.loads(sys.argv[2]))
+        stand.native = NativeModel()
+        await stand.start()
+        try:
+            await staging_smoke.run(stand.args)
+        finally:
+            await stand.stop()
+
+asyncio.run(main())
+"""
+    try:
+        await stand.begin()
+        peer = stand.peer
+
+        async def media(url):
+            async with aiohttp.ClientSession() as http, http.ws_connect(
+                    url, headers={"Authorization": peer.token}) as ws:
+                greeting = await ws.receive(timeout=5)
+                assert greeting.type == aiohttp.WSMsgType.BINARY and greeting.data
+                active.set()
+                async for message in ws:
+                    assert message.type == aiohttp.WSMsgType.BINARY
+
+        monkeypatch.setattr(peer, "media", media)
+        with log.open("wb") as stream:
+            process = subprocess.Popen(
+                [sys.executable, "-c", child, str(tmp_path), json.dumps(vars(stand.args), default=str)],
+                cwd=Path(__file__).resolve().parents[2], env=dict(os.environ),
+                stdout=stream, stderr=subprocess.STDOUT)
+        try:
+            await asyncio.wait_for(active.wait(), 20)
+        except TimeoutError:
+            raise AssertionError(log.read_text(encoding="utf-8", errors="replace"))
+        uid = peer.uuid
+        store = ProviderStateStore(stand.args.state)
+        with store.transaction() as st:
+            assert st.active is not None and st.active[0] == uid
+        assert process.poll() is None
+        await _kill_child(process)
+        assert process.returncode != 0
+        await asyncio.wait_for(peer.peer_task, 5)
+        commands = list(peer.commands)
+        assert sum(c.startswith("originate ") for c in commands) == 1
+        assert not any(c.startswith("uuid_kill ") for c in commands)
+        with pytest.raises(staging_smoke.SmokeFailure) as error:
+            await asyncio.wait_for(staging_smoke.run(stand.args), 5)
+        assert "unreconciled session" in str(error.value.__cause__)
+        assert peer.commands == commands
+        with store.transaction() as st:
+            assert st.active is not None and st.active[0] == uid
+        with store._db() as db:
+            assert db.execute("SELECT session_id FROM voice_budget_call").fetchall() == [(uid,)]
+            assert not db.execute("SELECT session_id FROM staging_budget_terminal").fetchall()
+        with VoiceBudget(stand.args.state)._transaction() as db:
+            assert voice_accounting.status(db, uid)["terminal"] == 0
+        assert VoiceBudget(stand.args.state).summary("test")["reserved_micro"] == 5000000
+        assert smoke_crm.state(store, uid) is None
+        assert not stand.crm_calls
+    finally:
+        await _kill_child(process)
+        await stand.close_session()
+        await stand.stop()
