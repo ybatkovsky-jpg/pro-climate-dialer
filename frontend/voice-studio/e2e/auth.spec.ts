@@ -8,6 +8,8 @@ export async function login(page:Page, user='studio-owner') {
 }
 test('keyboard login, session rotation and logout against real API',async({page,context})=>{
   await page.goto('/');
+  // Wait for the real /me check and login form before sending keyboard input.
+  await expect(page.getByRole('heading',{name:'Вход в приложение'})).toBeVisible();
   await page.keyboard.press('Tab');
   await expect(page.getByLabel('Логин',{exact:true})).toBeFocused();
   await page.keyboard.type('studio-owner');
