@@ -144,3 +144,28 @@ def test_script_mismatch(published,monkeypatch):
         h=signin(c,"owner")
         r=run(c,h,m,[turn("busy")],"audio")
         assert r["status"]=="failed" and r["result"]["error"]=="simulation_failed"
+
+
+def test_browser_russian_text_then_audio_barge_in(published):
+    """Match the browser payload and reuse the authenticated API session."""
+    db,g,m=published
+    script=[
+        turn("interested","Интересует вентиляция",confidence=1.0,barge_in=False),
+        turn("details","Расскажите подробнее",confidence=1.0,barge_in=False),
+    ]
+    with TestClient(create_app(db),base_url="https://localhost") as c:
+        h=signin(c,"owner")
+        text=run(c,h,m,script,"text")
+        assert text["status"]=="complete",text
+        assert text["result"]["outcome"]=="needs_review"
+        assert [e["node"] for e in text["result"]["events"]]==["hello","question","need","review"]
+        script[1]["barge_in"]=True
+        audio=run(c,h,m,script,"audio")
+        assert audio["status"]=="complete",audio
+        r=audio["result"]
+        assert r["outcome"]=="needs_review" and r["terminal"]
+        assert r["barge_in"]==r["flushes"]==1
+        assert [(e["node"],e["delivery"]) for e in r["events"]]==[
+            ("hello","delivered"),("question","delivered"),("need","interrupted"),("review","delivered")]
+        assert r["manifest_digest"]==text["result"]["manifest_digest"]==m["digest"]
+        assert {x["id"] for x in c.get(P+"/simulations",params={"org_id":m_org(db,m)}).json()["items"]}=={text["id"],audio["id"]}
