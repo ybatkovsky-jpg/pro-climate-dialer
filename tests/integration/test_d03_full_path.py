@@ -279,3 +279,146 @@ async def test_d06_missing_all_terminal_events_blocks_redial(tmp_path, monkeypat
     while set(asyncio.all_tasks()) - baseline and asyncio.get_running_loop().time() < deadline:
         await asyncio.sleep(.01)
     assert not (set(asyncio.all_tasks()) - baseline)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["stt", "llm", "tts"])
+async def test_d06_media_disconnect_during_provider(tmp_path, monkeypatch, environment, phase):
+    """Disconnect actual PCM WS while the selected external provider is in flight."""
+    import asyncio
+    import threading
+    import aiohttp
+    import numpy as np
+    from core import smoke_crm, voice_accounting
+    from core.provider_state_store import ProviderStateStore
+    from core.voice_budget import VoiceBudget
+    from scripts import staging_smoke
+
+    entered = asyncio.Event()
+    release_http = asyncio.Event()
+    release_native = threading.Event()
+    native_finished = threading.Event()
+    http_finished = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    stand = D01Stand(tmp_path, monkeypatch)
+    baseline = set(asyncio.all_tasks())
+    original_llm, original_tts = stand._llm, stand._tts
+
+    async def hold_http(request):
+        await request.json()
+        entered.set()
+        try:
+            await release_http.wait()
+            return aiohttp.web.Response(status=503)
+        finally:
+            http_finished.set()
+
+    async def llm(request):
+        if phase == "llm":
+            return await hold_http(request)
+        return await original_llm(request)
+
+    async def tts(request):
+        # The greeting must finish normally; only interrupt the reply.
+        if phase == "tts" and any(kind == "llm" for kind, _ in stand.provider_calls):
+            return await hold_http(request)
+        return await original_tts(request)
+
+    monkeypatch.setattr(stand, "_llm", llm)
+    monkeypatch.setattr(stand, "_tts", tts)
+    await stand.start()
+    try:
+        await stand.begin()
+        peer = stand.peer
+        if phase == "stt":
+            forward = stand.native.forward
+
+            def held_forward(samples, state):
+                loop.call_soon_threadsafe(entered.set)
+                try:
+                    if not release_native.wait(10):
+                        raise RuntimeError("test native barrier expired")
+                    return forward(samples, state)
+                finally:
+                    native_finished.set()
+
+            monkeypatch.setattr(stand.native, "forward", held_forward)
+
+        disconnected = asyncio.Event()
+
+        async def media(url):
+            async with aiohttp.ClientSession() as http, http.ws_connect(
+                    url, headers={"Authorization": peer.token}) as ws:
+                greeting = await ws.receive(timeout=4)
+                assert greeting.type == aiohttp.WSMsgType.BINARY
+                peer.played.extend(greeting.data)
+                await asyncio.sleep(.2)
+                frames = [np.full(160, 4000, dtype="<i2").tobytes()]*6
+                if phase != "stt":
+                    frames += [bytes(320)]*30
+                for frame in frames:
+                    await ws.send_bytes(frame)
+                    await asyncio.sleep(.01)
+                await asyncio.wait_for(entered.wait(), 4)
+                assert not release_http.is_set() and not release_native.is_set()
+                # Abort the underlying TCP connection rather than simulate a
+                # normal hangup or replace the production media receiver.
+                ws._response.connection.transport.abort()
+                disconnected.set()
+
+        monkeypatch.setattr(peer, "media", media)
+        # Withhold switch terminal events to make the fail-closed expectation
+        # independent of the race between handler failure and hangup delivery.
+        original_event = peer.event
+        dropped = []
+
+        async def event(name, extra):
+            if name in ("CHANNEL_HANGUP", "CHANNEL_DESTROY"):
+                dropped.append(name)
+                return
+            await original_event(name, extra)
+
+        monkeypatch.setattr(peer, "event", event)
+        with pytest.raises(staging_smoke.SmokeFailure) as error:
+            await asyncio.wait_for(staging_smoke.run(stand.args), 15)
+        assert entered.is_set() and disconnected.is_set()
+        assert peer.peer_task is not None
+        await asyncio.wait_for(peer.peer_task, 5)
+        assert error.value.result["termination_cause"] == "unconfirmed"
+        assert error.value.result["bitrix24_status"] == "unconfirmed"
+        assert error.value.result["turns"] >= 1
+        assert dropped == ["CHANNEL_HANGUP"]
+        assert sum(c.startswith("originate ") for c in peer.commands) == 1
+        assert sum(c.startswith("uuid_kill ") for c in peer.commands) == 1
+        assert not stand.crm_calls and not stand.comments
+        uid = peer.uuid
+        store = ProviderStateStore(stand.args.state)
+        with store.transaction() as st:
+            assert st.active is not None and st.active[0] == uid
+        with store._db() as db:
+            assert db.execute("SELECT session_id FROM voice_budget_call").fetchall() == [(uid,)]
+            assert not db.execute("SELECT session_id FROM staging_budget_terminal").fetchall()
+        with VoiceBudget(stand.args.state)._transaction() as db:
+            assert voice_accounting.status(db, uid)["terminal"] == 0
+        assert VoiceBudget(stand.args.state).summary("test")["reserved_micro"] == 5000000
+        assert smoke_crm.state(store, uid) is None
+        # Native inference cannot be forcibly terminated; release the external
+        # test worker only after the actual call orchestration has unwound.
+        release_native.set()
+        release_http.set()
+        if phase == "stt":
+            assert await asyncio.to_thread(native_finished.wait, 3)
+        else:
+            await asyncio.wait_for(http_finished.wait(), 3)
+    finally:
+        release_native.set()
+        release_http.set()
+        await stand.close_session()
+        await stand.stop()
+    assert peer.peer_task.done()
+    assert not peer.handlers and not peer.writers
+    assert stand._esl is None
+    deadline = loop.time() + 2
+    while set(asyncio.all_tasks()) - baseline and loop.time() < deadline:
+        await asyncio.sleep(.01)
+    assert not (set(asyncio.all_tasks()) - baseline)
