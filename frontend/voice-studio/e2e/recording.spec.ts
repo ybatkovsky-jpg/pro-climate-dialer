@@ -147,6 +147,52 @@ test('real browser capture, preview, re-record, private upload, WAV import and d
   await expect(page.getByTestId('audio-manifest').getByText(/Не опубликовано/)).toBeVisible();
   await expect(page.getByTestId('audio-manifest').getByText(manifest.digest,{exact:false})).toBeVisible();
   await page.screenshot({path:info.outputPath('07-f08-manifest.png'),fullPage:true});
+  expect(manifest.ready).toBe(false);
+  expect(manifest.errors.some((e:{code:string})=>e.code==='missing_clip')).toBe(true);
+  // Fill every remaining utterance using real authenticated upload and process
+  // endpoints. The hello clip above exercises actual MediaRecorder and UI.
+  const ur=await page.request.get(P+'/recording/versions/'+version.id+'/utterances');
+  expect(ur.status()).toBe(200);
+  const required=(await ur.json()).items as {id:string;text_digest:string}[];
+  expect(required.length).toBe(8);
+  const evidence=[{utterance_id:'hello',webm:decoded.pcm,wav:processed.pcm}];
+  for(const u of required.filter(x=>x.id!=='hello')){
+   const a=await post(page,'/recording/assignments',{version_id:version.id,utterance_id:u.id,dictor_id:assignment.dictor_id});
+   const fixture=wave();
+   const query=new URLSearchParams({assignment_id:a.id,idempotency_key:await d.evaluate(()=>crypto.randomUUID())});
+   const upload=await d.request.post(P+'/audio/assets?'+query,{headers:{'X-CSRF-Token':await csrf(d),'Content-Type':'application/octet-stream'},data:fixture});
+   expect(upload.status(),await upload.text()).toBe(201);
+   const o=await upload.json();
+   expect(o.original_sha256).toBe(createHash('sha256').update(fixture).digest('hex'));
+   const p=await post(page,'/audio/assets/'+o.id+'/process',{},200);
+   expect(p.qc_state).toBe('passed');
+   expect(p.duration_ms).toBe(500);
+   expect(p.size).toBe(8000);
+   const read=await page.request.get(P+'/audio/assets/'+o.id+'/pcm');
+   expect(read.status()).toBe(200);
+   expect(createHash('sha256').update(await read.body()).digest('hex')).toBe(p.sha256);
+   evidence.push({utterance_id:u.id,webm:null,wav:p});
+  }
+  const fullResponse=page.waitForResponse(r=>r.url().endsWith('/prepare')&&r.request().method()==='POST');
+  await page.getByRole('button',{name:'Подготовить к публикации',exact:true}).click();
+  const full=await fullResponse;expect(full.status(),await full.text()).toBe(200);
+  const ready=await full.json();
+  expect(ready.ready).toBe(true);
+  expect(ready.published).toBe(false);
+  expect(ready.errors).toEqual([]);
+  expect(ready.voice_profile_id).toBe(profile.id);
+  expect(ready.entries.map((e:{utterance_id:string})=>e.utterance_id).sort()).toEqual(required.map(x=>x.id).sort());
+  for(const e of ready.entries){
+   expect(e.original_sha256).toMatch(/^[a-f0-9]{64}$/);
+   expect(e.pcm_sha256).toMatch(/^[a-f0-9]{64}$/);
+   expect(e.original_id).toBeTruthy();expect(e.pcm_id).toBeTruthy();
+  }
+  const current=await page.request.get(P+'/recording/versions/'+version.id+'/manifest');
+  expect(await current.json()).toEqual(ready);
+  await expect(page.getByTestId('audio-manifest').getByText(/8\/8 реплик · Не опубликовано/)).toBeVisible();
+  await page.screenshot({path:info.outputPath('08-f08-manifest-ready.png'),fullPage:true});
+  await info.attach('f08-qc-manifest.json',{body:JSON.stringify({evidence,manifest:ready},null,2),contentType:'application/json'});
+
 
  }finally{await dictor.close()}
 });
