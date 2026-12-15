@@ -257,7 +257,23 @@ PCM_SCHEMA = (
     """CREATE TRIGGER pcm_immutable_delete BEFORE DELETE ON pcm_derivatives
        BEGIN SELECT RAISE(ABORT,'immutable PCM'); END""",
 )
-MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA, GENERATION_SCHEMA, KNOWLEDGE_SCHEMA, RECORDING_SCHEMA, PCM_SCHEMA)
+PUBLICATION_SCHEMA = (
+    """CREATE TABLE offline_publications (
+       org_id TEXT NOT NULL, version_id TEXT NOT NULL, graph_digest TEXT NOT NULL CHECK(length(graph_digest)=64),
+       manifest_digest TEXT NOT NULL CHECK(length(manifest_digest)=64), manifest_json TEXT NOT NULL,
+       published_by TEXT NOT NULL REFERENCES users(id), published_at INTEGER NOT NULL,
+       PRIMARY KEY(org_id,version_id),
+       FOREIGN KEY(org_id,version_id) REFERENCES scenario_versions(org_id,id))""",
+    """CREATE TRIGGER offline_publication_guard BEFORE INSERT ON offline_publications
+       WHEN NOT EXISTS (SELECT 1 FROM scenario_versions v WHERE v.org_id=NEW.org_id
+       AND v.id=NEW.version_id AND v.state='text_approved' AND v.graph_digest=NEW.graph_digest)
+       BEGIN SELECT RAISE(ABORT,'invalid offline publication'); END""",
+    """CREATE TRIGGER offline_publication_update BEFORE UPDATE ON offline_publications
+       BEGIN SELECT RAISE(ABORT,'immutable offline publication'); END""",
+    """CREATE TRIGGER offline_publication_delete BEFORE DELETE ON offline_publications
+       BEGIN SELECT RAISE(ABORT,'immutable offline publication'); END""",
+)
+MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA, GENERATION_SCHEMA, KNOWLEDGE_SCHEMA, RECORDING_SCHEMA, PCM_SCHEMA, PUBLICATION_SCHEMA)
 LEDGER = """CREATE TABLE studio_migrations (version INTEGER PRIMARY KEY,
     checksum TEXT NOT NULL, applied_at TEXT NOT NULL)"""
 SIDECARS = ("", "-wal", "-shm", "-journal")
