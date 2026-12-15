@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .api import auth_router
+from .api import auth_router, scenario_router
 from .storage import StudioDB
 
 MAX_BODY = 1024 * 1024
@@ -84,6 +84,7 @@ def create_app(db=None):
         return {"status": "ok", "mode": "offline"}
 
     app.include_router(auth_router(store))
+    app.include_router(scenario_router(store))
     return app
 
 
