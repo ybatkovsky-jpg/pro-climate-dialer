@@ -39,6 +39,9 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
 }
 export function errorText(error: unknown): string {
   if (!(error instanceof ApiError)) return 'Не удалось выполнить операцию.';
+  if (error.code === 'knowledge_invalid') return 'Карточка или набор знаний не соответствует требованиям проверки.';
+  if (error.code === 'knowledge_not_approved') return 'Знание не утверждено. Выберите утверждённую версию.';
+  if (error.code === 'knowledge_superseded') return 'Версия знания устарела. Обновите список утверждённых версий.';
   if (error.code === 'generation_invalid') return 'Провайдер вернул неполное или недопустимое предложение. Черновик не изменён.';
   if (error.code === 'generation_timeout') return 'Истекло время ожидания. Проверьте историю заданий перед повтором.';
   if (error.code === 'generation_provider_failed') return 'Провайдер недоступен. Черновик не изменён.';

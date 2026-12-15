@@ -17,7 +17,7 @@ test('generation is a durable proposal; select, apply, reject and reopen',async(
  await expect(page.getByRole('heading',{name:'Генератор сценариев',exact:true})).toBeFocused();
  await page.getByLabel('Цель разговора',{exact:false}).fill('Уточнить актуальность вентиляции');
  await page.getByLabel('Продукт или услуга',{exact:false}).fill('Вентиляция');
- await page.getByLabel('Подтверждённые факты',{exact:false}).fill('Сроки и цена только после замера.');
+ await page.getByLabel('Сведения брифа',{exact:false}).fill('Сроки и цена только после замера.');
  await page.getByLabel('Тон',{exact:true}).selectOption('expert');
  await page.getByLabel('Ограничения',{exact:false}).fill('Без обещаний.');
  await page.getByLabel('Новый профиль',{exact:true}).fill('F05 Учебный голос');
