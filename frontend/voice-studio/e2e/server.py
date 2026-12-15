@@ -36,7 +36,8 @@ with tempfile.TemporaryDirectory(prefix="studio-f03-") as directory:
         for login, role in (("studio-admin","admin"),("studio-manager","manager"),("studio-dictor","dictor"),
                             ("studio-expiry","owner"),("studio-network","owner"),
                             ("studio-visual","owner"),("studio-errors","owner"),
-                            ("studio-editor","owner")):
+                            ("studio-editor","owner"),("studio-knowledge-manager","manager"),
+                            ("studio-knowledge-owner","owner")):
             user = str(uuid4())
             db.execute("INSERT INTO users VALUES(?,?,?,1)",(user,login,encoded))
             db.execute("INSERT INTO memberships VALUES(?,?,?,1)",(org,user,role))
