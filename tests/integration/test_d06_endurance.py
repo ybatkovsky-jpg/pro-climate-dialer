@@ -75,7 +75,16 @@ def _handle_types_api():
     fn.argtypes = [wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p,
                    wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
     fn.restype = ctypes.c_long
-    return fn, Entry
+    query_type = ntdll.NtQueryObject
+    query_type.argtypes = [wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p,
+                           wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
+    query_type.restype = ctypes.c_long
+
+    class UnicodeString(ctypes.Structure):
+        _fields_ = [("Length", wintypes.USHORT), ("MaximumLength", wintypes.USHORT),
+                    ("Buffer", ctypes.c_void_p)]
+
+    return fn, Entry, query_type, UnicodeString
 
 
 def _handle_types():
@@ -84,7 +93,7 @@ def _handle_types():
     import ctypes
     from ctypes import wintypes
     try:
-        fn, entry = _handle_types_api()
+        fn, entry, query_type, unicode_string = _handle_types_api()
         _, handle = _handle_api()
         # ProcessHandleInformation=51; optional diagnostic, not an OS gate.
         size = 65536
@@ -98,7 +107,26 @@ def _handle_types():
                 if header + count * ctypes.sizeof(entry) > size:
                     return None
                 entries = (entry * count).from_buffer(buf, header)
-                return dict(Counter(str(row.ObjectTypeIndex) for row in entries))
+                counts = Counter()
+                labels = {}
+                for row in entries:
+                    index = str(row.ObjectTypeIndex)
+                    counts[index] += 1
+                    if index in labels:
+                        continue
+                    # ObjectTypeInformation (2), NOT ObjectNameInformation.
+                    # Query a handle already owned by this process, without
+                    # duplication. A racing close merely leaves type unknown.
+                    type_buffer = ctypes.create_string_buffer(4096)
+                    length = wintypes.ULONG()
+                    if query_type(row.HandleValue, 2, type_buffer, len(type_buffer),
+                                  ctypes.byref(length)) == 0:
+                        info = unicode_string.from_buffer(type_buffer)
+                        base = ctypes.addressof(type_buffer)
+                        if (info.Buffer and 0 < info.Length <= 256 and info.Length % 2 == 0
+                                and base <= info.Buffer <= base+len(type_buffer)-info.Length):
+                            labels[index] = ctypes.wstring_at(info.Buffer, info.Length//2)
+                return {"counts_by_index": dict(counts), "type_names": labels}
             size = max(size * 2, used.value)
             if size > 16 * 1024 * 1024:
                 break
@@ -561,7 +589,17 @@ async def test_d06_measured_endurance(tmp_path, monkeypatch, environment):
         raw_ttfa.clear()
         seen.clear()
         gc.collect()
-        report["after_emulator_release"] = {**process_memory(), "handles": _count_handles()[0]}
+        report["after_emulator_release"] = {**process_memory(), "handles": _count_handles()[0],
+                                             "threads": len(threading.enumerate()),
+                                             "handle_types": _handle_types()}
+        # Diagnostic only, after all ordinary call cleanup checks and
+        # primary final sample: the per-test loop is about to be retired.
+        # This separates its default worker pool from call-owned resources.
+        await asyncio.get_running_loop().shutdown_default_executor()
+        gc.collect()
+        report["after_executor_shutdown"] = {**process_memory(), "handles": _count_handles()[0],
+                                             "threads": len(threading.enumerate()),
+                                             "handle_types": _handle_types()}
         _write_report(report, "endurance-" + str(sessions))
         if teardown_error is not None:
             raise teardown_error
@@ -826,3 +864,17 @@ async def test_d06_measured_random_faults(tmp_path, monkeypatch, environment):
                       fault_to_stop=_percentiles([c["fault_to_stop_ms"] for c in cases if "fault_to_stop_ms" in c]),
                       recovery_or_block=_percentiles([c["recovery_or_block_ms"] for c in cases if "recovery_or_block_ms" in c]))
         _write_report(report, "random-faults")
+
+
+def test_d06_stream_history_preserves_mutated_rows(tmp_path):
+    memory = History()
+    stream = History(tmp_path / "history.jsonl")
+    for index in range(120):
+        left = {"index": index, "ok": False}
+        right = dict(left)
+        memory.append(left)
+        stream.append(right)
+        memory[-1]["ok"] = stream[-1]["ok"] = True
+    assert len(memory) == len(stream) == 120
+    assert stream.items is None
+    assert stream.finish() == memory.finish()
