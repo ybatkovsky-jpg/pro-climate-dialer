@@ -73,6 +73,7 @@ jobs:
       - name: D06 full-path sessions (10 through the D01 production path)
         env:
           D06_SESSIONS: '10'
+          D06_METRICS_DIR: d06-metrics
         run: python -m pytest -q -s tests/integration/test_d03_full_path.py
       - name: D06 measured persistent-state endurance (short series)
         env:
@@ -120,6 +121,7 @@ jobs:
       - name: D06 full-path sessions through the D01 production path
         env:
           D06_SESSIONS: '10'
+          D06_METRICS_DIR: d06-metrics
         run: python -m pytest -q -s tests/integration/test_d03_full_path.py
       - name: D06 measured persistent-state endurance (short series)
         env:
