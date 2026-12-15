@@ -19,6 +19,7 @@ from .recording_api import recording_router
 from .simulation_api import simulation_router
 from .campaign_api import campaign_router
 from .experiment_api import experiment_router
+from .experience_api import experience_router
 from .pcm_assets import PCMStore
 from .audio_formats import MAX_BYTES as MAX_AUDIO_BODY
 
@@ -105,6 +106,7 @@ def create_app(db=None, *, generation_provider=None, generation_timeout=30):
     app.include_router(simulation_router(store))
     app.include_router(campaign_router(store))
     app.include_router(experiment_router(store))
+    app.include_router(experience_router(store))
     app.include_router(scenario_router(store))
     app.include_router(generation_router(store, generation_provider if generation_provider is not None
                                          else configured_provider(), timeout=generation_timeout))
