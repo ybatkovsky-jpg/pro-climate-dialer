@@ -11,7 +11,7 @@ from .recorded_player import RecordedResponsePlayer, Clip, PlaybackError
 from .graph import Say, Ask, Graph
 from core.duplex_conversation import duplex_conversation
 
-def open_recorded_version(db,actor,version_id):
+def open_recorded_version(db,actor,version_id,*,published_only=False):
     """Trusted local caller; recheck org, approval, consent and pinned assets."""
     files=PCMStore(db)
     with db.connection() as conn:
@@ -20,7 +20,11 @@ def open_recorded_version(db,actor,version_id):
         # verify_version returns the validated graph in the repository contract.
         if not isinstance(graph,Graph):
             graph=Graph.model_validate_json(v["graph_json"])
-        m=build_manifest(conn,actor,version_id,files)
+        if published_only:
+            from .publication import read_publication
+            m=read_publication(conn,actor,version_id)["manifest"]
+        else:
+            m=build_manifest(conn,actor,version_id,files)
         if not m["ready"]:
             raise PlaybackError("manifest_not_ready")
         org=v["org_id"]
