@@ -15,6 +15,7 @@ Concurrency stays at MAX_CONCURRENT_CALLS = 1.
 """
 import asyncio
 import gc
+from functools import lru_cache
 import os
 import statistics
 import time
@@ -55,47 +56,61 @@ D03_SESSIONS = _env_int("D03_SESSIONS", 8, low=8)
 D03_FAULT_ROUNDS = _env_int("D03_FAULT_ROUNDS", 2, low=2)
 
 
-def rss_bytes():
-    """Process RSS without extra dependencies; None when unavailable."""
-    try:
-        with open("/proc/self/statm", "rb") as handle:
-            pages = int(handle.read().split()[1])
-        return pages * os.sysconf("SC_PAGE_SIZE")
-    except (OSError, ValueError, AttributeError):
-        pass
+@lru_cache(maxsize=1)
+def _windows_memory_api():
+    """Initialize ctypes types/functions once, not for each 100ms sample."""
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+            ("PrivateUsage", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    function = psapi.GetProcessMemoryInfo
+    function.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESS_MEMORY_COUNTERS_EX), wintypes.DWORD]
+    function.restype = wintypes.BOOL
+    return PROCESS_MEMORY_COUNTERS_EX, function, kernel32.GetCurrentProcess()
+
+
+def process_memory():
+    """Measured working set and (Windows only) private committed bytes."""
     if os.name == "nt":
         try:
             import ctypes
-            from ctypes import wintypes
-
-            class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
-                _fields_ = [
-                    ("cb", wintypes.DWORD),
-                    ("PageFaultCount", wintypes.DWORD),
-                    ("PeakWorkingSetSize", ctypes.c_size_t),
-                    ("WorkingSetSize", ctypes.c_size_t),
-                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                    ("PagefileUsage", ctypes.c_size_t),
-                    ("PeakPagefileUsage", ctypes.c_size_t),
-                ]
-
-            counters = PROCESS_MEMORY_COUNTERS()
+            cls, function, handle = _windows_memory_api()
+            counters = cls()
             counters.cb = ctypes.sizeof(counters)
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-            psapi = ctypes.WinDLL("psapi")
-            psapi.GetProcessMemoryInfo.argtypes = [
-                wintypes.HANDLE, ctypes.POINTER(PROCESS_MEMORY_COUNTERS), wintypes.DWORD]
-            psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
-            handle = kernel32.GetCurrentProcess()
-            if psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
-                return int(counters.WorkingSetSize)
-        except Exception:
-            return None
-    return None
+            if function(handle, ctypes.byref(counters), counters.cb):
+                return {"rss_bytes": int(counters.WorkingSetSize),
+                        "private_bytes": int(counters.PrivateUsage)}
+        except (OSError, AttributeError, ValueError):
+            pass
+    else:
+        try:
+            with open("/proc/self/statm", "rb") as handle:
+                pages = int(handle.read().split()[1])
+            return {"rss_bytes": pages * os.sysconf("SC_PAGE_SIZE"), "private_bytes": None}
+        except (OSError, ValueError, AttributeError):
+            pass
+    return {"rss_bytes": None, "private_bytes": None}
+
+
+def rss_bytes():
+    return process_memory()["rss_bytes"]
 
 
 @pytest.mark.asyncio
