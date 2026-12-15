@@ -7,7 +7,8 @@ from pydantic import Field, field_validator, model_validator
 
 from . import auth, recording as rec, pcm_assets as pcm
 from .api import PREFIX, StrictModel, authenticated, path_id
-from .graph import UUIDText, Key, Revision, normalized_text
+from .graph import UUIDText, Key, Revision, Digest, normalized_text
+from . import publication
 from .audio_formats import MAX_BYTES
 
 
@@ -41,6 +42,11 @@ class Assignment(StrictModel):
     version_id: UUIDText
     utterance_id: Key
     dictor_id: UUIDText
+
+
+class PublishOffline(StrictModel):
+    expected_digest: Digest
+    expected_manifest_digest: Digest
 
 
 def recording_router(store):
@@ -227,5 +233,31 @@ def recording_router(store):
         with store.connection() as conn:
             actor=auth.principal(conn,request,mutation=True)["user_id"]
             return pcm.manifest(conn,actor,path_id(version_id),files)
+
+    @r.post("/versions/{version_id}/publish-offline")
+    def publish_offline(version_id: str, body: PublishOffline, request: Request):
+        authenticated(store,request,mutation=True)
+        with store.connection(write=True) as conn:
+            actor=auth.principal(conn,request,mutation=True)["user_id"]
+            return publication.publish(conn,actor,path_id(version_id),body.expected_digest,
+                body.expected_manifest_digest,files,request.state.request_id)
+
+    @r.get("/versions/{version_id}/publication")
+    def publication_detail(version_id: str, request: Request):
+        with store.connection() as conn:
+            actor=auth.principal(conn,request)["user_id"]
+            return publication.read_publication(conn,actor,path_id(version_id))
+
+    @r.get("/publications")
+    def publications(request: Request,org_id: str,limit: int=Query(20,ge=1,le=50),offset: int=Query(0,ge=0,le=100000)):
+        with store.connection() as conn:
+            actor=auth.principal(conn,request)["user_id"]
+            org=path_id(org_id)
+            auth.membership(conn,actor,org,roles=rec.LEADERS)
+            return {"items":[dict(x) for x in conn.execute("""SELECT p.version_id,p.graph_digest,p.manifest_digest,
+                p.published_by,p.published_at,v.version,s.name FROM offline_publications p
+                JOIN scenario_versions v ON v.org_id=p.org_id AND v.id=p.version_id
+                JOIN scenarios s ON s.org_id=v.org_id AND s.id=v.scenario_id
+                WHERE p.org_id=? ORDER BY p.published_at DESC,p.version_id LIMIT ? OFFSET ?""",(org,limit,offset))]}
 
     return r
