@@ -16,6 +16,7 @@ from .generation import configured_provider
 from .generation_api import generation_router
 from .knowledge_api import knowledge_router
 from .recording_api import recording_router
+from .pcm_assets import PCMStore
 from .audio_formats import MAX_BYTES as MAX_AUDIO_BODY
 
 LOG = logging.getLogger(__name__)
@@ -23,7 +24,7 @@ MAX_BODY = 1024 * 1024
 ERROR_CODES = {
     "unauthenticated", "invalid_credentials", "csrf_failed", "forbidden",
     "not_found", "rate_limited", "invalid_request", "revision_conflict",
-    "digest_conflict", "invalid_state", "idempotency_conflict", "generation_invalid", "generation_timeout", "generation_provider_failed", "knowledge_invalid", "knowledge_not_approved", "knowledge_superseded", "audio_invalid", "audio_too_large", "audio_timeout", "audio_quota", "consent_required",
+    "digest_conflict", "invalid_state", "idempotency_conflict", "generation_invalid", "generation_timeout", "generation_provider_failed", "knowledge_invalid", "knowledge_not_approved", "knowledge_superseded", "audio_invalid", "audio_too_large", "audio_timeout", "audio_quota", "consent_required", "missing_clip", "changed_clip", "decoder_unavailable",
 }
 
 
@@ -38,8 +39,8 @@ def create_app(db=None, *, generation_provider=None, generation_timeout=30):
     @asynccontextmanager
     async def lifespan(app):
         # Initialization/migration is an explicit operator CLI action.
-        with store.connection():
-            pass
+        with store.connection(write=True) as conn:
+            PCMStore(store).recover(conn)
         yield
 
     app = FastAPI(title="Voice Scenario Studio", lifespan=lifespan,
