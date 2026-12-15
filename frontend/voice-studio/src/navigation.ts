@@ -8,7 +8,7 @@ export const nav: {id:Section;label:string;mark:string;roles:Role[];stage?:strin
  {id:'home',label:'Рабочий стол',mark:'⌂',roles:all},
  {id:'scenarios',label:'Сценарии',mark:'▤',roles:all},
  {id:'recording',label:'Студия записи',mark:'◉',roles:['owner','admin','dictor'],stage:'F07–F08'},
- {id:'simulation',label:'Симулятор',mark:'▷',roles:operations,stage:'F10'},
+ {id:'simulation',label:'Симулятор',mark:'▷',roles:leaders,stage:'F10'},
  {id:'campaigns',label:'Кампании',mark:'▣',roles:operations,stage:'F11'},
  {id:'history',label:'История звонков',mark:'◷',roles:operations,stage:'F13'},
  {id:'experience',label:'База опыта',mark:'▧',roles:operations,stage:'F13'},
