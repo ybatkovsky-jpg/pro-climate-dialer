@@ -254,8 +254,11 @@ class StudioDB:
                 if self._validate(dest) != version:
                     raise RuntimeError("backup verification failed")
             private_database(path)
-            with os.fdopen(private_fd(path, os.O_RDONLY), "rb") as file:
-                os.fsync(file.fileno())
+            fd = private_fd(path, os.O_RDWR)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
             if os.name == "posix":
                 fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
                 try:
