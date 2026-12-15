@@ -273,7 +273,74 @@ PUBLICATION_SCHEMA = (
     """CREATE TRIGGER offline_publication_delete BEFORE DELETE ON offline_publications
        BEGIN SELECT RAISE(ABORT,'immutable offline publication'); END""",
 )
-MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA, GENERATION_SCHEMA, KNOWLEDGE_SCHEMA, RECORDING_SCHEMA, PCM_SCHEMA, PUBLICATION_SCHEMA)
+CAMPAIGN_SCHEMA = (
+    """CREATE TABLE offline_campaigns (
+       org_id TEXT NOT NULL, id TEXT NOT NULL UNIQUE, version_id TEXT NOT NULL,
+       graph_digest TEXT NOT NULL CHECK(length(graph_digest)=64),
+       manifest_digest TEXT NOT NULL CHECK(length(manifest_digest)=64),
+       revision INTEGER NOT NULL CHECK(revision>=1), draft_json TEXT NOT NULL,
+       draft_digest TEXT NOT NULL CHECK(length(draft_digest)=64),
+       created_by TEXT NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL,
+       PRIMARY KEY(org_id,id),
+       FOREIGN KEY(org_id,version_id) REFERENCES offline_publications(org_id,version_id))""",
+    """CREATE TABLE offline_campaign_contacts (
+       org_id TEXT NOT NULL, campaign_id TEXT NOT NULL, identity TEXT NOT NULL,
+       basis_json TEXT NOT NULL, basis_digest TEXT NOT NULL CHECK(length(basis_digest)=64),
+       imported_by TEXT NOT NULL REFERENCES users(id), imported_at INTEGER NOT NULL,
+       PRIMARY KEY(org_id,campaign_id,identity),
+       FOREIGN KEY(org_id,campaign_id) REFERENCES offline_campaigns(org_id,id))""",
+    """CREATE TABLE offline_suppressions (
+       org_id TEXT NOT NULL REFERENCES organizations(id), identity TEXT NOT NULL,
+       reason TEXT NOT NULL CHECK(reason IN ('opt_out','refusal','do_not_contact')),
+       evidence_ref TEXT NOT NULL, actor_id TEXT NOT NULL REFERENCES users(id),
+       created_at INTEGER NOT NULL, PRIMARY KEY(org_id,identity))""",
+    """CREATE TABLE offline_campaign_runs (
+       org_id TEXT NOT NULL, id TEXT NOT NULL UNIQUE, campaign_id TEXT NOT NULL,
+       request_key TEXT NOT NULL, input_digest TEXT NOT NULL CHECK(length(input_digest)=64),
+       draft_revision INTEGER NOT NULL, evaluated_at INTEGER NOT NULL,
+       result_json TEXT NOT NULL, actor_id TEXT NOT NULL REFERENCES users(id),
+       created_at INTEGER NOT NULL, PRIMARY KEY(org_id,id),
+       UNIQUE(org_id,campaign_id,request_key),
+       FOREIGN KEY(org_id,campaign_id) REFERENCES offline_campaigns(org_id,id))""",
+    """CREATE TABLE offline_campaign_assignments (
+       org_id TEXT NOT NULL, campaign_id TEXT NOT NULL, identity TEXT NOT NULL,
+       run_id TEXT NOT NULL, planned_seconds INTEGER NOT NULL CHECK(planned_seconds>0),
+       planned_micro_rub INTEGER NOT NULL CHECK(planned_micro_rub>=0),
+       PRIMARY KEY(org_id,campaign_id,identity),
+       FOREIGN KEY(org_id,campaign_id,identity)
+         REFERENCES offline_campaign_contacts(org_id,campaign_id,identity),
+       FOREIGN KEY(org_id,run_id) REFERENCES offline_campaign_runs(org_id,id))""",
+    """CREATE TRIGGER offline_campaign_pin_guard BEFORE INSERT ON offline_campaigns
+       WHEN NOT EXISTS (SELECT 1 FROM offline_publications p WHERE p.org_id=NEW.org_id
+       AND p.version_id=NEW.version_id AND p.graph_digest=NEW.graph_digest
+       AND p.manifest_digest=NEW.manifest_digest)
+       BEGIN SELECT RAISE(ABORT,'invalid campaign publication pin'); END""",
+    """CREATE TRIGGER offline_campaign_identity_guard BEFORE UPDATE OF org_id,id,version_id,
+       graph_digest,manifest_digest,created_by,created_at ON offline_campaigns
+       BEGIN SELECT RAISE(ABORT,'immutable campaign identity'); END""",
+    """CREATE TRIGGER offline_campaign_revision_guard BEFORE UPDATE ON offline_campaigns
+       WHEN NEW.revision!=OLD.revision+1
+       BEGIN SELECT RAISE(ABORT,'invalid campaign revision'); END""",
+    """CREATE TRIGGER offline_campaign_assignment_guard BEFORE INSERT ON offline_campaign_assignments
+       WHEN NOT EXISTS (SELECT 1 FROM offline_campaign_runs r WHERE r.org_id=NEW.org_id
+       AND r.id=NEW.run_id AND r.campaign_id=NEW.campaign_id)
+       OR EXISTS (SELECT 1 FROM offline_suppressions s WHERE s.org_id=NEW.org_id
+       AND s.identity=NEW.identity)
+       BEGIN SELECT RAISE(ABORT,'invalid offline assignment'); END""",
+    """CREATE TRIGGER offline_campaign_run_update BEFORE UPDATE ON offline_campaign_runs
+       BEGIN SELECT RAISE(ABORT,'immutable offline run'); END""",
+    """CREATE TRIGGER offline_campaign_run_delete BEFORE DELETE ON offline_campaign_runs
+       BEGIN SELECT RAISE(ABORT,'immutable offline run'); END""",
+    """CREATE TRIGGER offline_campaign_assignment_update BEFORE UPDATE ON offline_campaign_assignments
+       BEGIN SELECT RAISE(ABORT,'immutable offline assignment'); END""",
+    """CREATE TRIGGER offline_campaign_assignment_delete BEFORE DELETE ON offline_campaign_assignments
+       BEGIN SELECT RAISE(ABORT,'immutable offline assignment'); END""",
+    """CREATE TRIGGER offline_suppression_update BEFORE UPDATE ON offline_suppressions
+       BEGIN SELECT RAISE(ABORT,'immutable suppression'); END""",
+    """CREATE TRIGGER offline_suppression_delete BEFORE DELETE ON offline_suppressions
+       BEGIN SELECT RAISE(ABORT,'immutable suppression'); END""",
+)
+MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA, GENERATION_SCHEMA, KNOWLEDGE_SCHEMA, RECORDING_SCHEMA, PCM_SCHEMA, PUBLICATION_SCHEMA, CAMPAIGN_SCHEMA)
 LEDGER = """CREATE TABLE studio_migrations (version INTEGER PRIMARY KEY,
     checksum TEXT NOT NULL, applied_at TEXT NOT NULL)"""
 SIDECARS = ("", "-wal", "-shm", "-journal")
