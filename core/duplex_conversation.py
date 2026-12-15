@@ -20,10 +20,12 @@ class Greeting:
 
 async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frames=25,
                               threshold_db=-38, max_frames=1500, dialogue=None, observation=None,
-                              stt_timeout_s=75, input_timeout_s=3, response_timeout_s=60):
+                              stt_timeout_s=75, input_timeout_s=3, response_timeout_s=60, response_port=None):
     """Run on a verified media bridge. One STT turn and response at a time."""
     import numpy as np
-    if stt.input_format != TELEPHONY_PCM or tts.output_format != TELEPHONY_PCM:
+    if response_port is not None and dialogue is not None:
+        raise ValueError("response port and legacy dialogue are exclusive")
+    if stt.input_format != TELEPHONY_PCM or (response_port is None and tts.output_format != TELEPHONY_PCM):
         raise ValueError("explicit telephone audio conversion required")
     if not 5 <= pause_frames <= 100 or not -70 <= threshold_db <= -10:
         raise ValueError("invalid endpointing settings")
@@ -87,6 +89,11 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
 
     async def respond(transcript, model):
         change_phase("speaking")
+        if response_port is not None:
+            async with asyncio.timeout(response_timeout_s):
+                await response_port.respond(transcript, greeting=model is greeting)
+            change_phase("idle")
+            return
         # Separate generation from playback using a bounded text queue.
         queue = asyncio.Queue(maxsize=32)
         end = object()
@@ -219,7 +226,7 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
                 completed.result()
                 if phase != "idle":
                     raise RuntimeError("unexpected completed voice task")
-            if phase == "idle" and (turn_count >= max_turns or (dialogue is not None and dialogue.terminal)):
+            if phase == "idle" and (turn_count >= max_turns or ((dialogue is not None and dialogue.terminal) or (response_port is not None and response_port.terminal))):
                 terminate("max_turns" if turn_count >= max_turns else "dialogue_terminal")
                 break
             if reader is None:
@@ -234,7 +241,7 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
                 completed.result()
                 if phase != "idle":
                     raise RuntimeError("unexpected completed voice task")
-                if turn_count >= max_turns or (dialogue is not None and dialogue.terminal):
+                if turn_count >= max_turns or ((dialogue is not None and dialogue.terminal) or (response_port is not None and response_port.terminal)):
                     continue
             if not reader.done():
                 continue
@@ -280,7 +287,7 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
                 terminate("caller_silence_timeout")
                 break
             speech_frames = speech_frames + 1 if voiced else 0
-            if speech_frames < 3 or turn_count >= max_turns or (dialogue is not None and dialogue.terminal):
+            if speech_frames < 3 or turn_count >= max_turns or ((dialogue is not None and dialogue.terminal) or (response_port is not None and response_port.terminal)):
                 continue
             if phase == "speaking" and task is not None:
                 # Retain task ownership if terminal cancellation races with break.
@@ -354,4 +361,6 @@ async def duplex_conversation(media, stt, llm, tts, *, max_turns=12, pause_frame
                       "finalizing_voiced_frames", "preroll_overwritten_frames", "barge_in", "last_endpoint")}}
     if dialogue is not None:
         result["sales"] = dialogue.summary()
+    if response_port is not None:
+        result["recorded"] = response_port.summary()
     return result
