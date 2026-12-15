@@ -116,7 +116,8 @@ def test_formats_valid():
     wav(width=1),wav(channels=3),wav(rate=4000),wav(seconds=60.1),
     wav()[:-1],wav()+b"junk",webm(codec=b"A_VORBIS"),webm(flags=2),
     webm(packet=b"\xfb\x00"),webm()[:-1],b"ID3"+b"\x00"*200,
-])
+],ids=["empty","fake-riff","fake-ebml","pcm8","three-channels","low-rate","long-wav",
+       "truncated-wav","trailing-wav","wrong-codec","laced-webm","bad-opus","truncated-webm","mp3"])
 def test_malformed_audio(data):
     with pytest.raises(InvalidAudio):
         inspect_audio(data)

@@ -57,6 +57,10 @@ def approve_consent(conn,actor,org,profile,body,rid):
     row,_,_=consent(conn,org,profile)
     if row["version"]!=body.expected_version:
         raise HTTPException(409,"revision_conflict")
+    bound=conn.execute("SELECT dictor_id FROM voice_consents WHERE org_id=? AND profile_id=? ORDER BY version LIMIT 1",
+                       (org,profile)).fetchone()
+    if bound is not None and bound["dictor_id"]!=body.dictor_id:
+        raise HTTPException(409,"invalid_state")
     number=row["version"]+1
     conn.execute("INSERT INTO voice_consents VALUES(?,?,?,?,?,?,?,?,?,?)",
                  (org,profile,number,body.dictor_id,body.reference,body.signed_on,SCOPE,body.expires_on,actor,int(time.time())))
@@ -158,9 +162,18 @@ class OriginalStore:
     def __init__(self,db):
         self.db=db
         self.root=checked_path(str(db.path)+".audio")
+        self.check_root()
+
+    def check_root(self):
+        root=checked_path(self.root)
+        for protected in self.db.protected:
+            p=checked_path(protected)
+            if p==root or p.is_relative_to(root) or root.is_relative_to(p):
+                raise PermissionError("audio storage overlaps protected state")
+        return root
 
     def path(self,aid,*,create=False):
-        root=checked_path(self.root)
+        root=self.check_root()
         # UUID-only flat files. No directory tree controlled by clients.
         return private_parent(root/(aid+".original"),create=create)
 
@@ -194,10 +207,16 @@ class OriginalStore:
                 os.fsync(fd)
             finally:
                 os.close(fd)
+            # Persist the new directory entry as well as the file entry.
+            parent=os.open(p.parent.parent,os.O_RDONLY|getattr(os,"O_DIRECTORY",0))
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
 
     def read(self,asset):
-        p=self.path(asset["id"])
         try:
+            p=self.path(asset["id"])
             with os.fdopen(private_fd(p,os.O_RDONLY),"rb") as f:
                 data=f.read(MAX_BYTES+1)
         except (OSError,ValueError) as exc:

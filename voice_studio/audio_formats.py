@@ -25,8 +25,10 @@ def wav(data):
         fail()
     pos=12
     fmt=payload=None
+    chunks=0
     while pos<len(data):
-        if pos+8>len(data):
+        chunks+=1
+        if chunks>1000 or pos+8>len(data):
             fail()
         kind,size=struct.unpack_from("<4sI",data,pos)
         start=pos+8
@@ -238,7 +240,7 @@ def webm(data):
                     total+=duration
                     last=t
                     blocks+=1
-                    if total>MAX_MS or t-first+duration>MAX_MS or blocks>24000:
+                    if total>MAX_MS or t+duration>MAX_MS or blocks>24000:
                         fail()
                 elif i not in (0xEC,0xBF,0xA7,0xAB):
                     fail()
