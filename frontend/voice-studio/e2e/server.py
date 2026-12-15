@@ -4,9 +4,14 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[3]
 os.chdir(ROOT)
+sys.path.insert(0, str(ROOT))
+from voice_studio.storage import StudioDB
+from voice_studio.operator import password_hash
+
 with tempfile.TemporaryDirectory(prefix="studio-f03-") as directory:
     root = Path(directory)
     env = dict(os.environ, STUDIO_DB_PATH=str(root / "studio.db"),
@@ -17,4 +22,18 @@ with tempfile.TemporaryDirectory(prefix="studio-f03-") as directory:
                     "--organization", "Учебная компания", "--login", "studio-owner"],
                    input="synthetic-f03-password\nsynthetic-f03-password\n",
                    text=True, capture_output=True, check=True, env=env)
+    # Additional roles are synthetic fixture membership rows, not a public
+    # provisioning API. All browser sessions are obtained via real login.
+    store = StudioDB.from_env(env)
+    with store.connection(write=True) as db:
+        org = db.execute("SELECT id FROM organizations").fetchone()[0]
+        owner = db.execute("SELECT id FROM users WHERE login='studio-owner'").fetchone()[0]
+        other = str(uuid4())
+        db.execute("INSERT INTO organizations VALUES(?,?)",(other,"Вторая учебная компания"))
+        db.execute("INSERT INTO memberships VALUES(?,?,?,1)",(other,owner,"owner"))
+        encoded = password_hash("synthetic-f03-password")
+        for role in ("admin","manager","dictor"):
+            user = str(uuid4())
+            db.execute("INSERT INTO users VALUES(?,?,?,1)",(user,"studio-"+role,encoded))
+            db.execute("INSERT INTO memberships VALUES(?,?,?,1)",(org,user,role))
     subprocess.run([sys.executable, "-m", "voice_studio.app"], check=True, env=env)

@@ -1,0 +1,59 @@
+import { test, expect, type Page } from '@playwright/test';
+export async function login(page:Page, user='studio-owner') {
+  await page.goto('/');
+  await page.getByLabel('Логин',{exact:true}).fill(user);
+  await page.getByLabel('Пароль',{exact:true}).fill('synthetic-f03-password');
+  await page.getByRole('button',{name:'Войти',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'Рабочий стол',exact:true})).toBeVisible();
+}
+test('keyboard login, session rotation and logout against real API',async({page,context})=>{
+  await page.goto('/');
+  await page.keyboard.press('Tab');
+  await expect(page.getByLabel('Логин',{exact:true})).toBeFocused();
+  await page.keyboard.type('studio-owner');
+  await page.keyboard.press('Tab');await expect(page.getByLabel('Пароль',{exact:true})).toBeFocused();
+  await page.keyboard.type('synthetic-f03-password');await page.keyboard.press('Enter');
+  await expect(page.getByRole('heading',{name:'Рабочий стол',exact:true})).toBeVisible();
+  const old=(await context.cookies()).find(c=>c.name==='__Host-studio-session');
+  expect(old?.httpOnly).toBe(true);expect(old?.secure).toBe(true);
+  expect(await page.evaluate(()=>document.cookie.includes('__Host-studio-session'))).toBe(false);
+  await page.getByRole('button',{name:'Обновить сеанс'}).click();
+  await expect(page.getByRole('status')).toHaveText('Сеанс обновлён.');
+  expect((await context.cookies()).find(c=>c.name==='__Host-studio-session')?.value).not.toBe(old?.value);
+  await page.reload();await expect(page.getByRole('heading',{name:'Рабочий стол',exact:true})).toBeVisible();
+  await page.getByRole('button',{name:'Выйти',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'Вход в приложение'})).toBeVisible();
+  expect((await page.request.get('/studio/api/v1/me')).status()).toBe(401);
+});
+test('roles and organization selector',async({page})=>{
+  await login(page,'studio-dictor');
+  await expect(page.getByRole('button',{name:'Студия записи',exact:true})).toBeVisible();
+  await expect(page.getByRole('button',{name:'Финансы',exact:true})).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'Кампании',exact:true})).toHaveCount(0);
+  await page.getByRole('button',{name:'Студия записи',exact:true}).focus();await page.keyboard.press('Enter');
+  await expect(page.getByRole('heading',{name:'Студия записи',exact:true})).toBeVisible();
+  await expect(page.locator('main')).toBeFocused();
+  await page.getByRole('button',{name:'Выйти',exact:true}).click();
+  await login(page,'studio-manager');
+  await expect(page.getByRole('button',{name:'Кампании',exact:true})).toBeVisible();
+  await expect(page.getByRole('button',{name:'Финансы',exact:true})).toHaveCount(0);
+  await page.getByRole('button',{name:'Выйти',exact:true}).click();
+  await login(page,'studio-admin');
+  await expect(page.getByRole('button',{name:'Финансы',exact:true})).toBeVisible();
+  await page.getByRole('button',{name:'Выйти',exact:true}).click();
+  await login(page,'studio-owner');
+  await page.getByLabel('Организация',{exact:true}).selectOption({label:'Вторая учебная компания'});
+  await expect(page.getByRole('heading',{name:'Рабочий стол',exact:true})).toBeVisible();
+  await expect(page.locator('.topbar')).toContainText('Вторая учебная компания');
+});
+test('invalid credentials and lost network are not success',async({page})=>{
+  await page.goto('/');
+  await page.getByLabel('Логин',{exact:true}).fill('unknown-user');
+  await page.getByLabel('Пароль',{exact:true}).fill('synthetic-f03-password');
+  await page.getByRole('button',{name:'Войти',exact:true}).click();
+  await expect(page.getByRole('alert')).toContainText('Неверный логин или пароль');
+  await page.route('**/studio/api/v1/auth/login',r=>r.abort());
+  await page.getByRole('button',{name:'Войти',exact:true}).click();
+  await expect(page.getByRole('alert')).toContainText('Нет связи с сервером');
+  await expect(page.getByRole('heading',{name:'Вход в приложение'})).toBeVisible();
+});
