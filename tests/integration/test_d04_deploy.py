@@ -546,3 +546,110 @@ def test_d06_backup_uri_metacharacters_are_literal(tmp_path):
     assert db_backup.verify(target)["ok"]
     assert db_backup.restore_verify(target)["ok"]
     assert db_backup.sha256_file(state) == before
+
+
+def test_d06_repair_rejects_candidate_changed_before_copy(deploy_env, tmp_path, monkeypatch):
+    state, _ = deploy_env
+    _seed(state)
+    target = tmp_path / "backup.sqlite"
+    _crash_publication(state, target, "publish-db", False)
+    db_backup.unlock(target)
+    journal = json.loads(db_backup._journal_path(target).read_text(encoding="utf-8"))
+    manifest_temp = tmp_path / journal["temps"][1]
+    original = db_backup._copy_verified
+    before = db_backup.sha256_file(state)
+    target_before = target.read_bytes()
+    triggered = []
+
+    def swap(source, dest, expected):
+        if source == manifest_temp:
+            triggered.append(True)
+            source.write_bytes(b"changed after candidate selection")
+        return original(source, dest, expected)
+
+    monkeypatch.setattr(db_backup, "_copy_verified", swap)
+    with pytest.raises(ValueError, match="changed during recovery copy"):
+        db_backup.repair(target)
+    assert triggered
+    assert target.read_bytes() == target_before
+    assert not db_backup.manifest_path(target).exists()
+    assert db_backup._pending(target)
+    assert db_backup.sha256_file(state) == before
+
+
+def test_d06_repair_rejects_staged_artifact_changed_after_verification(deploy_env, tmp_path, monkeypatch):
+    state, _ = deploy_env
+    _seed(state)
+    target = tmp_path / "backup.sqlite"
+    _crash_publication(state, target, "publish-db", False)
+    db_backup.unlock(target)
+    original = db_backup._verify_candidate
+    before = db_backup.sha256_file(state)
+    target_before = target.read_bytes()
+    triggered = []
+
+    def swap(db, manifest, out):
+        original(db, manifest, out)
+        if db.name.startswith(".d04-repair-"):
+            triggered.append(True)
+            manifest.write_bytes(b"changed after verification")
+
+    monkeypatch.setattr(db_backup, "_verify_candidate", swap)
+    with pytest.raises(ValueError, match="staged recovery artifact changed"):
+        db_backup.repair(target)
+    assert triggered
+    assert target.read_bytes() == target_before
+    assert not db_backup.manifest_path(target).exists()
+    assert db_backup._pending(target)
+    assert db_backup.sha256_file(state) == before
+
+
+def test_d06_backup_rejects_source_replaced_before_connect(deploy_env, tmp_path, monkeypatch):
+    state, _ = deploy_env
+    _seed(state)
+    other = tmp_path / "other.sqlite"
+    init_db(str(other))
+    before = db_backup.sha256_file(state)
+    other_before = db_backup.sha256_file(other)
+    target = tmp_path / "backup.sqlite"
+    held = tmp_path / "held.sqlite"
+    connect = sqlite3.connect
+    triggered = []
+
+    def swap(database, *args, **kwargs):
+        if database == state.as_uri() + "?mode=ro":
+            triggered.append(True)
+            os.replace(state, held)
+            os.replace(other, state)
+        return connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", swap)
+    with pytest.raises(PermissionError):
+        db_backup.backup(state, target)
+    assert triggered
+    assert not target.exists()
+    assert not db_backup.manifest_path(target).exists()
+    if held.exists():
+        assert db_backup.sha256_file(held) == before
+        assert db_backup.sha256_file(state) == other_before
+    else:
+        # Windows can refuse replacing a source that is held open.
+        assert db_backup.sha256_file(state) == before
+        assert db_backup.sha256_file(other) == other_before
+
+
+def test_d06_backup_includes_committed_wal_with_pinned_source(deploy_env, tmp_path):
+    state, _ = deploy_env
+    target = tmp_path / "backup.sqlite"
+    conn = sqlite3.connect(state)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute("INSERT INTO calls (call_id, phone) VALUES ('wal-call','79000000001')")
+        conn.commit()
+        wal = Path(str(state) + "-wal")
+        assert wal.exists() and wal.stat().st_size > 0
+        assert db_backup.backup(state, target)["tables"]["calls"] == 1
+        assert db_backup.verify(target)["ok"]
+    finally:
+        conn.close()
