@@ -257,10 +257,10 @@ def test_upgrade_v4_to_v5_preserves_draft(tmp_path):
     org,owner=bootstrap(old,"Synthetic","owner",PW)
     with old.connection(write=True) as conn:
         draft=repo.create_scenario(conn,owner,org,"Preserved",str(uuid4()))
-    new=StudioDB(old.path,protected=protected);new.initialize();new.initialize()
+    new=StudioDB(old.path,protected=protected,migrations=MIGRATIONS[:5]);new.initialize();new.initialize()
     with new.connection() as conn:
         item=repo.scoped_scenario(conn,owner,draft["id"])
         assert repo.draft_result(item,repo.get_draft(conn,item))==draft
-        assert conn.execute("PRAGMA user_version").fetchone()[0]==len(MIGRATIONS)==5
+        assert conn.execute("PRAGMA user_version").fetchone()[0]==5
         assert conn.execute("SELECT COUNT(*) FROM knowledge_items").fetchone()[0]==0
     assert len(list(root.glob("*.backup")))==1

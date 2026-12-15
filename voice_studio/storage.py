@@ -203,7 +203,45 @@ KNOWLEDGE_SCHEMA = (
     """CREATE TRIGGER generation_knowledge_digest_immutable BEFORE UPDATE OF knowledge_digest ON generation_jobs
        BEGIN SELECT RAISE(ABORT,'immutable knowledge digest'); END""",
 )
-MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA, GENERATION_SCHEMA, KNOWLEDGE_SCHEMA)
+RECORDING_SCHEMA = (
+    """CREATE TABLE voice_consents (
+       org_id TEXT NOT NULL, profile_id TEXT NOT NULL, version INTEGER NOT NULL,
+       dictor_id TEXT NOT NULL REFERENCES users(id), reference TEXT NOT NULL,
+       signed_on TEXT NOT NULL, scope TEXT NOT NULL, expires_on TEXT NOT NULL,
+       approved_by TEXT NOT NULL REFERENCES users(id), approved_at INTEGER NOT NULL,
+       PRIMARY KEY(org_id,profile_id,version),
+       FOREIGN KEY(org_id,profile_id) REFERENCES voice_profiles(org_id,id))""",
+    """CREATE TABLE recording_assignments (
+       org_id TEXT NOT NULL, id TEXT NOT NULL UNIQUE, version_id TEXT NOT NULL,
+       utterance_id TEXT NOT NULL, dictor_id TEXT NOT NULL REFERENCES users(id),
+       assigned_by TEXT NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL,
+       PRIMARY KEY(org_id,id), UNIQUE(org_id,version_id,utterance_id,dictor_id),
+       FOREIGN KEY(org_id,version_id,utterance_id) REFERENCES utterances(org_id,version_id,id))""",
+    """CREATE TABLE recording_originals (
+       org_id TEXT NOT NULL, asset_id TEXT NOT NULL, assignment_id TEXT NOT NULL,
+       profile_id TEXT NOT NULL, consent_version INTEGER NOT NULL,
+       uploader_id TEXT NOT NULL REFERENCES users(id), request_key TEXT NOT NULL,
+       media_type TEXT NOT NULL CHECK(media_type IN ('audio/wav','audio/webm')),
+       PRIMARY KEY(org_id,asset_id), UNIQUE(org_id,uploader_id,request_key),
+       FOREIGN KEY(org_id,asset_id) REFERENCES audio_assets(org_id,id),
+       FOREIGN KEY(org_id,assignment_id) REFERENCES recording_assignments(org_id,id),
+       FOREIGN KEY(org_id,profile_id,consent_version) REFERENCES voice_consents(org_id,profile_id,version))""",
+    "CREATE INDEX recording_queue ON recording_assignments(org_id,dictor_id,created_at)",
+    """CREATE TRIGGER consent_immutable BEFORE UPDATE ON voice_consents
+       BEGIN SELECT RAISE(ABORT,'immutable consent'); END""",
+    """CREATE TRIGGER consent_delete BEFORE DELETE ON voice_consents
+       BEGIN SELECT RAISE(ABORT,'immutable consent'); END""",
+    """CREATE TRIGGER assignment_immutable BEFORE UPDATE ON recording_assignments
+       BEGIN SELECT RAISE(ABORT,'immutable assignment'); END""",
+    """CREATE TRIGGER original_link_immutable BEFORE UPDATE ON recording_originals
+       BEGIN SELECT RAISE(ABORT,'immutable original link'); END""",
+    """CREATE TRIGGER original_link_delete BEFORE DELETE ON recording_originals
+       BEGIN SELECT RAISE(ABORT,'immutable original link'); END""",
+    """CREATE TRIGGER original_bytes_immutable BEFORE UPDATE OF original_sha256,original_size,duration_ms
+       ON audio_assets WHEN EXISTS(SELECT 1 FROM recording_originals r WHERE r.asset_id=OLD.id)
+       BEGIN SELECT RAISE(ABORT,'immutable original metadata'); END""",
+)
+MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA, GENERATION_SCHEMA, KNOWLEDGE_SCHEMA, RECORDING_SCHEMA)
 LEDGER = """CREATE TABLE studio_migrations (version INTEGER PRIMARY KEY,
     checksum TEXT NOT NULL, applied_at TEXT NOT NULL)"""
 SIDECARS = ("", "-wal", "-shm", "-journal")

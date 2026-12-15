@@ -14,12 +14,14 @@ from .storage import StudioDB
 from .generation import configured_provider
 from .generation_api import generation_router
 from .knowledge_api import knowledge_router
+from .recording_api import recording_router
+from .audio_formats import MAX_BYTES as MAX_AUDIO_BODY
 
 MAX_BODY = 1024 * 1024
 ERROR_CODES = {
     "unauthenticated", "invalid_credentials", "csrf_failed", "forbidden",
     "not_found", "rate_limited", "invalid_request", "revision_conflict",
-    "digest_conflict", "invalid_state", "idempotency_conflict", "generation_invalid", "generation_timeout", "generation_provider_failed", "knowledge_invalid", "knowledge_not_approved", "knowledge_superseded",
+    "digest_conflict", "invalid_state", "idempotency_conflict", "generation_invalid", "generation_timeout", "generation_provider_failed", "knowledge_invalid", "knowledge_not_approved", "knowledge_superseded", "audio_invalid", "audio_too_large", "audio_timeout", "audio_quota", "consent_required",
 }
 
 
@@ -48,13 +50,15 @@ def create_app(db=None, *, generation_provider=None, generation_timeout=30):
         request.state.request_id = str(uuid4())
         # Reject unbounded/chunked request bodies in this JSON-only slice.
         # The production ASGI server enforces Content-Length framing.
+        is_audio = request.method == "POST" and request.url.path == "/studio/api/v1/audio/assets"
+        maximum = MAX_AUDIO_BODY if is_audio else MAX_BODY
         lengths = request.headers.getlist("content-length")
         if (len(lengths) > 1 or request.headers.get("transfer-encoding")
                 or (lengths and (not lengths[0].isascii() or not lengths[0].isdigit()
                                 or len(lengths[0]) > 10))):
             response = error(request, 400, "invalid_request")
-        elif lengths and int(lengths[0]) > MAX_BODY:
-            response = error(request, 413, "body_too_large")
+        elif lengths and int(lengths[0]) > maximum:
+            response = error(request, 413, "audio_too_large" if is_audio else "body_too_large")
         elif request.method in {"POST", "PUT", "PATCH", "DELETE"} and not lengths:
             response = error(request, 400, "length_required")
         else:
@@ -88,6 +92,7 @@ def create_app(db=None, *, generation_provider=None, generation_timeout=30):
 
     app.include_router(auth_router(store))
     app.include_router(knowledge_router(store))
+    app.include_router(recording_router(store))
     app.include_router(scenario_router(store))
     app.include_router(generation_router(store, generation_provider if generation_provider is not None
                                          else configured_provider(), timeout=generation_timeout))
