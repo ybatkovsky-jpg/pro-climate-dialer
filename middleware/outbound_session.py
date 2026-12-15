@@ -105,10 +105,26 @@ def _record_reconciliation(db, session_uuid, decision, basis):
             "decision": decision, "basis": basis}
 
 
-def _apply_reconciliation(session_uuid, observed, snapshot):
-    """CAS against the exact slot observed before network I/O; no stale release."""
-    with get_connection() as db, db:
+def _generation_conflict(session_uuid):
+    return {"session_uuid": session_uuid, "checked_at": time.time(),
+            "decision": "conflict", "basis": "database_changed_during_check"}
+
+
+def _same_generation(path, identity):
+    try:
+        return database_identity(path) == database_identity(database.DB_PATH) == identity
+    except (OSError, ValueError):
+        return False
+
+
+def _apply_reconciliation(session_uuid, observed, snapshot, path, identity, assert_owned):
+    """CAS against the exact slot and generation observed before network I/O."""
+    with get_connection(path) as db, db:
         db.execute("BEGIN IMMEDIATE")
+        assert_owned()
+        # A check outside get_connection leaves a second TOCTOU gap.
+        if not _same_generation(path, identity):
+            return _generation_conflict(session_uuid)
         row = db.execute("SELECT session_uuid,phase,updated_at FROM outbound_session WHERE slot=1").fetchone()
         if row is None or tuple(row) != snapshot:
             result = _record_reconciliation(db, session_uuid, "conflict", "slot_changed_during_check")
@@ -153,20 +169,27 @@ async def reconcile(session_uuid):
     session_uuid = str(UUID(session_uuid))
     path = database.DB_PATH
     try:
-        with reconciliation_guard(path):
+        with reconciliation_guard(path) as assert_owned:
             identity = database_identity(path)
-            return await _reconcile_owned(session_uuid, path, identity)
+            return await _reconcile_owned(session_uuid, path, identity, assert_owned)
     except ReconciliationBusy:
         return {"session_uuid": session_uuid, "checked_at": time.time(),
                 "decision": "conflict", "basis": "reconciliation_or_rollback_in_progress"}
 
 
-async def _reconcile_owned(session_uuid, path, identity):
-    with get_connection() as db:
+async def _reconcile_owned(session_uuid, path, identity, assert_owned):
+    with get_connection(path) as db:
+        assert_owned()
+        if not _same_generation(path, identity):
+            return _generation_conflict(session_uuid)
         row = db.execute("SELECT session_uuid,phase,updated_at FROM outbound_session WHERE slot=1").fetchone()
         snapshot = tuple(row) if row else None
     if not snapshot or snapshot[0] != session_uuid:
-        with get_connection() as db, db:
+        with get_connection(path) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            assert_owned()
+            if not _same_generation(path, identity):
+                return _generation_conflict(session_uuid)
             result = _record_reconciliation(db, session_uuid, "conflict", "no_matching_slot")
         logger.info("Outbound reconciliation %s", result)
         return result
@@ -180,11 +203,7 @@ async def _reconcile_owned(session_uuid, path, identity):
     # A reply belongs to the exact database generation queried before I/O.
     # An external replacement outside the cooperating rollback protocol
     # must not turn old switch evidence into a release in a restored DB.
-    try:
-        unchanged = database_identity(database.DB_PATH) == identity
-    except OSError:
-        unchanged = False
-    if not unchanged:
-        return {"session_uuid": session_uuid, "checked_at": time.time(),
-                "decision": "conflict", "basis": "database_changed_during_check"}
-    return _apply_reconciliation(session_uuid, observed, snapshot)
+    assert_owned()
+    if not _same_generation(path, identity):
+        return _generation_conflict(session_uuid)
+    return _apply_reconciliation(session_uuid, observed, snapshot, path, identity, assert_owned)
