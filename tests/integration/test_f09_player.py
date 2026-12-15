@@ -149,3 +149,28 @@ def test_cancel_resistant_write_poisoned(pinned):
             assert (await task).status=="interrupted"
         assert not sink.frames
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("completion",["timeout","normal","error"])
+def test_swallowed_cancel_completion_is_poisoned(pinned,completion):
+    """No clock race: explicitly control completion after cancellation."""
+    async def run():
+        sink=Sink();p,d=setup(pinned,sink)
+        async def write(data):
+            sink.entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if completion=="timeout":raise TimeoutError("write deadline")
+                if completion=="error":raise OSError("write teardown")
+                return
+        sink.write=write
+        task=asyncio.create_task(p.play(d.utterance_id,d.asset))
+        await sink.entered.wait()
+        with pytest.raises(PlaybackError,match="playback_cancellation_stalled"):
+            await p.barge_in()
+        assert (await task).status=="interrupted"
+        assert p.closed and sink.flushes==1 and not sink.frames
+        with pytest.raises(PlaybackError,match="player_closed"):
+            await p.play(d.utterance_id,d.asset)
+    asyncio.run(run())
