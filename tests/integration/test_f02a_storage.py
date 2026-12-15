@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from voice_studio.app import create_app
 from voice_studio.operator import bootstrap, verify_password
-from voice_studio.storage import StudioDB, BASE_SCHEMA, configured_paths
+from voice_studio.storage import StudioDB, MIGRATIONS, configured_paths
 
 
 @pytest.fixture
@@ -30,7 +30,7 @@ def test_initialize_repeat_restart_and_pragmas(store):
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2
-        assert conn.execute("SELECT COUNT(*) FROM studio_migrations").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM studio_migrations").fetchone()[0] == len(MIGRATIONS)
     if os.name == "posix":
         assert store.path.stat().st_mode & 0o777 == 0o600
 
@@ -40,18 +40,18 @@ def test_forward_migration_preserves_data_and_verified_backup(store):
     with store.connection(write=True) as conn:
         conn.execute("INSERT INTO organizations VALUES('org','Demo')")
     next_db = StudioDB(store.path, protected=store.protected,
-                       migrations=(BASE_SCHEMA, ("CREATE TABLE extra (id INTEGER PRIMARY KEY)",)))
+                       migrations=(*MIGRATIONS, ("CREATE TABLE extra (id INTEGER PRIMARY KEY)",)))
     next_db.initialize()
     next_db.initialize()
     with next_db.connection() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS) + 1
         assert conn.execute("SELECT name FROM organizations").fetchone()[0] == "Demo"
         assert conn.execute("SELECT COUNT(*) FROM extra").fetchone()[0] == 0
     backups = list(store.path.parent.glob("*.backup"))
     assert len(backups) == 1
     with closing(sqlite3.connect(backups[0])) as conn:
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS)
         assert conn.execute("SELECT name FROM organizations").fetchone()[0] == "Demo"
     with pytest.raises(RuntimeError):
         with store.connection():
@@ -61,11 +61,11 @@ def test_forward_migration_preserves_data_and_verified_backup(store):
 def test_failed_migration_rolls_back_and_restart_works(store):
     store.initialize()
     failing = StudioDB(store.path, protected=store.protected,
-                      migrations=(BASE_SCHEMA, ("CREATE TABLE half (id INTEGER)", "INVALID SQL")))
+                      migrations=(*MIGRATIONS, ("CREATE TABLE half (id INTEGER)", "INVALID SQL")))
     with pytest.raises(sqlite3.OperationalError):
         failing.initialize()
     with store.connection() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS)
         assert conn.execute("SELECT name FROM sqlite_master WHERE name='half'").fetchone() is None
     assert len(list(store.path.parent.glob("*.backup"))) == 1
 
