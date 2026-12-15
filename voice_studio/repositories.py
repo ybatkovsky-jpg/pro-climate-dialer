@@ -180,6 +180,9 @@ def approve_version(conn, actor_id, version_id, digest, request_id):
     if row["graph_digest"] != digest:
         raise HTTPException(409, "digest_conflict")
     graph = verify_version(conn, row)
+    if conn.execute("SELECT 1 FROM offline_publications WHERE org_id=? AND version_id=?",
+                    (row["org_id"],version_id)).fetchone():
+        raise HTTPException(409,"invalid_state")
     # Reject approvals on stale drafts. Existing immutable approvals are
     # returned idempotently; later editing creates a new, unapproved snapshot.
     if row["state"] == "text_approved":
