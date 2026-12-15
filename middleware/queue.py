@@ -515,6 +515,9 @@ class CallQueue:
             from .contact_consent import ContactSuppressed
             try:
                 with self._db() as db:
+                    from core.rollback_guard import paused
+                    if paused(self._circuit_store.path):
+                        self._reject("rollback_admission_paused")
                     assert_allowed(current.phone,db)
                     changed=db.execute("""UPDATE outbound_queue_jobs SET session_uuid=?,updated_at=?
                         WHERE job_id=? AND status='in_progress' AND session_uuid IS NULL""",
