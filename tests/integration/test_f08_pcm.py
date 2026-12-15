@@ -5,7 +5,7 @@ import struct
 import wave
 import pytest
 from voice_studio.pcm import decode, quality, DecodeInvalid, DecoderUnavailable, RATE
-from test_f07_recording import CHROMIUM_STREAM_PREFIX
+from tests.integration.test_f07_recording import CHROMIUM_STREAM_PREFIX
 
 def signal(n, amplitude=12000):
     return struct.pack("<"+"h"*n, *(round(amplitude*math.sin(2*math.pi*400*i/RATE)) for i in range(n)))
