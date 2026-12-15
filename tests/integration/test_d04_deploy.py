@@ -460,3 +460,89 @@ def test_d06_repair_refuses_active_lock(deploy_env, tmp_path):
         assert db_backup.sha256_file(state) == before
     finally:
         lock.unlink()
+
+
+@pytest.mark.parametrize("operation", [db_backup.verify, db_backup.restore_verify])
+def test_d06_inspection_refuses_replaced_input_after_open(deploy_env, tmp_path, monkeypatch, operation):
+    state, _ = deploy_env
+    _seed(state)
+    target = tmp_path / "backup.sqlite"
+    db_backup.backup(state, target)
+    replacement = tmp_path / "replacement.sqlite"
+    db_backup.backup(state, replacement)
+    original_fd = db_backup.private_fd
+    held = tmp_path / "held.sqlite"
+    changed = False
+
+    def swap(path, flags, **kwargs):
+        nonlocal changed
+        fd = original_fd(path, flags, **kwargs)
+        if Path(path) == target and not changed:
+            changed = True
+            try:
+                os.replace(target, held)
+                os.replace(replacement, target)
+            except PermissionError:
+                # Windows may prohibit renaming an open handle. This is
+                # equivalent prevention, not an accepted unsafe inspection.
+                os.close(fd)
+                raise
+        return fd
+
+    before = db_backup.sha256_file(state)
+    monkeypatch.setattr(db_backup, "private_fd", swap)
+    result = operation(target)
+    assert changed
+    assert not result["ok"], result
+    assert db_backup.sha256_file(state) == before
+
+
+def test_d06_sha_refuses_symlink_and_hardlink(deploy_env, tmp_path):
+    state, _ = deploy_env
+    alias = tmp_path / "alias.sqlite"
+    try:
+        os.link(state, alias)
+    except OSError:
+        pass
+    else:
+        try:
+            with pytest.raises(PermissionError):
+                db_backup.sha256_file(alias)
+        finally:
+            alias.unlink()
+    if os.name == "posix":
+        alias.symlink_to(state)
+        with pytest.raises(PermissionError):
+            db_backup.sha256_file(alias)
+
+
+def test_d06_publish_does_not_chmod_reopened_path(deploy_env, tmp_path, monkeypatch):
+    state, _ = deploy_env
+    target = tmp_path / "backup.sqlite"
+    db_backup.backup(state, target)
+    original = os.chmod
+    called = []
+
+    def observe(path, *args, **kwargs):
+        if Path(path) in (target, db_backup.manifest_path(target)):
+            called.append(path)
+            raise AssertionError("publication chmod reopened target")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", observe)
+    assert db_backup.backup(state, target, overwrite=True)["integrity"] == "ok"
+    assert not called
+    assert db_backup.verify(target)["ok"]
+
+
+def test_d06_backup_uri_metacharacters_are_literal(tmp_path):
+    # '#' is a URI fragment delimiter; '%' can be interpreted as escaping.
+    state = tmp_path / "state#%23.sqlite"
+    init_db(str(state))
+    _seed(state)
+    before = db_backup.sha256_file(state)
+    target = tmp_path / "backup#%23.sqlite"
+    assert db_backup.backup(state, target)["tables"]["calls"] == 1
+    assert db_backup.verify(target)["ok"]
+    assert db_backup.restore_verify(target)["ok"]
+    assert db_backup.sha256_file(state) == before
