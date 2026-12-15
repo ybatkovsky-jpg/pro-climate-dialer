@@ -342,3 +342,121 @@ def test_d04_rollback_is_documented():
     for phrase in ("preflight", "health", "ready", "rollback", "git checkout",
                    "integrity_check", "backup", "restore-verify", "production"):
         assert phrase in text, phrase
+
+
+def _crash_publication(state, target, point, overwrite):
+    """Terminate a real child after a selected rename/publication, bypassing finally."""
+    import subprocess
+    import sys
+    code = """
+import os
+import sys
+from pathlib import Path
+from scripts import db_backup as b
+state, target, point, overwrite = sys.argv[1:]
+original_replace = os.replace
+original_publish = b._publish
+
+def replace(src, dst, *args, **kwargs):
+    result = original_replace(src, dst, *args, **kwargs)
+    if point == 'stash-db' and str(dst) == target + '.prev':
+        os._exit(73)
+    if point == 'stash-manifest' and str(dst) == target + '.json.prev':
+        os._exit(73)
+    return result
+
+def publish(src, dst, **kwargs):
+    original_publish(src, dst, **kwargs)
+    if point == 'publish-db' and str(dst) == target:
+        os._exit(73)
+    if point == 'publish-manifest' and str(dst) == target + '.json':
+        os._exit(73)
+
+os.replace = replace
+b._publish = publish
+b.backup(state, target, overwrite=overwrite == '1')
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(state), str(target), point, str(int(overwrite))],
+        cwd=Path(__file__).resolve().parents[2], capture_output=True, timeout=30)
+    assert result.returncode == 73, result.stderr.decode(errors="replace")
+
+
+@pytest.mark.parametrize("overwrite,point,expected", [
+    (False, "publish-db", "new"),
+    (False, "publish-manifest", "new"),
+    (True, "stash-db", "previous"),
+    (True, "stash-manifest", "previous"),
+    (True, "publish-db", "previous"),
+    (True, "publish-manifest", "new"),
+])
+def test_d06_repair_interrupted_publication(deploy_env, tmp_path, overwrite, point, expected):
+    state, _ = deploy_env
+    _seed(state)
+    target = tmp_path / "backup.sqlite"
+    previous = db_backup.backup(state, target) if overwrite else None
+    if overwrite:
+        with sqlite3.connect(state) as conn:
+            conn.execute("INSERT INTO calls (call_id, phone) VALUES ('new-call','79000000002')")
+    before = db_backup.sha256_file(state)
+    _crash_publication(state, target, point, overwrite)
+    journal = json.loads(db_backup._journal_path(target).read_text(encoding="utf-8"))
+    assert not db_backup.verify(target)["ok"]
+    assert not db_backup.restore_verify(target)["ok"]
+    # Crash retains the old lock. The existing operator unlock procedure is
+    # required; repair never silently removes it.
+    with pytest.raises(RuntimeError, match="lock"):
+        db_backup.repair(target)
+    assert db_backup.unlock(target)["removed"]
+    report = db_backup.repair(target)
+    assert report == {"ok": True, "repaired": True, "generation": expected}
+    verified = db_backup.verify(target)
+    assert verified["ok"]
+    assert verified["sha256"] == journal["new" if expected == "new" else "old"][0]
+    assert verified["tables"]["calls"] == (2 if overwrite and expected == "new" else 1)
+    if expected == "previous":
+        assert verified["sha256"] == previous["sha256"]
+    assert db_backup.restore_verify(target)["ok"]
+    assert not db_backup._pending(target)
+    assert not list(tmp_path.glob(".d04-*"))
+    assert not db_backup._lock_path(target).exists()
+    assert db_backup.repair(target)["repaired"] is False
+    assert db_backup.sha256_file(state) == before
+
+
+@pytest.mark.parametrize("artifact", ["db", "manifest", "journal"])
+def test_d06_repair_rejects_damaged_artifacts(deploy_env, tmp_path, artifact):
+    state, _ = deploy_env
+    _seed(state)
+    target = tmp_path / "backup.sqlite"
+    before = db_backup.sha256_file(state)
+    _crash_publication(state, target, "publish-db", False)
+    journal_path = db_backup._journal_path(target)
+    record = json.loads(journal_path.read_text(encoding="utf-8"))
+    damaged = {"db": target, "manifest": tmp_path / record["temps"][1],
+               "journal": journal_path}[artifact]
+    damaged.write_bytes(b"damaged")
+    db_backup.unlock(target)
+    files = {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    with pytest.raises(ValueError):
+        db_backup.repair(target)
+    assert all(p.read_bytes() == data for p, data in files.items())
+    assert db_backup.sha256_file(state) == before
+    assert not db_backup.verify(target)["ok"]
+
+
+def test_d06_repair_refuses_active_lock(deploy_env, tmp_path):
+    state, _ = deploy_env
+    target = tmp_path / "backup.sqlite"
+    db_backup.backup(state, target)
+    before = db_backup.sha256_file(state)
+    lock = db_backup._acquire_lock(target)
+    try:
+        lock_bytes = lock.read_bytes()
+        with pytest.raises(RuntimeError, match="lock"):
+            db_backup.repair(target)
+        assert lock.read_bytes() == lock_bytes
+        assert db_backup.verify(target)["ok"]
+        assert db_backup.sha256_file(state) == before
+    finally:
+        lock.unlink()
