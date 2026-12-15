@@ -39,6 +39,9 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
 }
 export function errorText(error: unknown): string {
   if (!(error instanceof ApiError)) return 'Не удалось выполнить операцию.';
+  if (error.code === 'missing_clip') return 'Аудиофайл отсутствует (missing_clip). Подготовка заблокирована.';
+  if (error.code === 'changed_clip') return 'Нарушена целостность аудиофайла (changed_clip). Подготовка заблокирована.';
+  if (error.code === 'decoder_unavailable') return 'Декодер недоступен. Обратитесь к администратору.';
   if (error.code === 'audio_invalid') return 'Файл не соответствует допустимому формату WAV PCM16 или WebM/Opus либо длительности до 60 секунд.';
   if (error.code === 'audio_too_large') return 'Файл превышает лимит 20 МиБ.';
   if (error.code === 'audio_quota') return 'Лимит приватного хранилища исчерпан. Обратитесь к администратору.';
