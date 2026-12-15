@@ -200,9 +200,12 @@ def test_cross_org_and_roles_and_csrf(env):
         assert patch(a,sid,other_profile,ha).status_code == 404
         draft = patch(a,sid,profile,ha).json()
         ver = snapshot(a,draft,ha).json()
+        publish_url=P+f"/versions/{ver['id']}/publish-offline"
+        publish_body={"expected_digest":ver["graph_digest"],"expected_manifest_digest":"0"*64}
         assert a.get(P+"/scenarios",params={"org_id":other}).status_code == 404
         with TestClient(create_app(db),base_url="https://localhost") as b:
             hb = signin(b,"foreign")
+            assert b.post(publish_url,headers=hb,json=publish_body).status_code == 404
             assert b.get(P+f"/scenarios/{sid}").status_code == 404
             assert patch(b,sid,profile,hb,expected=2).status_code == 404
             assert b.post(P+f"/versions/{ver['id']}/approve",headers=hb,
@@ -210,17 +213,29 @@ def test_cross_org_and_roles_and_csrf(env):
             assert b.post(P+"/scenarios",headers=hb,json={"org_id":org,"name":"Cross"}).status_code == 404
         with TestClient(create_app(db),base_url="https://localhost") as b:
             hb = signin(b,"dictor")
+            assert b.post(publish_url,headers=hb,json=publish_body).status_code == 403
             assert b.get(P+f"/scenarios/{sid}").status_code == 200
             assert patch(b,sid,profile,hb,expected=2).status_code == 403
             assert b.post(P+"/scenarios",headers=hb,json={"org_id":org,"name":"No"}).status_code == 403
         with TestClient(create_app(db),base_url="https://localhost") as b:
             hb = signin(b,"manager")
+            assert b.post(publish_url,headers=hb,json=publish_body).status_code == 403
             assert b.post(P+f"/versions/{ver['id']}/approve",headers=hb,
                           json={"expected_digest":ver["graph_digest"]}).status_code == 403
             assert patch(b,sid,profile,hb,expected=2).status_code == 200
         assert a.post(P+f"/versions/{ver['id']}/approve",headers=ha,
                       json={"expected_digest":ver["graph_digest"]}).status_code == 409
-        assert a.post(P+f"/versions/{ver['id']}/publish-offline",headers=ha).status_code == 404
+        assert a.post(publish_url,headers=ha).status_code == 422
+        assert a.post(publish_url,headers=ha,json={}).status_code == 422
+        assert a.post(publish_url,json=publish_body).status_code == 403
+        assert a.post(publish_url,headers=ha,json=publish_body).status_code == 409
+        assert a.get(P+f"/versions/{ver['id']}/publication").status_code == 409
+        for route in ("/start-call","/resume","/originate"):
+            assert a.post(P+route,headers=ha,json={}).status_code == 404
+        with db.connection() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM offline_publications").fetchone()[0]==0
+            assert conn.execute("SELECT COUNT(*) FROM simulation_runs").fetchone()[0]==0
+            assert conn.execute("SELECT state FROM scenario_versions WHERE id=?",(ver["id"],)).fetchone()[0]=="draft"
 
 
 def test_concurrent_cas_one_winner(env):
@@ -316,6 +331,8 @@ def test_all_scenario_mutations_require_csrf_and_share_rate_limit(env):
              {"expected_revision":2,"expected_digest":draft["graph_digest"]}),
             ("POST", P+f"/versions/{ver['id']}/approve",
              {"expected_digest":ver["graph_digest"]}),
+            ("POST", P+f"/versions/{ver['id']}/publish-offline",
+             {"expected_digest":ver["graph_digest"],"expected_manifest_digest":"0"*64}),
         ]
         for method,url,payload in requests:
             kwargs = {"json":payload} if payload is not None else {"content":b""}
