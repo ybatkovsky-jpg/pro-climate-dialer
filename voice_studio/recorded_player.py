@@ -36,6 +36,7 @@ class RecordedResponsePlayer:
         self._load=load
         self._timeout=timeout
         self._task=None
+        self._writer=None
         self._generation=0
         self._closed=False
         self._stopping=False
@@ -71,8 +72,30 @@ class RecordedResponsePlayer:
         for offset in range(0,clip.size,320):
             if self._closed or self._generation!=generation:
                 raise asyncio.CancelledError
-            async with asyncio.timeout(self._timeout):
-                await self._sink.write(clip.data[offset:offset+320])
+            # The deadline waits on a child without cancelling the producer.
+            # Only the producer owns cancellation of this write.
+            writer=self._writer=asyncio.create_task(self._sink.write(clip.data[offset:offset+320]))
+            try:
+                done,_=await asyncio.wait({writer},timeout=2*self._timeout)
+                if not done:
+                    raise PlaybackError("write_timeout")
+                writer.result()
+            except BaseException:
+                if not writer.done():
+                    writer.cancel()
+                    done,_=await asyncio.wait({writer},timeout=self._timeout)
+                    if not done:
+                        self._closed=True
+                        writer.add_done_callback(self._observe)
+                        raise PlaybackError("playback_cancellation_stalled")
+                    if not writer.cancelled():
+                        self._observe(writer)
+                        self._closed=True
+                        raise PlaybackError("playback_cancellation_stalled")
+                raise
+            finally:
+                if writer.done():
+                    self._writer=None
             if self._closed or self._generation!=generation:
                 raise PlaybackError("playback_cancellation_stalled")
             frames+=1
@@ -108,7 +131,7 @@ class RecordedResponsePlayer:
             try:
                 if not task.done():
                     task.cancel()
-                    done,_=await asyncio.wait({task},timeout=self._timeout)
+                    done,_=await asyncio.wait({task},timeout=2*self._timeout)
                     if not done:
                         self._closed=True
                         task.add_done_callback(self._observe)
@@ -116,7 +139,8 @@ class RecordedResponsePlayer:
                     if not task.cancelled():
                         self._closed=True
                         self._observe(task)
-                        await self._flush()
+                        if self._writer is None or self._writer.done():
+                            await self._flush()
                         raise PlaybackError("playback_cancellation_stalled")
                 if not task.cancelled() and task.exception() is not None:
                     self._closed=True
