@@ -33,6 +33,14 @@ with tempfile.TemporaryDirectory(prefix="studio-f03-") as directory:
         db.execute("INSERT INTO organizations VALUES(?,?)",(other,"Вторая учебная компания"))
         db.execute("INSERT INTO memberships VALUES(?,?,?,1)",(other,owner,"owner"))
         encoded = password_hash("synthetic-f03-password")
+        # F12 publications live in an isolated organization, not the F07/F11 queue.
+        experiment_org = str(uuid4())
+        db.execute("INSERT INTO organizations VALUES(?,?)",(experiment_org,"Учебная компания F12"))
+        for login, role in (("studio-experiment-owner","owner"),("studio-experiment-dictor","dictor"),
+                            ("studio-experiment-manager","manager")):
+            user = str(uuid4())
+            db.execute("INSERT INTO users VALUES(?,?,?,1)",(user,login,encoded))
+            db.execute("INSERT INTO memberships VALUES(?,?,?,1)",(experiment_org,user,role))
         for login, role in (("studio-admin","admin"),("studio-manager","manager"),("studio-dictor","dictor"),
                             ("studio-expiry","owner"),("studio-network","owner"),
                             ("studio-visual","owner"),("studio-errors","owner"),
