@@ -737,9 +737,18 @@ def _load_manifest(backup_path):
     problems = []
     try:
         with os.fdopen(private_fd(private_parent(path), os.O_RDONLY), "r", encoding="utf-8") as handle:
-            fingerprint = _fingerprint(os.fstat(handle.fileno()))
+            opened = os.fstat(handle.fileno())
+            named = checked_path(path).lstat()
+            # Windows CRT fstat and native pathname stat can expose different
+            # timestamp precision. Compare metadata within each API, and
+            # cross-check identity/size between the descriptor and pathname.
+            if (_identity(opened), opened.st_size) != (_identity(named), named.st_size):
+                return None, ["manifest changed during inspection"], None
+            fingerprint = _fingerprint(named)
+            fd_fingerprint = _fingerprint(opened)
             manifest = json.load(handle)
-            if _fingerprint(os.fstat(handle.fileno())) != fingerprint:
+            if (_fingerprint(os.fstat(handle.fileno())) != fd_fingerprint
+                    or _fingerprint(checked_path(path).lstat()) != fingerprint):
                 return None, ["manifest changed during inspection"], None
     except FileNotFoundError:
         return None, ["manifest missing"], None
@@ -783,7 +792,15 @@ def _inspect_snapshot(backup_path, *, workspace=None, restored=False):
     except PermissionError:
         return {"ok": False, "problems": problems + ["backup is not a private regular file"]}
     with os.fdopen(source_fd, "rb") as source:
-        backup_fingerprint = _fingerprint(os.fstat(source.fileno()))
+        opened = os.fstat(source.fileno())
+        try:
+            named = checked_path(backup_path).lstat()
+        except OSError:
+            return {"ok": False, "problems": problems + ["backup path changed during inspection"]}
+        if (_identity(opened), opened.st_size) != (_identity(named), named.st_size):
+            return {"ok": False, "problems": problems + ["backup path changed during inspection"]}
+        backup_fingerprint = _fingerprint(named)
+        backup_fd_fingerprint = _fingerprint(opened)
         with tempfile.TemporaryDirectory(prefix="d04-restore-", dir=workspace) as temp_dir:
             target = Path(temp_dir) / "restored.sqlite"
             with os.fdopen(private_fd(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "wb") as destination:
@@ -817,7 +834,7 @@ def _inspect_snapshot(backup_path, *, workspace=None, restored=False):
                 current = checked_path(backup_path).lstat()
                 original = os.fstat(source.fileno())
                 if (_fingerprint(current) != backup_fingerprint
-                        or _fingerprint(original) != backup_fingerprint):
+                        or _fingerprint(original) != backup_fd_fingerprint):
                     problems.append("backup path changed during inspection")
             except OSError:
                 problems.append("backup path changed during inspection")
