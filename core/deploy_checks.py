@@ -181,6 +181,8 @@ def preflight(environ=None, *, state_db, record_dir, min_disk_mb=DEFAULT_MIN_DIS
     checks = []
     _check(checks, "python_version", sys.version_info >= (3, 12),
            f"{sys.version_info.major}.{sys.version_info.minor}")
+    _check(checks, "single_call_limit", env.get("MAX_CONCURRENT_CALLS", "1") == "1",
+           "MAX_CONCURRENT_CALLS must remain 1")
     invalid = []
     for name in REQUIRED_SECRETS:
         try:
