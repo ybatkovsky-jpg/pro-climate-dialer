@@ -1,0 +1,27 @@
+{
+  "name": "voice-studio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "22.16.0",
+    "npm": "10.9.2"
+  },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5173 --strictPort",
+    "build": "tsc --noEmit && vite build",
+    "test": "playwright test"
+  },
+  "dependencies": {
+    "react": "19.1.1",
+    "react-dom": "19.1.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.58.2",
+    "@types/react": "19.1.16",
+    "@types/react-dom": "19.1.9",
+    "@types/node": "22.15.30",
+    "typescript": "5.9.3",
+    "vite": "6.4.1"
+  }
+}

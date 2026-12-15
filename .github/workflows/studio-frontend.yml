@@ -1,0 +1,21 @@
+name: Studio frontend
+on:
+  push:
+    branches: ['dev/voice-scenario-studio']
+permissions:
+  contents: read
+jobs:
+  lock-bootstrap:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend/voice-studio
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: frontend/voice-studio/.nvmrc
+      - name: Generate initial lockfile only (not build acceptance)
+        run: |
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          node -e 'for(const l of require("fs").readFileSync("package-lock.json","utf8").split("\n")) console.log("STUDIO_LOCK:"+l)'
