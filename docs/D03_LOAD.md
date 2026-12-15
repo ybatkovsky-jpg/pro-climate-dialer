@@ -221,3 +221,62 @@ durable_terminal=durable_crm_confirmed=remote_crm_records=N.
 Нет доказательства линейной утечки handles; нет и доказательства её отсутствия.
 Природа задержек и памяти пока не установлена. Нельзя выдавать измерения
 эмулятора за нагрузку реального провайдера или E03.
+
+
+### D06 — профиль масштабирования и CI длинных серий
+
+Коммиты 5e4f8a2 + 1704e35: точная SQL SUM вместо построчного Python
+sum при admission; overflow int64 блокирует новый резерв без изменения
+исторических начислений. На размерах 100/500/1000 строк выполняется
+по 100 повторов старого/нового запроса и действующего reserve с rollback
+savepoint. CI 49499047730 (a189be2, success; 597/437/160):
+
+| Rows | Windows p95 old → new sum, ms | Windows p95 reserve, ms | Linux p95 old → new sum, ms | Linux p95 reserve, ms |
+| ---: | --- | ---: | --- | ---: |
+| 100 | 0.045 → 0.006 | 0.012 | 0.031 → 0.009 | 0.016 |
+| 500 | 0.194 → 0.023 | 0.030 | 0.143 → 0.036 | 0.043 |
+| 1000 | 0.375 → 0.055 | 0.055 | 0.285 → 0.075 | 0.080 |
+
+Запрос остаётся O(N), но не материализует N Python-строк. Разница
+0.320 ms на 1000 строк не объясняет p95 3337.6 ms всего цикла.
+CI microbenchmark на горячей БД не измеряет fsync/дисковый commit.
+
+Коммиты c357f1d + 4fa96fa: FFI DLL/ctypes cache, private committed bytes,
+без накопительной AsyncMock call history и повторной env history;
+af245f7 — раздельные фазы duplex, CRM, SQL connect/execute/close/commit,
+budget reserve, fsync, GC, begin/close стенда, whole iteration, блоки по
+100; checkpoints размеров Python-истории и CRM, weak live objects,
+threads, Proactor pending, Windows handle type indices. Handle-type API
+диагностический: если недоступен, null, не выдумывать категорию.
+Размеры Python-объектов не равны RSS; Windows working set и private
+committed memory сравниваются отдельно.
+
+Runner 55d1cba: `--history stream|memory`, фактический SHA и CI run ID,
+обязательный budget-scaling.json, полный raw JSON и pytest.log.
+Stream пишет calls/samples в JSONL и материализует только после
+финального замера; сохраняется корреляционный набор UUID/TTFA и
+CRM-журнал для проверки всех результатов. После проверки удаляются
+только тестовые объекты эмулятора; производственная БД не очищается.
+
+```bash
+python -m scripts.d06_load --sessions 1000 --history stream --out d06-stream
+python -m scripts.d06_load --sessions 1000 --history memory --out d06-memory
+```
+
+Workflow a189be2: Actions → Voice stability offline → Run workflow,
+ветка dev/voice-stability, inputs sessions (100/500/1000), overload,
+fault-rounds, restart-rounds, history; оба OS. GitHub регистрирует
+workflow_dispatch только после появления workflow в default branch;
+main не менялся. До этого доступен явно разрешённый calibration push
+с маркером [d06-calibration] (eec6534). Обычные push сохраняют четыре
+коротких job, long job ожидаемо не запускается. Не считать skipped
+long доказательством большой серии. Артефакты long:
+`d06-long-<OS>-<N>-<history>-<run_id>-<attempt>`.
+
+CI 49499470278 (eec6534): фактически созданы Windows 100/500/1000 stream,
+Windows 1000 memory и Linux 1000 stream. На момент записи идут прогоны;
+успех, профиль и причина деградации пока не подтверждены. Это A/B
+сравнение разных процессов на одинаковом коде; вариация runner/диска
+остаётся фактором. Владелец уже подтвердил функциональные серии на
+283de45; итоговая нагрузочная приёмка требует анализа новых артефактов,
+не простого наличия workflow. E03 не заменён.
