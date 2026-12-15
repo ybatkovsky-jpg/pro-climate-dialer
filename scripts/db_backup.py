@@ -12,6 +12,7 @@ import os
 import re
 import sqlite3
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -66,6 +67,81 @@ def _validate_state(state_path):
     # D02 contract: private parent, regular single-link file, 0600 and sidecars.
     private_database(state_path)
     return state_path
+
+
+
+def _identity(info):
+    return info.st_dev, info.st_ino
+
+
+def _assert_identity(path, expected):
+    path = checked_path(path)
+    if _identity(path.lstat()) != expected:
+        raise PermissionError("private path changed: " + str(path))
+
+
+def _open_fds():
+    """Linux SQLite VFS handles can be observed independently of Python's path."""
+    if not Path("/proc/self/fd").is_dir():
+        return None
+    result = {}
+    for entry in Path("/proc/self/fd").iterdir():
+        try:
+            fd = int(entry.name)
+            result[fd] = _identity(os.fstat(fd))
+        except (OSError, ValueError):
+            continue
+    return result
+
+
+@contextmanager
+def _open_source(state_path, expected, parent_identity):
+    """Hold the validated inode and check the actual Linux SQLite VFS handle.
+
+    On Windows an open ordinary file handle prevents replacement; path and
+    directory identity are also rechecked. Do not copy a live SQLite main
+    file alone: the backup API must include committed WAL transactions.
+    """
+    fd = private_fd(private_parent(state_path), os.O_RDONLY)
+    conn = None
+    try:
+        if _identity(os.fstat(fd)) != expected:
+            raise PermissionError("source database changed before SQLite open")
+        _assert_identity(state_path.parent, parent_identity)
+        _assert_identity(state_path, expected)
+        private_database(state_path)
+        before = _open_fds()
+        conn = sqlite3.connect(state_path.as_uri() + "?mode=ro", uri=True, timeout=30)
+        _assert_identity(state_path, expected)
+        _assert_identity(state_path.parent, parent_identity)
+        if before is not None:
+            after = _open_fds()
+            if not any(identity == expected and before.get(number) != expected
+                       for number, identity in after.items()):
+                raise PermissionError("SQLite source handle does not match validated inode")
+        yield conn
+        _assert_identity(state_path, expected)
+        _assert_identity(state_path.parent, parent_identity)
+    finally:
+        if conn is not None:
+            conn.close()
+        os.close(fd)
+
+
+def _copy_verified(source, target, expected):
+    """Hash the bytes actually copied, not a previous open of the source."""
+    digest = hashlib.sha256()
+    with os.fdopen(private_fd(checked_path(source), os.O_RDONLY), "rb") as src:
+        with os.fdopen(private_fd(checked_path(target), os.O_WRONLY), "wb") as dst:
+            for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                digest.update(chunk)
+                dst.write(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+        _assert_identity(source, _identity(os.fstat(src.fileno())))
+    if digest.hexdigest() != expected:
+        raise ValueError("publication artifact changed during recovery copy")
+    return _identity(target.lstat())
 
 
 def _same_target(first, second):
@@ -301,25 +377,33 @@ def _recover_locked(out_path, *, prefer_previous=False):
     chosen = old if old and (prefer_previous or not committed) else new
     if chosen is None:
         raise ValueError("no complete journaled publication generation")
-    _verify_candidate(*chosen, out_path)
-    # Copy, not move, candidates to retain recovery evidence if repair itself
-    # is interrupted. Already-correct target files are left untouched.
-    for source, target in zip(chosen, targets):
-        if source == target:
-            continue
-        temp = _create_private_temp(out_path.parent, ".d04-repair-")
-        try:
-            with os.fdopen(private_fd(source, os.O_RDONLY), "rb") as src:
-                with os.fdopen(private_fd(temp, os.O_WRONLY), "wb") as dst:
-                    while chunk := src.read(1024 * 1024):
-                        dst.write(chunk)
-                    dst.flush()
-                    os.fsync(dst.fileno())
+    expected = journal["old" if chosen is old else "new"]
+    staged = []
+    identities = []
+    try:
+        # Stage BOTH candidates before touching either target. Validate the
+        # exact bytes copied against the pre-publication journal.
+        for source, digest in zip(chosen, expected):
+            temp = _create_private_temp(out_path.parent, ".d04-repair-")
+            staged.append(temp)
+            identities.append(_copy_verified(source, temp, digest))
+        _verify_candidate(*staged, out_path)
+        for temp, identity, digest in zip(staged, identities, expected):
+            _assert_identity(temp, identity)
+            if sha256_file(temp) != digest:
+                raise ValueError("staged recovery artifact changed")
+        for i, (temp, target) in enumerate(zip(staged, targets)):
+            if _digest_matches(target, expected[i]):
+                continue
+            _assert_identity(temp, identities[i])
             os.replace(temp, target)
             _sync_directory(out_path.parent)
-        finally:
+        _verify_candidate(*targets, out_path)
+        if not all(_digest_matches(path, digest) for path, digest in zip(targets, expected)):
+            raise ValueError("recovered pair differs from publication journal")
+    finally:
+        for temp in staged:
             temp.unlink(missing_ok=True)
-    _verify_candidate(*targets, out_path)
     for path in (*previous, *temps):
         path.unlink(missing_ok=True)
     _sync_directory(out_path.parent)
@@ -353,6 +437,8 @@ def backup(state_path, out_path, *, now=None, overwrite=False):
     checked_path(manifest)
     _reject_conflicts(out_path, manifest, state_path)
     state_path = _validate_state(state_path)
+    source_identity = _identity(state_path.lstat())
+    source_parent_identity = _identity(state_path.parent.lstat())
     if not overwrite:
         _require_private(out_path, missing_ok=True)
         _require_private(manifest, missing_ok=True)
@@ -376,8 +462,7 @@ def backup(state_path, out_path, *, now=None, overwrite=False):
                 raise ValueError("previous pair is not verified")
             old = [sha256_file(out_path), sha256_file(manifest)]
         temp_db = _create_private_temp(out_path.parent, ".d04-backup-")
-        source = sqlite3.connect(state_path.as_uri() + "?mode=ro", uri=True, timeout=30)
-        try:
+        with _open_source(state_path, source_identity, source_parent_identity) as source:
             destination = sqlite3.connect(str(temp_db))
             try:
                 source.backup(destination)
@@ -386,8 +471,6 @@ def backup(state_path, out_path, *, now=None, overwrite=False):
                 counts = table_counts(destination)
             finally:
                 destination.close()
-        finally:
-            source.close()
         if integrity != "ok":
             raise RuntimeError("backup integrity_check failed")
         record = {
