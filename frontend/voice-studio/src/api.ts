@@ -4,7 +4,7 @@ export interface Me { id: string; login: string; expires_at: number }
 export interface Organization { id: string; name: string; role: Role }
 export interface Health { status: string; mode: string }
 export class ApiError extends Error {
-  constructor(public status: number, public code: string, public requestId?: string) {
+  constructor(public status: number, public code: string, public requestId?: string, public jobId?: string) {
     super(code); this.name = 'ApiError';
   }
 }
@@ -32,13 +32,16 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
   let value: unknown;
   try { value = await response.json(); } catch { throw new ApiError(response.status, 'invalid_response'); }
   if (!response.ok) {
-    const problem = value as { code?: string; request_id?: string } | null;
-    throw new ApiError(response.status, problem?.code ?? 'request_failed', problem?.request_id);
+    const problem = value as { code?: string; request_id?: string; job_id?: string } | null;
+    throw new ApiError(response.status, problem?.code ?? 'request_failed', problem?.request_id, problem?.job_id);
   }
   return value as T;
 }
 export function errorText(error: unknown): string {
   if (!(error instanceof ApiError)) return 'Не удалось выполнить операцию.';
+  if (error.code === 'generation_invalid') return 'Провайдер вернул неполное или недопустимое предложение. Черновик не изменён.';
+  if (error.code === 'generation_timeout') return 'Истекло время ожидания. Проверьте историю заданий перед повтором.';
+  if (error.code === 'generation_provider_failed') return 'Провайдер недоступен. Черновик не изменён.';
   if (error.code === 'invalid_credentials') return 'Неверный логин или пароль.';
   if (error.code === 'csrf_failed') return 'Проверка безопасности не пройдена. Обновите страницу.';
   return ({0:'Нет связи с сервером. Проверьте подключение и повторите.',401:'Сеанс завершён. Войдите снова.',403:'Недостаточно прав для этого действия.',404:'Объект не найден или недоступен.',409:'Данные изменились. Обновите страницу и повторите.',422:'Проверьте введённые данные.',429:'Слишком много запросов. Повторите позже.',503:'Хранилище временно недоступно.'} as Record<number,string>)[error.status] ?? 'Не удалось выполнить операцию.';
