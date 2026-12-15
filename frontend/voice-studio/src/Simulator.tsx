@@ -43,11 +43,11 @@ export function Simulator({org,onExpired}:{org:Organization;onExpired:()=>void})
   <section className="panel"><Problem error={error}/>{notice&&<p role="status" className="notice">{notice}</p>}
    <fieldset disabled={busy} className="recording-fields"><label className="field">Опубликованная версия<select aria-label="Опубликованная версия" value={version} onChange={e=>{setVersion(e.target.value);setSelected(null)}}><option value="">Выберите версию</option>{versions.map(v=><option key={v.version_id} value={v.version_id}>{v.name} · v{v.version}</option>)}</select></label>
    {!versions.length&&<p className="muted">Нет опубликованных версий. Подготовьте манифест и опубликуйте сценарий в Студии записи.</p>}
-   <label className="field">Режим<select value={mode} onChange={e=>setMode(e.target.value as 'text'|'audio')}><option value="text">Текстовый</option><option value="audio">Аудио (синтетический PCM)</option></select></label>
+   <label className="field">Режим<select aria-label="Режим" value={mode} onChange={e=>setMode(e.target.value as 'text'|'audio')}><option value="text">Текстовый</option><option value="audio">Аудио (синтетический PCM)</option></select></label>
    <h3>Реплики пользователя</h3>
    {turns.map((t,i)=><section className="graph-settings" key={i}><h4>Реплика {i+1}</h4><label className="field">Текст реплики {i+1}<textarea maxLength={1000} value={t.text} onChange={e=>update(i,{text:e.target.value})}/></label>
-    <label className="field">Намерение {i+1}<select value={t.intent} onChange={e=>update(i,{intent:e.target.value})}>{Object.entries(intents).map(([v,label])=><option key={v} value={v}>{label}</option>)}</select></label>
-    <label className="field">Уверенность {i+1} ({t.confidence.toFixed(2)})<input type="range" min="0" max="1" step=".05" value={t.confidence} onChange={e=>update(i,{confidence:Number(e.target.value)})}/></label>
+    <label className="field">Намерение {i+1}<select aria-label={'Намерение '+(i+1)} value={t.intent} onChange={e=>update(i,{intent:e.target.value})}>{Object.entries(intents).map(([v,label])=><option key={v} value={v}>{label}</option>)}</select></label>
+    <label className="field">Уверенность {i+1} ({t.confidence.toFixed(2)})<input aria-label={'Уверенность '+(i+1)} type="range" min="0" max="1" step=".05" value={t.confidence} onChange={e=>update(i,{confidence:Number(e.target.value)})}/></label>
     {mode==='audio'&&<label className="check-label"><input type="checkbox" checked={t.barge_in} onChange={e=>update(i,{barge_in:e.target.checked})}/>Перебить предыдущую реплику (barge-in)</label>}
     <button className="secondary compact" onClick={()=>setTurns(old=>old.filter((_,j)=>j!==i))}>Удалить реплику {i+1}</button></section>)}
    <button className="secondary" disabled={turns.length>=30} onClick={()=>setTurns(old=>[...old,blank()])}>Добавить реплику</button>
