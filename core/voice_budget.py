@@ -72,20 +72,32 @@ class VoiceBudget:
         row = db.execute("SELECT limit_micro FROM voice_budget_period WHERE period=?", (period,)).fetchone()
         if row is None:
             raise BudgetExceeded("budget not configured")
+        if type(row[0]) is not int or not 0 <= row[0] <= MAX_MICRORUB:
+            raise BudgetExceeded("invalid stored budget limit")
         # Aggregate exact integers inside SQLite instead of materializing
         # every historic reservation as a Python row on every admission.
         # A period can legitimately overrun the configured limit. SQLite SUM
         # can overflow signed int64 even though individual amounts are valid;
         # that case must still fail closed, never round using floating TOTAL().
         try:
-            spent = db.execute(
-                "SELECT coalesce(sum(coalesce(settled_micro,reserved_micro)),0) "
-                "FROM voice_budget_call WHERE period=?", (period,)
-            ).fetchone()[0]
+            spent, invalid = db.execute(
+                """SELECT coalesce(sum(coalesce(settled_micro,reserved_micro)),0),
+                   count(CASE WHEN typeof(reserved_micro) <> 'integer'
+                       OR reserved_micro NOT BETWEEN 0 AND ?
+                       OR (settled_micro IS NOT NULL AND
+                           (typeof(settled_micro) <> 'integer' OR settled_micro NOT BETWEEN 0 AND ?))
+                       THEN 1 END)
+                   FROM voice_budget_call WHERE period=?""",
+                (MAX_MICRORUB, MAX_MICRORUB, period)
+            ).fetchone()
         except sqlite3.OperationalError as exc:
             if "integer overflow" not in str(exc).lower():
                 raise
             raise BudgetExceeded("insufficient estimated budget") from exc
+        # SQLite INTEGER affinity is not a strict type constraint: a legacy
+        # or externally edited row can contain REAL/TEXT and SUM coerces it.
+        if invalid or type(spent) is not int or spent < 0:
+            raise BudgetExceeded("invalid stored budget reservation")
         if spent + ceiling_micro > row[0]:
             raise BudgetExceeded("insufficient estimated budget")
         db.execute("INSERT INTO voice_budget_call VALUES (?,?,?,?,NULL)",
