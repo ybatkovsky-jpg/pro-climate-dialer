@@ -94,3 +94,81 @@ def test_middleware_hold_and_terminal(isolated_repos,monkeypatch):
     outbound_session.transition(uid,"terminal")
     assert outbound_session.release_completed(uid)
     assert finish(b,uid,1000,1)["confirmed_micro"]==1
+
+
+def test_d06_budget_exact_integer_aggregate_with_many_rows(tmp_path):
+    b = VoiceBudget(tmp_path / "budget.sqlite")
+    b.initialize()
+    b.configure_period("test", 10000)
+    b.configure_period("other", 10000)
+    with b._transaction() as db:
+        db.executemany("INSERT INTO voice_budget_call VALUES (?,?,?,?,?)",
+                       [(str(i), "test", "v1", 10, 5 if i % 2 else None)
+                        for i in range(1000)])
+        db.execute("INSERT INTO voice_budget_call VALUES ('other','other','v1',10000,NULL)")
+        # 500 settled at 5, 500 retained at 10; 2500 remains exactly.
+        b.reserve_in_transaction(db, "last", "test", "v1", 2500)
+        with pytest.raises(BudgetExceeded):
+            b.reserve_in_transaction(db, "excess", "test", "v1", 1)
+    assert b.summary("test")["available_micro"] == 0
+    assert b.summary("other")["available_micro"] == 0
+
+
+def test_d06_budget_overflow_rejects_without_losing_historical_charge(tmp_path):
+    from core.voice_cost import MAX_MICRORUB
+    b = VoiceBudget(tmp_path / "budget.sqlite")
+    b.initialize()
+    b.configure_period("test", MAX_MICRORUB)
+    # Legitimate individually bounded final charges can collectively exceed
+    # int64 after overruns; the admission gate must fail closed.
+    with b._transaction() as db:
+        db.executemany("INSERT INTO voice_budget_call VALUES (?,?,?,?,?)",
+                       [(str(i), "test", "v1", 1, MAX_MICRORUB) for i in range(1000)])
+        with pytest.raises(BudgetExceeded):
+            b.reserve_in_transaction(db, "overrun", "test", "v1", 0)
+    assert b.summary("test")["settled_micro"] == 1000 * MAX_MICRORUB
+    assert b.summary("test")["unresolved"] == 0
+
+
+def test_d06_budget_scaling_profile(tmp_path):
+    """Measure old vs new query on the real schema; do not gate wall-clock noise."""
+    import time
+    import json
+    from core.latency_metrics import LatencySamples
+    b = VoiceBudget(tmp_path / "profile.sqlite")
+    b.initialize()
+    b.configure_period("test", 10000000000)
+    report = []
+    with b._transaction() as db:
+        for size in (100, 500, 1000):
+            count = db.execute("SELECT count(*) FROM voice_budget_call").fetchone()[0]
+            db.executemany("INSERT INTO voice_budget_call VALUES (?,?,?,?,?)",
+                           [(str(i), "test", "v1", 5000000, None) for i in range(count, size)])
+            old, new, real = (LatencySamples(capacity=100) for _ in range(3))
+            for _ in range(100):
+                t = time.perf_counter_ns()
+                result = sum(row[0] for row in db.execute(
+                    "SELECT coalesce(settled_micro,reserved_micro) FROM voice_budget_call WHERE period=?", ("test",)))
+                old.add((time.perf_counter_ns()-t)/1e6)
+                t = time.perf_counter_ns()
+                total = db.execute("SELECT coalesce(sum(coalesce(settled_micro,reserved_micro)),0) "
+                                   "FROM voice_budget_call WHERE period=?", ("test",)).fetchone()[0]
+                new.add((time.perf_counter_ns()-t)/1e6)
+                assert total == result == size * 5000000
+                db.execute("SAVEPOINT profile_admit")
+                t = time.perf_counter_ns()
+                b.reserve_in_transaction(db, "probe", "test", "v1", 5000000)
+                real.add((time.perf_counter_ns()-t)/1e6)
+                db.execute("ROLLBACK TO profile_admit")
+                db.execute("RELEASE profile_admit")
+            assert db.execute("SELECT count(*) FROM voice_budget_call").fetchone()[0] == size
+            report.append({"rows": size, "old_python_sum": old.summary(),
+                           "sqlite_sum": new.summary(), "actual_reserve": real.summary()})
+    print("D06_BUDGET_PROFILE " + json.dumps(report))
+    import os
+    from pathlib import Path
+    if os.getenv("D06_METRICS_DIR"):
+        root = Path(os.environ["D06_METRICS_DIR"])
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "budget-scaling.json").write_text(json.dumps({"ok": True, "series": report}, indent=2),
+                                                  encoding="utf-8")
