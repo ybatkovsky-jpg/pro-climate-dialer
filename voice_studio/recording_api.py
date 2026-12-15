@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import Field, field_validator, model_validator
 
-from . import auth, recording as rec
+from . import auth, recording as rec, pcm_assets as pcm
 from .api import PREFIX, StrictModel, authenticated, path_id
 from .graph import UUIDText, Key, Revision, normalized_text
 from .audio_formats import MAX_BYTES
@@ -45,7 +45,7 @@ class Assignment(StrictModel):
 
 def recording_router(store):
     r=APIRouter(prefix=PREFIX)
-    files=rec.OriginalStore(store)
+    files=pcm.PCMStore(store)
     slots=asyncio.Semaphore(2)
 
     @r.get("/recording/people")
@@ -168,5 +168,64 @@ def recording_router(store):
             a=rec.asset_view(conn,actor,path_id(asset_id))
             data=files.read(a)
         return Response(data,media_type=a["media_type"],headers={"Content-Disposition":"inline"})
+
+    @r.post("/audio/assets/{asset_id}/process")
+    def process_asset(asset_id: str, request: Request):
+        authenticated(store, request, mutation=True)
+        with store.connection(write=True) as conn:
+            actor=auth.principal(conn, request, mutation=True)["user_id"]
+            return pcm.process(conn, actor, path_id(asset_id), files, request.state.request_id)
+
+    @r.get("/audio/assets/{asset_id}/pcm")
+    def get_pcm(asset_id: str, request: Request):
+        with store.connection() as conn:
+            actor=auth.principal(conn, request)["user_id"]
+            a=rec.asset_view(conn, actor, path_id(asset_id))
+            p=pcm.derivative(conn,a)
+            if p is None:
+                raise HTTPException(404,"not_found")
+            files.original(a)
+            data=files.read_pcm(p)
+        return Response(data,media_type="application/octet-stream",headers={"Content-Disposition":"inline"})
+
+    @r.get("/audio/assets/{asset_id}/processing")
+    def processing(asset_id: str, request: Request):
+        with store.connection() as conn:
+            actor=auth.principal(conn,request)["user_id"]
+            a=rec.asset_view(conn,actor,path_id(asset_id))
+            p=pcm.derivative(conn,a)
+            return {"original":a,"pcm":p,"qc_state":p["qc_state"] if p else "pending"}
+
+    @r.get("/recording/versions/{version_id}/audio")
+    def version_audio(version_id: str, utterance_id: str, request: Request,
+                      limit: int=Query(20,ge=1,le=50),offset: int=Query(0,ge=0,le=100000)):
+        with store.connection() as conn:
+            actor=auth.principal(conn,request)["user_id"]
+            v=rec.approved_version(conn,actor,path_id(version_id))
+            rows=conn.execute("""SELECT r.asset_id FROM recording_originals r
+                JOIN recording_assignments a ON a.org_id=r.org_id AND a.id=r.assignment_id
+                JOIN audio_assets o ON o.org_id=r.org_id AND o.id=r.asset_id
+                WHERE a.org_id=? AND a.version_id=? AND a.utterance_id=?
+                ORDER BY o.created_at DESC,o.id DESC LIMIT ? OFFSET ?""",
+                (v["org_id"],v["id"],utterance_id,limit,offset)).fetchall()
+            items=[]
+            for row in rows:
+                a=rec.asset_view(conn,actor,row["asset_id"])
+                p=pcm.derivative(conn,a)
+                items.append({"original":a,"pcm":p,"qc_state":p["qc_state"] if p else "pending"})
+            return {"items":items}
+
+    @r.get("/recording/versions/{version_id}/manifest")
+    def get_manifest(version_id: str, request: Request):
+        with store.connection() as conn:
+            actor=auth.principal(conn,request)["user_id"]
+            return pcm.manifest(conn,actor,path_id(version_id),files)
+
+    @r.post("/recording/versions/{version_id}/prepare")
+    def prepare(version_id: str, request: Request):
+        authenticated(store,request,mutation=True)
+        with store.connection() as conn:
+            actor=auth.principal(conn,request,mutation=True)["user_id"]
+            return pcm.manifest(conn,actor,path_id(version_id),files)
 
     return r
