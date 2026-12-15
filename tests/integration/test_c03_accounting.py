@@ -172,3 +172,33 @@ def test_d06_budget_scaling_profile(tmp_path):
         root.mkdir(parents=True, exist_ok=True)
         (root / "budget-scaling.json").write_text(json.dumps({"ok": True, "series": report}, indent=2),
                                                   encoding="utf-8")
+
+
+@pytest.mark.parametrize("column,value", [
+    ("reserved_micro", 0.5), ("reserved_micro", "not-an-integer"),
+    ("settled_micro", 0.5), ("settled_micro", "not-an-integer"),
+])
+def test_d06_budget_noninteger_sqlite_history_fails_closed(tmp_path, column, value):
+    b = VoiceBudget(tmp_path / "budget.sqlite")
+    b.initialize()
+    b.configure_period("test", 100)
+    b.reserve("historic", "test", "v1", 10)
+    with b._transaction() as db:
+        db.execute(f"UPDATE voice_budget_call SET {column}=? WHERE session_id='historic'", (value,))
+    with pytest.raises(BudgetExceeded, match="invalid stored budget reservation"):
+        b.reserve("new", "test", "v1", 1)
+    with b._transaction() as db:
+        assert db.execute("SELECT session_id FROM voice_budget_call").fetchall() == [("historic",)]
+        assert db.execute(f"SELECT {column} FROM voice_budget_call").fetchone()[0] == value
+
+
+def test_d06_budget_noninteger_limit_fails_closed(tmp_path):
+    b = VoiceBudget(tmp_path / "budget.sqlite")
+    b.initialize()
+    b.configure_period("test", 100)
+    with b._transaction() as db:
+        db.execute("UPDATE voice_budget_period SET limit_micro='not-an-integer'")
+    with pytest.raises(BudgetExceeded, match="invalid stored budget limit"):
+        b.reserve("new", "test", "v1", 1)
+    with b._transaction() as db:
+        assert db.execute("SELECT COUNT(*) FROM voice_budget_call").fetchone()[0] == 0
