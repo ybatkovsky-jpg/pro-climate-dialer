@@ -45,7 +45,7 @@ test('real browser capture, preview, re-record, private upload, WAV import and d
  try{
   const d=await dictor.newPage();await login(d,'studio-recording-dictor');
   await d.getByRole('button',{name:'Студия записи',exact:true}).click();
-  await d.getByRole('button',{name:'Открыть реплику hello',exact:true}).click();
+  await d.locator('.scenario-list > li').filter({has:d.getByText('F07 Учебная запись · v'+version.version+' / hello',{exact:true})}).getByRole('button',{name:'Открыть реплику hello',exact:true}).click();
   await expect(d.getByText('Запись заблокирована: нет действующего согласия для этого диктора.')).toBeVisible();
   await expect(d.getByRole('button',{name:'Начать запись'})).toHaveCount(0);
   await d.screenshot({path:info.outputPath('01-consent-required.png'),fullPage:true});
@@ -118,7 +118,7 @@ test('real browser capture, preview, re-record, private upload, WAV import and d
   await expect(d.getByRole('button',{name:'Обработать PCM',exact:true})).toHaveCount(0);
   await expect(d.getByRole('button',{name:'Подготовить к публикации',exact:true})).toHaveCount(0);
   await page.getByRole('button',{name:'Обновить очередь',exact:true}).click();
-  await page.getByRole('button',{name:'Открыть реплику hello',exact:true}).click();
+  await page.locator('.scenario-list > li').filter({has:page.getByText('F07 Учебная запись · v'+version.version+' / hello',{exact:true})}).getByRole('button',{name:'Открыть реплику hello',exact:true}).click();
   const webm=page.locator('.plain-list > li').filter({hasText:original.original_sha256});
   const wav=page.locator('.plain-list > li').filter({hasText:asset.original_sha256});
   await webm.getByRole('button',{name:'Обработать PCM',exact:true}).click();
