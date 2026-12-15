@@ -269,9 +269,9 @@ def test_d04_stale_lock_can_be_recovered(deploy_env, tmp_path):
     _seed(state)
     target = tmp_path / "backup.sqlite"
     lock = tmp_path / "backup.sqlite.lock"
-    lock.write_text("stale", encoding="utf-8")
-    if os.name == "posix":
-        os.chmod(lock, 0o600)
+    # A real crashed owner, rather than a malformed marker with no PID.
+    _crash_lock_owner(target)
+    assert lock.exists()
     with pytest.raises(RuntimeError):
         db_backup.backup(str(state), str(target))
     removed = db_backup.unlock(str(target))
@@ -452,14 +452,14 @@ def test_d06_repair_refuses_active_lock(deploy_env, tmp_path):
     before = db_backup.sha256_file(state)
     lock = db_backup._acquire_lock(target)
     try:
-        lock_bytes = lock.read_bytes()
+        lock_bytes = lock.path.read_bytes()
         with pytest.raises(RuntimeError, match="lock"):
             db_backup.repair(target)
-        assert lock.read_bytes() == lock_bytes
+        assert lock.path.read_bytes() == lock_bytes
         assert db_backup.verify(target)["ok"]
         assert db_backup.sha256_file(state) == before
     finally:
-        lock.unlink()
+        lock.release()
 
 
 @pytest.mark.parametrize("operation", [db_backup.verify, db_backup.restore_verify])
@@ -653,3 +653,174 @@ def test_d06_backup_includes_committed_wal_with_pinned_source(deploy_env, tmp_pa
         assert db_backup.verify(target)["ok"]
     finally:
         conn.close()
+
+
+def _crash_lock_owner(target):
+    import subprocess
+    import sys
+    code = "import os,sys; from pathlib import Path; from scripts.db_backup import _acquire_lock; lock=_acquire_lock(Path(sys.argv[1])); os._exit(73)"
+    result = subprocess.run([sys.executable, "-c", code, str(target)],
+                            cwd=Path(__file__).resolve().parents[2],
+                            capture_output=True, timeout=30)
+    assert result.returncode == 73, result.stderr.decode(errors="replace")
+
+
+def _lock_child(code, *args):
+    import subprocess
+    import sys
+    return subprocess.Popen(
+        [sys.executable, "-c", code, *(str(arg) for arg in args)],
+        cwd=Path(__file__).resolve().parents[2],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def _await_file(path, child):
+    import time
+    until = time.monotonic() + 15
+    while not path.exists():
+        assert child.poll() is None, child.communicate()
+        assert time.monotonic() < until, "child did not reach barrier"
+        time.sleep(.02)
+
+
+def test_d06_active_process_lock_cannot_be_unlocked_or_acquired(deploy_env, tmp_path):
+    state, _ = deploy_env
+    target = tmp_path / "backup.sqlite"
+    ready, finish = tmp_path / "owner-ready", tmp_path / "owner-finish"
+    code = """
+import sys,time
+from pathlib import Path
+from scripts.db_backup import _acquire_lock
+target, ready, finish = map(Path, sys.argv[1:])
+lock = _acquire_lock(target)
+ready.touch()
+until = time.monotonic() + 25
+while not finish.exists():
+    assert time.monotonic() < until
+    time.sleep(.02)
+lock.release()
+"""
+    child = _lock_child(code, target, ready, finish)
+    try:
+        _await_file(ready, child)
+        marker = db_backup._lock_path(target)
+        before = marker.read_bytes()
+        with pytest.raises(RuntimeError, match="active process"):
+            db_backup.unlock(target)
+        with pytest.raises(RuntimeError, match="active process"):
+            db_backup.backup(state, target)
+        with pytest.raises(RuntimeError, match="active process"):
+            db_backup.repair(target)
+        assert marker.read_bytes() == before
+        finish.touch()
+        stdout, stderr = child.communicate(timeout=15)
+        assert child.returncode == 0, (stdout, stderr)
+        assert not marker.exists()
+        assert db_backup.backup(state, target)["integrity"] == "ok"
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.communicate(timeout=10)
+
+
+def test_d06_unlock_serializes_two_processes_and_new_owner(deploy_env, tmp_path):
+    state, _ = deploy_env
+    target = tmp_path / "backup.sqlite"
+    _crash_lock_owner(target)
+    gate = tmp_path / "go"
+    code = """
+import json,sys,time
+from pathlib import Path
+from scripts.db_backup import unlock
+target, gate = map(Path, sys.argv[1:])
+until = time.monotonic() + 25
+while not gate.exists():
+    assert time.monotonic() < until
+    time.sleep(.01)
+try:
+    result = unlock(target)
+    print(json.dumps(result))
+except RuntimeError as exc:
+    assert "active process" in str(exc)
+    print(json.dumps({"busy": True}))
+"""
+    children = [_lock_child(code, target, gate) for _ in range(2)]
+    try:
+        gate.touch()
+        results = []
+        for child in children:
+            stdout, stderr = child.communicate(timeout=30)
+            assert child.returncode == 0, stderr
+            results.append(json.loads(stdout))
+        assert sum(item.get("removed") is True for item in results) == 1
+        assert not db_backup._lock_path(target).exists()
+        owner = db_backup._acquire_lock(target)
+        try:
+            before = owner.path.read_bytes()
+            late = _lock_child(code, target, gate)
+            try:
+                stdout, stderr = late.communicate(timeout=15)
+                assert late.returncode == 0, stderr
+                assert json.loads(stdout) == {"busy": True}
+                assert owner.path.read_bytes() == before
+            finally:
+                if late.poll() is None:
+                    late.kill()
+                    late.communicate(timeout=10)
+        finally:
+            owner.release()
+        assert db_backup.backup(state, target)["integrity"] == "ok"
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.communicate(timeout=10)
+
+
+def test_d06_owner_does_not_remove_substituted_marker(deploy_env, tmp_path):
+    state, _ = deploy_env
+    target = tmp_path / "backup.sqlite"
+    owner = db_backup._acquire_lock(target)
+    moved = tmp_path / "original.lock"
+    os.replace(owner.path, moved)
+    owner.path.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(owner.path, 0o600)
+    before = owner.path.read_bytes()
+    with pytest.raises(PermissionError, match="path changed"):
+        owner.release()
+    assert owner.path.read_bytes() == before
+    assert moved.exists()
+    with pytest.raises(RuntimeError, match="active or unknown"):
+        db_backup.unlock(target)
+
+
+def test_d06_unlock_refuses_marker_replaced_during_pid_check(deploy_env, tmp_path, monkeypatch):
+    state, _ = deploy_env
+    target = tmp_path / "backup.sqlite"
+    _crash_lock_owner(target)
+    marker = db_backup._lock_path(target)
+    replacement = tmp_path / "replacement.lock"
+    replacement.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(replacement, 0o600)
+    expected = replacement.read_bytes()
+    real = db_backup._pid_alive
+    attempted = []
+
+    def swap(pid):
+        result = real(pid)
+        assert not result
+        attempted.append(True)
+        os.replace(replacement, marker)
+        return result
+
+    monkeypatch.setattr(db_backup, "_pid_alive", swap)
+    with pytest.raises(PermissionError):
+        db_backup.unlock(target)
+    assert attempted
+    # POSIX can replace an open marker; Windows may reject the rename.
+    if not replacement.exists():
+        assert marker.read_bytes() == expected
+    else:
+        assert replacement.read_bytes() == expected
