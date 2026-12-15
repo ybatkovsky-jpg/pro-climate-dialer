@@ -202,7 +202,12 @@ async def test_d06_measured_endurance(tmp_path, monkeypatch, environment):
             confirmed = db.execute("SELECT session_uuid FROM staging_smoke_outbox WHERE status='confirmed'").fetchall()
             assert {row[0] for row in terminal} == {row[0] for row in ledger} == {row[0] for row in confirmed} == seen
             assert len(terminal) == len(ledger) == len(confirmed) == sessions
-        report.update(ok=True, durable_terminal=len(terminal), durable_crm_confirmed=len(confirmed))
+            receipts = db.execute("SELECT session_uuid,comment_id FROM staging_smoke_outbox").fetchall()
+            assert len({receipt for _, receipt in receipts}) == sessions
+            assert set(stand.comments) == {receipt for _, receipt in receipts}
+            assert all(uid in stand.comments[receipt]["COMMENT"] for uid, receipt in receipts)
+        report.update(ok=True, durable_terminal=len(terminal), durable_crm_confirmed=len(confirmed),
+                      remote_crm_records=len(stand.comments))
     except BaseException as exc:
         report["error_type"] = type(exc).__name__
         raise
