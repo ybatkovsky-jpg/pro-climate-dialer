@@ -157,3 +157,55 @@ test('real graph editor lifecycle: validation, drag, keyboard, CAS conflict and 
   expect(denied.status()).toBe(403);
  }finally{await dictor.close()}
 });
+
+
+test('admin resolves stale snapshot by explicitly loading server graph',async({page,context})=>{
+ await login(page,'studio-admin');
+ const org=await page.getByLabel('Организация',{exact:true}).inputValue();
+ const headers={'X-CSRF-Token':await csrf(page)};
+ const profileResponse=await page.request.post(P+'/voice-profiles',{headers,data:{org_id:org,label:'F04 Проверка обновления'}});
+ expect(profileResponse.status()).toBe(201);
+ const profile=await profileResponse.json();
+ const created=await page.request.post(P+'/scenarios',{headers,data:{org_id:org,name:'F04 Обновление версии'}});
+ expect(created.status()).toBe(201);
+ const {id:sid}=await created.json();
+ const graph={schema_version:1,scenario_id:sid,revision:2,entry:'hello',voice_profile_id:profile.id,
+   limits:{max_turns:12,max_duration_s:180,max_node_visits:3},
+   nodes:[{id:'hello',type:'say',utterance_id:'hello',next:'finish'},
+          {id:'finish',type:'end',outcome:'completed',utterance_id:'bye'},
+          {id:'no',type:'end',outcome:'declined',utterance_id:'bye'},
+          {id:'stop',type:'end',outcome:'do_not_contact_requested',utterance_id:null},
+          {id:'safe',type:'end',outcome:'unsafe',utterance_id:null}],
+   global_routes:{opt_out:'stop',refusal:'no',unsafe:'safe'},
+   utterances:[{id:'hello',text:'Исходная реплика',locale:'ru-RU'},{id:'bye',text:'Спасибо!',locale:'ru-RU'}]};
+ expect((await page.request.patch(P+'/scenarios/'+sid+'/draft',{headers,data:{expected_revision:1,graph}})).status()).toBe(200);
+ await openList(page);await page.getByRole('button',{name:'Открыть F04 Обновление версии'}).click();
+ await validate(page,true);
+ const other=await context.browser()!.newContext({baseURL:'http://localhost:5173'});
+ try {
+  const b=await other.newPage();await login(b,'studio-network');
+  graph.revision=3;graph.utterances[0].text='Актуальная серверная реплика';
+  const remote=await b.request.patch(P+'/scenarios/'+sid+'/draft',{headers:{'X-CSRF-Token':await csrf(b)},data:{expected_revision:2,graph}});
+  expect(remote.status()).toBe(200);
+  const conflict=page.waitForResponse(r=>r.url().endsWith('/versions')&&r.request().method()==='POST');
+  await page.getByRole('button',{name:'Создать версию',exact:true}).click();
+  expect((await conflict).status()).toBe(409);
+  await expect(page.getByRole('heading',{name:'Конфликт редакций'})).toBeFocused();
+  await expect(page.locator('.compare')).toContainText('Актуальная серверная реплика');
+  page.once('dialog',d=>d.dismiss());
+  await page.getByRole('button',{name:'Загрузить серверный граф'}).click();
+  await expect(page.getByRole('heading',{name:'Конфликт редакций'})).toBeVisible();
+  page.once('dialog',d=>d.accept());
+  await page.getByRole('button',{name:'Загрузить серверный граф'}).click();
+  await expect(page.getByText('Загружена серверная редакция.',{exact:true})).toBeVisible();
+  await expect(page.locator('.detail-grid dd')).toHaveText(['3','5','2','Назначен']);
+  await expect(page.locator('.detail-panel .plain-list')).toContainText('Актуальная серверная реплика');
+  await expect(page.getByRole('button',{name:'Сохранить граф'})).toBeDisabled();
+  await expect(page.getByRole('button',{name:'Создать версию'})).toBeDisabled();
+  await validate(page,true);
+  await page.getByRole('button',{name:'Создать версию',exact:true}).click();
+  await expect(page.getByText('Версия 1 · редакция 3',{exact:true})).toBeVisible();
+  await page.getByRole('button',{name:'Утвердить текст',exact:true}).click();
+  await expect(page.getByText('Текст утверждён',{exact:true})).toBeVisible();
+ } finally {await other.close()}
+});
