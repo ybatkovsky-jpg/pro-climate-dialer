@@ -1,4 +1,6 @@
 import {test,expect,type Page} from '@playwright/test';
+// Use the full bundled Chromium for actual MediaRecorder/WebRTC capture.
+test.use({channel:'chromium'});
 const P='/studio/api/v1';
 async function login(page:Page,user:string){
  await page.goto('/');await page.getByLabel('Логин',{exact:true}).fill(user);
@@ -54,8 +56,11 @@ test('real browser capture, preview, re-record, private upload, WAV import and d
   await page.screenshot({path:info.outputPath('02-assignment-consent.png'),fullPage:true});
   await d.getByRole('button',{name:'Обновить очередь',exact:true}).click();
   await expect(d.getByRole('button',{name:'Начать запись',exact:true})).toBeEnabled();
+  // Probe real device availability in the same browser context, without mocks.
+  const device=await d.evaluate(async()=>{try{const s=await navigator.mediaDevices.getUserMedia({audio:true,video:false});const tracks=s.getAudioTracks().length;s.getTracks().forEach(t=>t.stop());return {tracks,supported:MediaRecorder.isTypeSupported('audio/webm;codecs=opus')}}catch(e){return {error:e instanceof Error?e.name:String(e)}}});
+  expect(device).toEqual({tracks:1,supported:true});
   await d.getByRole('button',{name:'Начать запись',exact:true}).click();
-  await expect(d.getByText('Запись · 1 с',{exact:true})).toBeVisible();
+  try{await expect(d.getByText(/^Запись · [1-9]\d* с$/)).toBeVisible()}catch(e){console.error('Capture UI:',await d.locator('.recording-detail').innerText());throw e}
   await d.getByRole('button',{name:'Остановить запись',exact:true}).click();
   const audio=d.getByLabel('Предпрослушивание записи',{exact:true});
   await expect(audio).toBeVisible();
@@ -67,7 +72,7 @@ test('real browser capture, preview, re-record, private upload, WAV import and d
   expect((await (await d.request.get(P+'/audio/assets?assignment_id='+assignment.id)).json()).items).toHaveLength(0);
   await d.screenshot({path:info.outputPath('03-local-preview.png'),fullPage:true});
   await d.getByRole('button',{name:'Перезаписать',exact:true}).click();
-  await expect(d.getByText('Запись · 1 с',{exact:true})).toBeVisible();
+  await expect(d.getByText(/^Запись · [1-9]\d* с$/)).toBeVisible();
   await d.getByRole('button',{name:'Остановить запись',exact:true}).click();
   await expect(audio).toBeVisible();await expect(audio).not.toHaveAttribute('src',first!);
   const saving=d.waitForResponse(r=>r.url().includes('/audio/assets?')&&r.request().method()==='POST');

@@ -11,13 +11,17 @@ type Version={id:string;name:string;version:number;voice_profile_id:string};
 type Utterance={id:string;text:string;text_digest:string};
 const consentNames:Record<string,string>={pending:'Нет подтверждения',active:'Подтверждено',revoked:'Отозвано',expired:'Истекло'};
 const size=(n:number)=>(n/1024).toFixed(1)+' КиБ';
-function audioError(e:unknown){
- if(e instanceof DOMException){
+function audioError(e:unknown,stage:string){
+ if(e instanceof Error||e instanceof DOMException){
   if(e.name==='NotAllowedError'||e.name==='SecurityError')return 'Доступ к микрофону запрещён. Разрешите его в настройках браузера.';
   if(e.name==='NotFoundError'||e.name==='DevicesNotFoundError')return 'Микрофон не найден.';
   if(e.name==='NotReadableError'||e.name==='AbortError')return 'Микрофон недоступен или занят.';
+  if(e.name==='NotSupportedError')return 'Устройство или кодек WebM/Opus не поддерживается.';
+  if(e.name==='OverconstrainedError')return 'Микрофон не поддерживает необходимые параметры.';
  }
- return 'Не удалось начать запись. Проверьте устройство и поддержку формата.';
+ const name=e instanceof Error||e instanceof DOMException?e.name:'unknown';
+ const safe=/^[A-Za-z]{1,40}$/.test(name)?name:'unknown';
+ return 'Не удалось начать запись. Проверьте устройство и поддержку формата. ('+stage+': '+safe+')';
 }
 async function rawUpload(aid:string,key:string,blob:Blob,signal:AbortSignal){
  const csrf=document.cookie.split(';').map(x=>x.trim()).find(x=>x.startsWith('__Host-studio-csrf='))?.split('=')[1]??'';
@@ -67,18 +71,18 @@ export function Recording({org,me,onExpired,onDirty}:{org:Organization;me:Me;onE
  async function record(){
   if(!a?.can_record||busy||phase!=='idle')return;
   if(!navigator.mediaDevices?.getUserMedia||typeof MediaRecorder==='undefined'||!MediaRecorder.isTypeSupported('audio/webm;codecs=opus')){setMediaError('Браузер не поддерживает запись WebM/Opus. Импортируйте WAV PCM16 или WebM/Opus.');return}
-  resetCapture();const token=++operation.current;setPhase('requesting');
+  resetCapture();const token=++operation.current;setPhase('requesting');let stage='capture';
   try{
    const mic=await navigator.mediaDevices.getUserMedia({audio:true,video:false});
    if(!alive.current||operation.current!==token){mic.getTracks().forEach(t=>t.stop());return}
-   stream.current=mic;const mr=new MediaRecorder(mic,{mimeType:'audio/webm;codecs=opus'});recorder.current=mr;
+   stream.current=mic;stage='encoder';const mr=new MediaRecorder(mic,{mimeType:'audio/webm;codecs=opus'});recorder.current=mr;
    const chunks:Blob[]=[];let total=0,invalid=false;
    mr.ondataavailable=e=>{if(!alive.current||operation.current!==token)return;if(e.data.size){total+=e.data.size;if(total>MAX_BYTES){invalid=true;setMediaError('Превышен размер 20 МиБ. Запишите реплику заново.');if(mr.state!=='inactive')mr.stop()}else chunks.push(e.data)}};
    mr.onerror=()=>{invalid=true;if(alive.current&&operation.current===token){setMediaError('Ошибка записи. Повторите попытку.');if(mr.state!=='inactive')mr.stop();else{stopTracks();setPhase('idle')}}};
    mr.onstop=()=>{stopTracks();recorder.current=null;if(!alive.current||operation.current!==token)return;setPhase('idle');if(!invalid&&total>0&&total<=MAX_BYTES){setCandidate(new Blob(chunks,{type:'audio/webm'}));key.current=crypto.randomUUID()}else if(!invalid)setMediaError('Запись пуста. Повторите попытку.')};
-   mr.start(250);started.current=performance.now();setPhase('recording');
+   stage='start';mr.start(250);started.current=performance.now();setPhase('recording');
    timer.current=window.setInterval(()=>{const ms=performance.now()-started.current;setElapsed(Math.min(MAX_MS,ms));if(ms>=MAX_MS-1000&&mr.state==='recording'){setPhase('stopping');mr.stop()}},100);
-  }catch(e){if(alive.current&&operation.current===token){stopTracks();setPhase('idle');setMediaError(audioError(e))}}
+  }catch(e){if(alive.current&&operation.current===token){stopTracks();setPhase('idle');setMediaError(audioError(e,stage))}}
  }
  function stop(){if(recorder.current?.state==='recording'){setPhase('stopping');recorder.current.stop()}}
  function importFile(file:File|null){if(!file)return;setMediaError('');if(file.size<1||file.size>MAX_BYTES){setMediaError('Файл пуст или превышает 20 МиБ.');return}if(!/\.(wav|webm)$/i.test(file.name)){setMediaError('Поддерживаются только файлы WAV PCM16 и WebM/Opus.');return}setCandidate(new Blob([file],{type:/\.wav$/i.test(file.name)?'audio/wav':'audio/webm'}));key.current=crypto.randomUUID()}
