@@ -209,3 +209,73 @@ async def test_d06_single_terminal_event(tmp_path, monkeypatch, environment, ter
     assert peer.peer_task.done()
     assert not peer.handlers and not peer.writers
     assert stand._esl is None
+
+
+@pytest.mark.asyncio
+async def test_d06_missing_all_terminal_events_blocks_redial(tmp_path, monkeypatch, environment):
+    """Lost terminal notifications must not turn a kill ACK into proof of hangup."""
+    import asyncio
+    from core import smoke_crm, voice_accounting
+    from core.provider_state_store import ProviderStateStore
+    from core.voice_budget import VoiceBudget
+    from scripts import staging_smoke
+
+    stand = D01Stand(tmp_path, monkeypatch)
+    await stand.start()
+    baseline = set(asyncio.all_tasks())
+    try:
+        await stand.begin()
+        peer = stand.peer
+        original = peer.event
+        dropped = []
+
+        async def event(name, extra):
+            if name in ("CHANNEL_HANGUP", "CHANNEL_DESTROY"):
+                dropped.append(name)
+                return
+            await original(name, extra)
+
+        monkeypatch.setattr(peer, "event", event)
+        with pytest.raises(staging_smoke.SmokeFailure) as error:
+            await asyncio.wait_for(staging_smoke.run(stand.args), 15)
+        assert error.value.result["termination_cause"] == "unconfirmed"
+        assert error.value.result["bitrix24_status"] == "unconfirmed"
+        assert dropped
+        assert peer.peer_task is not None
+        await asyncio.wait_for(peer.peer_task, 5)
+        assert sum(c.startswith("originate ") for c in peer.commands) == 1
+        assert not stand.crm_calls and not stand.comments
+        uid = peer.uuid
+        store = ProviderStateStore(stand.args.state)
+        with store.transaction() as st:
+            assert st.active is not None and st.active[0] == uid
+        with store._db() as db:
+            assert db.execute("SELECT session_id FROM voice_budget_call").fetchall() == [(uid,)]
+            assert db.execute("SELECT session_id FROM staging_budget_terminal").fetchall() == []
+        with VoiceBudget(stand.args.state)._transaction() as db:
+            assert voice_accounting.status(db, uid)["terminal"] == 0
+        assert VoiceBudget(stand.args.state).summary("test")["reserved_micro"] == 5000000
+        assert smoke_crm.state(store, uid) is None
+        commands = list(peer.commands)
+        # Reopening the same database via a fresh invocation must fail before
+        # any new external command, irrespective of the transport cleanup.
+        with pytest.raises(staging_smoke.SmokeFailure) as retry:
+            await asyncio.wait_for(staging_smoke.run(stand.args), 5)
+        assert isinstance(retry.value.__cause__, RuntimeError)
+        assert "unreconciled session" in str(retry.value.__cause__)
+        assert peer.commands == commands
+        assert not stand.crm_calls
+        with store.transaction() as st:
+            assert st.active is not None and st.active[0] == uid
+    finally:
+        await stand.close_session()
+        await stand.stop()
+    assert peer.peer_task.done()
+    assert not peer.handlers and not peer.writers
+    assert stand._esl is None
+    # Cleanup may need a loop iteration for transport callbacks; never cancel
+    # leaked application tasks from this assertion.
+    deadline = asyncio.get_running_loop().time() + 2
+    while set(asyncio.all_tasks()) - baseline and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(.01)
+    assert not (set(asyncio.all_tasks()) - baseline)
