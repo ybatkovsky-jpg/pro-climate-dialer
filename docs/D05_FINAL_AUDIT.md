@@ -354,3 +354,32 @@ CRM-эмулятор 70962 bytes, correlation/TTFA 19484 bytes, in-memory
 после штатного teardown и тест parity stream/memory; его CI 49500050012
 на момент записи ещё не завершён. Оставшиеся длинные задания
 49499470278 ещё выполняются; этапы 4 и 6 не приняты.
+
+
+### D06-R4 — атрибуция handles и предварительный инвентарь этапа 6
+
+CI 49500050012, SHA 714f02a, все четыре коротких job success
+(long job намеренно не запущен), гейты 598/438/160. Windows short
+job 152387911012: 10/10, handles 233→243→237 после shutdown executor;
+threads 1→3→1; Thread 5→7→5, Event 37→39→37, Semaphore
+42→50→48, File 27→25→25; остальные типы стабильны.
+Фактически подтверждено освобождение 6 handles пула; остаток
+net +4 нельзя объявить ни доказанной утечкой, ни отсутствием утечки.
+Проверенные call-owned объекты bridge/esl/http после GC равны нулю.
+1000-call calibration на eec6534 содержит типовые индексы и тренды,
+но не более поздний shutdown probe. Полное сравнение ещё открыто.
+
+Предварительный GitHub compare 5b39aa1..9946f87 (59 коммитов впереди,
+0 позади, 23 файла), не финальный release diff:
+| Группа | Изменённые файлы |
+| --- | --- |
+| CI и инструменты | .github/workflows/voice-stability.yml, scripts/d05_audit.py, scripts/d06_load.py, scripts/db_backup.py |
+| Производственный код | core/deploy_checks.py, core/provider_state_store.py, core/rollback_guard.py, core/voice_budget.py, middleware/outbound_session.py, middleware/queue.py |
+| Тесты | tests/integration/d01_harness.py, test_c03_accounting.py, test_d01_smoke.py, test_d03_full_path.py, test_d03_load.py, test_d04_deploy.py, test_d05_audit.py, test_d06_endurance.py |
+| Документы | docs/D03_LOAD.md, docs/D04_DEPLOY.md, docs/D05_FINAL_AUDIT.md, docs/E_OPERATOR_RUNBOOK.md, docs/OFFLINE_EXECUTION_PLAN.md |
+
+Этап 5: подготовлен E_OPERATOR_RUNBOOK.md, но операторские E01–E03
+не выполнены. Этап 6: предварительный инвентарь и доказательства
+этапов 1–3/функционального endurance зафиксированы; окончательные
+профильные выводы, оценка готовности и приёмка не объявляются до
+завершения calibration. Не поднимать media gate или лимит 1.
