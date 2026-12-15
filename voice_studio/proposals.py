@@ -5,14 +5,14 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import HTTPException
-from pydantic import Field, ValidationError, field_validator, model_validator
+from pydantic import Field, TypeAdapter, ValidationError, field_validator, model_validator
 
 from . import auth, experience, repositories as repo
 from .api import StrictModel
 from .campaigns import READERS, LEADERS, audit, clean
-from .graph import (Graph, Key, UUIDText, Digest, Revision, canonical_json,
+from .graph import (Graph, Node, Route, Capture, Utterance, Ask, Key, UUIDText, Digest, Revision, canonical_json,
                     canonical_graph, graph_digest, hash_json, utterance_digest, validate_graph)
-from .runtime_router import Session, validate_pin
+from .runtime_router import Session, validate_pin, Intent, CRITICAL
 
 MAX_PROPOSALS = 1000
 
@@ -30,6 +30,13 @@ class Operation(StrictModel):
             raise ValueError("parent node required for route/capture")
         if (self.action=="remove") != (self.value is None):
             raise ValueError("value required for add/change only")
+        if self.value is not None:
+            model={"node":Node,"route":Route,"capture":Capture,"text":Utterance}[self.entity]
+            value=TypeAdapter(model).validate_python(self.value,strict=True).model_dump(mode="json")
+            id_key={"node":"id","text":"id","route":"intent","capture":"field"}[self.entity]
+            if value[id_key]!=self.key:
+                raise ValueError("operation key mismatch")
+            self.value=value
         return self
 
 
@@ -153,6 +160,8 @@ def apply_diff(graph,operations):
     except ValidationError:
         invalid()
     if validate_graph(candidate):
+        invalid()
+    if any(isinstance(n,Ask) and any(r.intent not in {i.value for i in Intent if i not in CRITICAL and i!=Intent.UNKNOWN} for r in n.routes) for n in candidate.nodes):
         invalid()
     if canonical_graph(candidate)==canonical_graph(graph.model_copy(update={"revision":candidate.revision})):
         invalid()
@@ -314,4 +323,51 @@ def submit(conn,actor,pid,revision,digest,rid):
     conn.execute("""UPDATE improvement_proposals SET status='submitted',submitted_by=?,submitted_at=?
                     WHERE org_id=? AND id=?""",(actor,int(time.time()),row["org_id"],pid))
     audit(conn,rid,actor,row["org_id"],"proposal_submit",pid)
+    return get(conn,actor,pid)
+
+
+def decide(conn,actor,pid,expected_digest,rid,*,approve,reason=None):
+    row=scoped(conn,actor,pid)
+    org=row["org_id"]
+    auth.membership(conn,actor,org,roles=LEADERS)
+    payload=view(row)
+    if row["digest"]!=expected_digest:
+        raise HTTPException(409,"digest_conflict")
+    target="approved" if approve else "rejected"
+    if row["status"]==target:
+        if not approve and row["decision_reason"]!=reason:
+            raise HTTPException(409,"invalid_state")
+        if approve:
+            result=repo.scoped_version(conn,actor,row["result_version_id"],LEADERS)
+            if result["org_id"]!=org or result["scenario_id"]!=payload["scenario_id"] or result["graph_digest"]!=payload["candidate_graph_digest"]:
+                raise RuntimeError("proposal result integrity failed")
+            repo.verify_version(conn,result)
+        return payload
+    if row["status"]!="submitted":
+        raise HTTPException(409,"invalid_state")
+    result_id=None
+    if approve:
+        body=Proposal.model_validate(payload["input"])
+        v,g,pub=base(conn,actor,org,body.base_version_id)
+        if (v["graph_digest"]!=body.base_graph_digest or v["text_digest"]!=payload["base_text_digest"]
+                or (pub["manifest_digest"] if pub else None)!=body.base_manifest_digest):
+            raise HTTPException(409,"digest_conflict")
+        scenario=repo.scoped_scenario(conn,actor,v["scenario_id"],LEADERS)
+        current=repo.get_draft(conn,scenario)
+        if current.revision!=payload["base_revision"]:
+            raise HTTPException(409,"revision_conflict")
+        if graph_digest(current)!=body.base_graph_digest:
+            raise HTTPException(409,"digest_conflict")
+        candidate=apply_diff(g,body.diff)
+        if graph_digest(candidate)!=payload["candidate_graph_digest"]:
+            raise RuntimeError("proposal candidate integrity failed")
+        saved=repo.update_draft(conn,actor,v["scenario_id"],current.revision,candidate,rid)
+        result=repo.snapshot_version(conn,actor,v["scenario_id"],candidate.revision,saved["graph_digest"],rid)
+        if result["state"]!="draft" or result["graph_digest"]!=payload["candidate_graph_digest"] or result["id"]==v["id"]:
+            raise RuntimeError("proposal must create a new unapproved version")
+        result_id=result["id"]
+    conn.execute("""UPDATE improvement_proposals SET status=?,decided_by=?,decided_at=?,
+        decision_reason=?,result_version_id=? WHERE org_id=? AND id=?""",
+        (target,actor,int(time.time()),reason,result_id,org,pid))
+    audit(conn,rid,actor,org,"proposal_approve" if approve else "proposal_reject",pid)
     return get(conn,actor,pid)

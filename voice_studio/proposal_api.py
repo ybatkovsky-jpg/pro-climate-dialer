@@ -1,6 +1,8 @@
 """F14 proposal draft/review API, no telephony."""
 from typing import Literal
 from fastapi import APIRouter, Query, Request
+from pydantic import Field, field_validator
+from .campaigns import clean
 from . import auth, proposals as p
 from .api import PREFIX, StrictModel, authenticated, path_id
 from .graph import UUIDText, Revision, Digest
@@ -16,6 +18,17 @@ class Edit(StrictModel):
 class Submit(StrictModel):
     expected_revision: Revision
     expected_digest: Digest
+
+class Approve(StrictModel):
+    expected_digest: Digest
+
+class Reject(Approve):
+    reason: str = Field(min_length=1,max_length=1000)
+
+    @field_validator("reason")
+    @classmethod
+    def normalize(cls,value):
+        return clean(value)
 
 def proposal_router(store):
     r=APIRouter(prefix=PREFIX)
@@ -55,4 +68,17 @@ def proposal_router(store):
         authenticated(store,request,mutation=True)
         with store.connection(write=True) as conn:
             return p.submit(conn,actor(conn,request,True),path_id(pid),body.expected_revision,body.expected_digest,request.state.request_id)
+    @r.post("/proposals/{pid}/approve")
+    def approve(pid:str,body:Approve,request:Request):
+        authenticated(store,request,mutation=True)
+        with store.connection(write=True) as conn:
+            return p.decide(conn,actor(conn,request,True),path_id(pid),body.expected_digest,
+                            request.state.request_id,approve=True)
+
+    @r.post("/proposals/{pid}/reject")
+    def reject(pid:str,body:Reject,request:Request):
+        authenticated(store,request,mutation=True)
+        with store.connection(write=True) as conn:
+            return p.decide(conn,actor(conn,request,True),path_id(pid),body.expected_digest,
+                            request.state.request_id,approve=False,reason=body.reason)
     return r
