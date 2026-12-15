@@ -436,7 +436,50 @@ EXPERIENCE_SCHEMA = (
     """CREATE TRIGGER offline_experience_delete BEFORE DELETE ON offline_experience_events
        BEGIN SELECT RAISE(ABORT,'immutable offline experience event'); END""",
 )
-MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA, GENERATION_SCHEMA, KNOWLEDGE_SCHEMA, RECORDING_SCHEMA, PCM_SCHEMA, PUBLICATION_SCHEMA, CAMPAIGN_SCHEMA, EXPERIMENT_SCHEMA, EXPERIENCE_SCHEMA)
+PROPOSAL_SCHEMA = (
+    """CREATE TABLE improvement_proposals (
+       org_id TEXT NOT NULL, id TEXT NOT NULL UNIQUE, base_version_id TEXT NOT NULL,
+       revision INTEGER NOT NULL CHECK(revision>=1), status TEXT NOT NULL
+       CHECK(status IN ('draft','submitted','approved','rejected')),
+       payload_json TEXT NOT NULL, digest TEXT NOT NULL CHECK(length(digest)=64),
+       created_by TEXT NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL,
+       submitted_by TEXT REFERENCES users(id), submitted_at INTEGER,
+       decided_by TEXT REFERENCES users(id), decided_at INTEGER, decision_reason TEXT,
+       result_version_id TEXT, PRIMARY KEY(org_id,id), UNIQUE(org_id,result_version_id),
+       FOREIGN KEY(org_id,base_version_id) REFERENCES scenario_versions(org_id,id),
+       FOREIGN KEY(org_id,result_version_id) REFERENCES scenario_versions(org_id,id),
+       CHECK((status='draft' AND submitted_by IS NULL AND submitted_at IS NULL)
+          OR (status!='draft' AND submitted_by IS NOT NULL AND submitted_at IS NOT NULL)),
+       CHECK((status IN ('draft','submitted') AND decided_by IS NULL AND decided_at IS NULL
+          AND decision_reason IS NULL AND result_version_id IS NULL)
+          OR (status='approved' AND decided_by IS NOT NULL AND decided_at IS NOT NULL
+          AND decision_reason IS NULL AND result_version_id IS NOT NULL)
+          OR (status='rejected' AND decided_by IS NOT NULL AND decided_at IS NOT NULL
+          AND length(trim(decision_reason))>0 AND result_version_id IS NULL)))""",
+    "CREATE INDEX improvement_proposal_scope ON improvement_proposals(org_id,status,created_at,id)",
+    """CREATE TRIGGER improvement_proposal_identity BEFORE UPDATE OF org_id,id,base_version_id,created_by,created_at
+       ON improvement_proposals BEGIN SELECT RAISE(ABORT,'immutable proposal identity'); END""",
+    """CREATE TRIGGER improvement_proposal_content BEFORE UPDATE OF payload_json,digest,revision
+       ON improvement_proposals WHEN OLD.status!='draft'
+       BEGIN SELECT RAISE(ABORT,'immutable submitted proposal'); END""",
+    """CREATE TRIGGER improvement_proposal_transition BEFORE UPDATE ON improvement_proposals
+       WHEN NOT ((OLD.status='draft' AND NEW.status='draft' AND NEW.revision=OLD.revision+1)
+              OR (OLD.status='draft' AND NEW.status='submitted' AND NEW.revision=OLD.revision)
+              OR (OLD.status='submitted' AND NEW.status IN ('approved','rejected')
+                  AND NEW.revision=OLD.revision AND NEW.submitted_by=OLD.submitted_by
+                  AND NEW.submitted_at=OLD.submitted_at))
+       BEGIN SELECT RAISE(ABORT,'invalid proposal transition'); END""",
+    """CREATE TRIGGER improvement_proposal_delete BEFORE DELETE ON improvement_proposals
+       BEGIN SELECT RAISE(ABORT,'immutable proposal history'); END""",
+    """CREATE TRIGGER improvement_proposal_result BEFORE UPDATE OF result_version_id ON improvement_proposals
+       WHEN NEW.result_version_id IS NOT NULL AND NOT EXISTS (
+         SELECT 1 FROM scenario_versions n JOIN scenario_versions b ON b.org_id=n.org_id
+         WHERE n.org_id=NEW.org_id AND n.id=NEW.result_version_id AND b.id=NEW.base_version_id
+         AND n.scenario_id=b.scenario_id AND n.draft_revision>b.draft_revision AND n.state='draft'
+         AND NOT EXISTS(SELECT 1 FROM offline_publications p WHERE p.org_id=n.org_id AND p.version_id=n.id))
+       BEGIN SELECT RAISE(ABORT,'invalid proposal result'); END""",
+)
+MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA, GENERATION_SCHEMA, KNOWLEDGE_SCHEMA, RECORDING_SCHEMA, PCM_SCHEMA, PUBLICATION_SCHEMA, CAMPAIGN_SCHEMA, EXPERIMENT_SCHEMA, EXPERIENCE_SCHEMA, PROPOSAL_SCHEMA)
 LEDGER = """CREATE TABLE studio_migrations (version INTEGER PRIMARY KEY,
     checksum TEXT NOT NULL, applied_at TEXT NOT NULL)"""
 SIDECARS = ("", "-wal", "-shm", "-journal")
