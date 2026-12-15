@@ -218,6 +218,15 @@ def observe(conn,actor,eid,body,rid,*,now=None):
         raise HTTPException(404,"not_found")
     if not a["assigned_at"]<=body.observed_at<=now:
         raise HTTPException(422,"invalid_request")
+    # A critical/manual stop freezes ordinary outcome intake. Fixed-horizon
+    # enrollment limits still permit follow-up of already assigned contacts.
+    halt=stopped(conn,row)
+    if halt and halt["reason"] in ("critical_violation","manual") and body.critical=="none":
+        raise HTTPException(409,"invalid_state")
+    if conn.execute("SELECT 1 FROM offline_experiment_observations WHERE org_id=? AND experiment_id=? AND critical!='none'",
+                    (org,eid)).fetchone() and body.critical=="none":
+        raise HTTPException(409,"invalid_state")
+
     if conn.execute("SELECT 1 FROM offline_experiment_observations WHERE org_id=? AND experiment_id=? AND identity=?",
                     (org,eid,body.identity)).fetchone():
         raise HTTPException(409,"idempotency_conflict")
