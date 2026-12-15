@@ -880,6 +880,10 @@ async def main():
 asyncio.run(main())
 """
     try:
+        # Apply the same offline-only host adapters in the parent and child.
+        # Otherwise Windows rejects recording permissions before reaching
+        # the durable reservation guard, which is the behavior under test.
+        await stand.start()
         await stand.begin()
         peer = stand.peer
 
