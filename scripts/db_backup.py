@@ -201,7 +201,10 @@ def _guard(out_path):
                 raise RuntimeError("unsupported backup lock platform")
         except OSError as exc:
             raise RuntimeError("backup lock is held by an active process") from exc
-        identity = _identity(os.fstat(fd))
+        info = os.fstat(fd)
+        if info.st_size != 0:
+            raise PermissionError("backup guard must be an empty lock file")
+        identity = _identity(info)
         _assert_identity(path, identity)
         yield path, identity
     finally:
@@ -268,20 +271,22 @@ def _acquire_lock(out_path):
     context = _guard(out_path)
     guard = context.__enter__()
     try:
-        try:
-            fd = private_fd(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
+        if os.path.lexists(lock):
             raise RuntimeError(
                 f"backup lock already held (concurrent backup or stale lock): {lock}. "
                 f"Run python -m scripts.db_backup unlock --out {out_path} "
-                "after confirming the process stopped") from None
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            identity = _identity(os.fstat(handle.fileno()))
-            json.dump({"pid": os.getpid(),
-                       "created_at": datetime.now(timezone.utc).isoformat()}, handle)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
+                "after confirming the process stopped")
+        # The permanent guard serializes all cooperating creators. Publish
+        # complete JSON atomically so a crash during serialization cannot
+        # leave an undecodable owner marker that blocks unlock forever.
+        write_json(lock, {"pid": os.getpid(),
+                          "created_at": datetime.now(timezone.utc).isoformat()}, replace=True)
+        _sync_directory(lock.parent)
+        fd = private_fd(lock, os.O_RDONLY)
+        try:
+            identity = _identity(os.fstat(fd))
+        finally:
+            os.close(fd)
         return _HeldLock(lock, identity, context, guard)
     except BaseException:
         context.__exit__(None, None, None)
@@ -409,6 +414,14 @@ def _digest_matches(path, digest):
     return sha256_file(path) == digest
 
 
+def _repair_stage_paths(out_path, temps):
+    """Stable scratch names owned by this exact publication journal."""
+    names = [name.removeprefix(prefix).removesuffix(".tmp")
+             for name, prefix in zip(temps, (".d04-backup-", ".d04-manifest-"))]
+    return tuple(out_path.parent / (".d04-repair-" + role + "-" + token + ".tmp")
+                 for role, token in zip(("db", "manifest"), names))
+
+
 def _journal(out_path):
     value = read_json(_journal_path(out_path))
     if not isinstance(value, dict) or set(value) != {"version", "target", "source", "new", "old", "temps"}:
@@ -435,6 +448,14 @@ def _journal(out_path):
         if any(_same_target(candidate, item) or _canonical(candidate) == _canonical(item)
                for item in (source, *(Path(str(source) + suffix) for suffix in SIDECARS))):
             raise ValueError("publication temp overlaps source")
+    protected = (source, *(Path(str(source) + suffix) for suffix in SIDECARS),
+                 out_path, manifest_path(out_path), _lock_path(out_path),
+                 _guard_path(out_path), _journal_path(out_path), *_previous_paths(out_path),
+                 *(out_path.parent / name for name in temps))
+    for candidate in _repair_stage_paths(out_path, temps):
+        if any(_same_target(candidate, item) or _canonical(candidate) == _canonical(item)
+               for item in protected):
+            raise ValueError("repair scratch overlaps protected artifact")
     return value
 
 
@@ -549,11 +570,22 @@ def _recover_locked(out_path, *, prefer_previous=False, lock=None):
     expected = journal["old" if chosen is old else "new"]
     staged = []
     identities = []
+    stage_paths = _repair_stage_paths(out_path, journal["temps"])
+    # Scratch is never a recovery candidate. A killed repair may leave a
+    # partial copy, but its exact journal-owned names are recoverable.
+    for temp in stage_paths:
+        if os.path.lexists(temp):
+            _require_private(temp)
     try:
+        if lock is not None:
+            lock.assert_owned()
+        for temp in stage_paths:
+            temp.unlink(missing_ok=True)
         # Stage BOTH candidates before touching either target. Validate the
         # exact bytes copied against the pre-publication journal.
-        for source, digest in zip(chosen, expected):
-            temp = _create_private_temp(out_path.parent, ".d04-repair-")
+        for source, digest, temp in zip(chosen, expected, stage_paths):
+            fd = private_fd(temp, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            os.close(fd)
             staged.append(temp)
             identities.append(_copy_verified(source, temp, digest))
         _verify_candidate(*staged, out_path)
@@ -665,7 +697,7 @@ def backup(state_path, out_path, *, now=None, overwrite=False):
             "version": 1, "target": str(out_path), "source": str(state_path),
             "old": old, "new": [record["sha256"], sha256_file(manifest_temp)],
             "temps": [temp_db.name, manifest_temp.name],
-        })
+        }, replace=True)
         journal_written = True
         _sync_directory(out_path.parent)
         try:
@@ -693,7 +725,7 @@ def backup(state_path, out_path, *, now=None, overwrite=False):
         _sync_directory(out_path.parent)
         return record
     finally:
-        if not journal_written:
+        if not journal_written and not _pending(out_path):
             for temp in (temp_db, manifest_temp):
                 if temp is not None:
                     temp.unlink(missing_ok=True)
