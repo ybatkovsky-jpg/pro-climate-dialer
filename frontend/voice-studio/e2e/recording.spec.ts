@@ -1,0 +1,102 @@
+import {test,expect,type Page} from '@playwright/test';
+const P='/studio/api/v1';
+async function login(page:Page,user:string){
+ await page.goto('/');await page.getByLabel('Логин',{exact:true}).fill(user);
+ await page.getByLabel('Пароль',{exact:true}).fill('synthetic-f03-password');
+ await page.getByRole('button',{name:'Войти',exact:true}).click();
+ await expect(page.getByRole('heading',{name:'Рабочий стол',exact:true})).toBeVisible();
+ await page.getByLabel('Организация',{exact:true}).selectOption({label:'Учебная компания'});
+}
+async function csrf(page:Page){return await page.evaluate(()=>document.cookie.split(';').map(x=>x.trim()).find(x=>x.startsWith('__Host-studio-csrf='))!.split('=')[1])}
+function wave():Buffer{
+ const data=Buffer.alloc(44+8000);data.write('RIFF',0);data.writeUInt32LE(data.length-8,4);data.write('WAVEfmt ',8);
+ data.writeUInt32LE(16,16);data.writeUInt16LE(1,20);data.writeUInt16LE(1,22);data.writeUInt32LE(8000,24);
+ data.writeUInt32LE(16000,28);data.writeUInt16LE(2,32);data.writeUInt16LE(16,34);data.write('data',36);data.writeUInt32LE(8000,40);
+ for(let i=0;i<4000;i++)data.writeInt16LE(Math.round(1000*Math.sin(i*Math.PI/10)),44+i*2);return data;
+}
+async function post(page:Page,path:string,body:unknown,status=201){
+ const response=await page.request.post(P+path,{headers:{'X-CSRF-Token':await csrf(page)},data:body});expect(response.status(),await response.text()).toBe(status);return await response.json();
+}
+test('real browser capture, preview, re-record, private upload, WAV import and denied permission',async({page,context},info)=>{
+ await page.setViewportSize({width:1440,height:1000});
+ await login(page,'studio-recording-owner');
+ const org=await page.getByLabel('Организация',{exact:true}).inputValue();
+ const profile=await post(page,'/voice-profiles',{org_id:org,label:'F07 Учебный профиль'});
+ const draft=await post(page,'/scenarios',{org_id:org,name:'F07 Учебная запись'});
+ const job=await post(page,'/generation/jobs',{scenario_id:draft.id,voice_profile_id:profile.id,
+   expected_revision:1,idempotency_key:await page.evaluate(()=>crypto.randomUUID()),brief:{goal:'Учебный тест',product:'Учебный продукт',tone:'business'}});
+ const saved=await post(page,'/generation/jobs/'+job.id+'/apply',{expected_revision:1,expected_digest:job.base_digest,alternative_id:job.proposal.alternatives[0].id},200);
+ const version=await post(page,'/scenarios/'+draft.id+'/versions',{expected_revision:2,expected_digest:saved.graph_digest});
+ await post(page,'/versions/'+version.id+'/approve',{expected_digest:version.graph_digest},200);
+ await page.getByRole('button',{name:'Студия записи',exact:true}).click();
+ await page.getByLabel('Утверждённая версия',{exact:true}).selectOption(version.id);
+ await page.getByLabel('Диктор',{exact:true}).selectOption({label:'studio-recording-dictor'});
+ await page.getByLabel('Назначаемая реплика',{exact:true}).selectOption('hello');
+ await page.getByRole('button',{name:'Назначить реплику',exact:true}).click();
+ await expect(page.getByText('Реплика назначена.',{exact:true})).toBeVisible();
+ const queue=await (await page.request.get(P+'/recording/assignments?org_id='+org)).json();
+ const assignment=queue.items.find((a:{version_id:string})=>a.version_id===version.id);
+ expect(assignment.consent.status).toBe('pending');
+ const dictor=await context.browser()!.newContext({baseURL:'http://localhost:5173',viewport:{width:1440,height:1000},permissions:['microphone']});
+ try{
+  const d=await dictor.newPage();await login(d,'studio-recording-dictor');
+  await d.getByRole('button',{name:'Студия записи',exact:true}).click();
+  await d.getByRole('button',{name:'Открыть реплику hello',exact:true}).click();
+  await expect(d.getByText('Запись заблокирована: нет действующего согласия для этого диктора.')).toBeVisible();
+  await expect(d.getByRole('button',{name:'Начать запись'})).toHaveCount(0);
+  await d.screenshot({path:info.outputPath('01-consent-required.png'),fullPage:true});
+  await page.getByLabel('Реквизиты документа согласия',{exact:true}).fill('Синтетический документ F07, не реальное согласие');
+  await page.getByLabel('Дата согласия',{exact:true}).fill('2024-01-01');
+  await page.getByLabel('Действует до',{exact:true}).fill('2099-12-31');
+  await page.getByRole('checkbox',{name:'Я проверил документ',exact:false}).check();
+  await page.getByRole('button',{name:'Подтвердить согласие',exact:true}).click();
+  await expect(page.getByText('Согласие подтверждено.',{exact:true})).toBeVisible();
+  await page.screenshot({path:info.outputPath('02-assignment-consent.png'),fullPage:true});
+  await d.getByRole('button',{name:'Обновить очередь',exact:true}).click();
+  await expect(d.getByRole('button',{name:'Начать запись',exact:true})).toBeEnabled();
+  await d.getByRole('button',{name:'Начать запись',exact:true}).click();
+  await expect(d.getByText('Запись · 1 с',{exact:true})).toBeVisible();
+  await d.getByRole('button',{name:'Остановить запись',exact:true}).click();
+  const audio=d.getByLabel('Предпрослушивание записи',{exact:true});
+  await expect(audio).toBeVisible();
+  await expect.poll(()=>audio.evaluate((a:HTMLAudioElement)=>a.readyState)).toBeGreaterThanOrEqual(1);
+  await audio.evaluate(async(a:HTMLAudioElement)=>{await a.play()});
+  await expect.poll(()=>audio.evaluate((a:HTMLAudioElement)=>a.currentTime)).toBeGreaterThan(0);
+  await audio.evaluate((a:HTMLAudioElement)=>a.pause());
+  const first=await audio.getAttribute('src');
+  expect((await (await d.request.get(P+'/audio/assets?assignment_id='+assignment.id)).json()).items).toHaveLength(0);
+  await d.screenshot({path:info.outputPath('03-local-preview.png'),fullPage:true});
+  await d.getByRole('button',{name:'Перезаписать',exact:true}).click();
+  await expect(d.getByText('Запись · 1 с',{exact:true})).toBeVisible();
+  await d.getByRole('button',{name:'Остановить запись',exact:true}).click();
+  await expect(audio).toBeVisible();await expect(audio).not.toHaveAttribute('src',first!);
+  const saving=d.waitForResponse(r=>r.url().includes('/audio/assets?')&&r.request().method()==='POST');
+  await d.getByRole('button',{name:'Сохранить оригинал',exact:true}).click();
+  const response=await saving;expect(response.status(),await response.text()).toBe(201);
+  const original=await response.json();expect(original.media_type).toBe('audio/webm');expect(original.qc_state).toBe('pending');
+  await expect(d.getByText('Оригинал сохранён:',{exact:false})).toBeVisible();
+  await expect(d.getByRole('button',{name:'Прослушать оригинал',exact:true})).toHaveCount(1);
+  await d.getByRole('button',{name:'Прослушать оригинал',exact:true}).click();
+  await expect(d.getByLabel('Сохранённый оригинал',{exact:true})).toBeVisible();
+  const file=wave();await d.getByLabel('Импорт WAV / WebM',{exact:true}).setInputFiles({name:'synthetic.wav',mimeType:'audio/wav',buffer:file});
+  await expect(audio).toBeVisible();
+  const imported=d.waitForResponse(r=>r.url().includes('/audio/assets?')&&r.request().method()==='POST');
+  await d.getByRole('button',{name:'Сохранить оригинал',exact:true}).click();
+  const ir=await imported;expect(ir.status(),await ir.text()).toBe(201);
+  const asset=await ir.json();expect(asset.media_type).toBe('audio/wav');expect(asset.duration_ms).toBe(500);
+  await expect(d.getByRole('button',{name:'Прослушать оригинал',exact:true})).toHaveCount(2);
+  expect((await d.request.get(P+'/audio/assets/'+asset.id+'/original')).status()).toBe(200);
+  await d.screenshot({path:info.outputPath('04-originals.png'),fullPage:true});
+
+  // Real Chromium permission denial via CDP, not a mocked getUserMedia result.
+  await dictor.clearPermissions();
+  const cdp=await dictor.newCDPSession(d);
+  const target=await cdp.send('Target.getTargetInfo');
+  await cdp.send('Browser.setPermission',{permission:{name:'microphone'},setting:'denied',origin:'http://localhost:5173',browserContextId:target.targetInfo.browserContextId});
+  await d.getByRole('button',{name:'Начать запись',exact:true}).click();
+  await expect(d.getByRole('alert')).toContainText('Доступ к микрофону запрещён');
+  await expect(d.getByRole('button',{name:'Сохранить оригинал',exact:true})).toHaveCount(0);
+  expect((await (await d.request.get(P+'/audio/assets?assignment_id='+assignment.id)).json()).items).toHaveLength(2);
+  await d.screenshot({path:info.outputPath('05-permission-denied.png'),fullPage:true});
+ }finally{await dictor.close()}
+});
