@@ -27,14 +27,14 @@ python -m pytest -q tests/integration/test_staging_smoke.py tests/integration/te
 python -m scripts.staging_smoke --state "$STATE" --call "$STAGING_INTERNAL_PHONE" \
   --caller-id "$CALLER_ID" --gateway "$SIP_GATEWAY" --esl-port "${ESL_PORT:-8021}" \
   --tone-dir "$TONE_DIR" --llm-model "$LLM_MODEL" --tts-model "$TTS_MODEL" \
-  --record-dir "$RECORD_DIR" --session-artifact "$ARTIFACT" \
+  --record-dir "$RECORD_DIR" --session-artifact "$ARTIFACT" --output-report "$REPORT" \
   --budget-period "$PERIOD" --tariff-revision "$REVISION" --reserve-rub "$RESERVE_RUB" \
   --confirm-internal-test --confirm-commercial-module --confirm-recording \
   --crm-portal "$STAGING_SMOKE_CRM_PORTAL" --crm-deal-id "$STAGING_SMOKE_CRM_DEAL_ID" \
-  --confirm-test-crm > "$REPORT"
+  --confirm-test-crm
 ```
 
-Без CRM убрать три последних CRM-аргумента, сохранив перенаправление stdout. Скрипт выполняет не более одного originate; не создавать другой звонок после ошибки без ручной сверки. Код выхода 0 означает завершение сценария, не сертификацию акустики; 2 — ошибка, JSON всё равно имеет девять полей: `ttfa_p50_ms`, `ttfa_max_ms`, `turns`, `barge_in`, `termination_cause`, `duration_s`, `cost_per_minute_rub`, `recording_path`, `bitrix24_status`. Неизвестные значения — null/unconfirmed. UUID сохраняется до originate в отдельном служебном JSON, без номера, токенов или транскрипта. Отчёт не включает номер/имя/текст разговора; путь WAV и сам артефакт остаются внутренними данными, не публикуются.
+Без CRM убрать `--crm-portal`, `--crm-deal-id`, `--confirm-test-crm`, сохранив `--output-report "$REPORT"`. Не перенаправлять stdout в тот же файл: оболочка создаёт/обнуляет его до запуска, а CLI требует новый приватный путь и отказывается перезаписывать его. Скрипт выполняет не более одного originate; не создавать другой звонок после ошибки без ручной сверки. Код выхода 0 означает завершение сценария, не сертификацию акустики; 2 — ошибка, JSON всё равно имеет девять полей: `ttfa_p50_ms`, `ttfa_max_ms`, `turns`, `barge_in`, `termination_cause`, `duration_s`, `cost_per_minute_rub`, `recording_path`, `bitrix24_status`. Неизвестные значения — null/unconfirmed. UUID сохраняется до originate в отдельном служебном JSON, без номера, токенов или транскрипта. Отчёт не включает номер/имя/текст разговора; путь WAV и сам артефакт остаются внутренними данными, не публикуются.
 
 Первичный отчёт обычно содержит `cost_per_minute_rub: null`: elapsed time, резерв, расчётная цена и legacy settlement не подтверждают начисления. После получения CDR и всех начислений оператор сопоставляет их с UUID из `ARTIFACT` и готовит файл по схеме C03 (`duration_ms`, `meters`, `evidence`), включая `telephony/ms`, идентификатор CDR и фактическую сумму в целых микрорублях. Запустить **без повторного звонка**:
 
@@ -42,12 +42,12 @@ python -m scripts.staging_smoke --state "$STATE" --call "$STAGING_INTERNAL_PHONE
 SESSION_UUID=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["session_uuid"])' "$ARTIFACT")
 python -m scripts.staging_voice_budget --state "$STATE" reconcile --session "$SESSION_UUID" --file "$CDR_JSON"
 python -m scripts.staging_smoke_review --state "$STATE" --session-artifact "$ARTIFACT" \
-  --report-file "$REPORT" > "$RECONCILED_REPORT"
+  --report-file "$REPORT" --output-report "$RECONCILED_REPORT"
 ```
 
-Отдельный обновлённый отчёт сохраняет исходные измерения. Цена за минуту считается только из подтверждённого C03 `confirmed_micro`, совпадающего с `settled_micro`, и положительной CDR-длительности; итог округляется half-up до 6 знаков только для отображения. Подтверждённый нулевой расход допустим при положительной CDR-длительности. Неполные данные сохраняют hold; нулевая/неизвестная длительность не даёт цену за минуту. Не использовать legacy `settle --final-rub` как доказательство CDR.
+Отдельный новый путь `RECONCILED_REPORT` сохраняет исходные измерения; не перенаправлять stdout в этот файл. Цена за минуту считается только из подтверждённого C03 `confirmed_micro`, совпадающего с `settled_micro`, и положительной CDR-длительности; итог округляется half-up до 6 знаков только для отображения. Подтверждённый нулевой расход допустим при положительной CDR-длительности. Неполные данные сохраняют hold; нулевая/неизвестная длительность не даёт цену за минуту. Не использовать legacy `settle --final-rub` как доказательство CDR.
 
-Если CRM `unconfirmed` после отправки, **не повторять comment.add**. Оператор находит известный ID комментария по UUID в разрешённой тестовой сделке. Команда `staging_smoke_review` с дополнительными `--crm-portal "$STAGING_SMOKE_CRM_PORTAL" --crm-deal-id "$STAGING_SMOKE_CRM_DEAL_ID" --confirm-test-crm --crm-comment-id "$COMMENT_ID"` выполняет только readback и локальное подтверждение при точном совпадении ID, сделки и текста. Если ID неизвестен или совпадение не доказано, оставить `unconfirmed` и передать на сверку. При неизвестном состоянии звонка действует A02/A03: сохранять резерв и слот, не редактировать SQLite вручную и не делать повторный originate.
+Если CRM `unconfirmed` после отправки, **не повторять comment.add**. Оператор находит известный ID комментария по UUID в разрешённой тестовой сделке. Команда `staging_smoke_review` с дополнительными `--crm-portal "$STAGING_SMOKE_CRM_PORTAL" --crm-deal-id "$STAGING_SMOKE_CRM_DEAL_ID" --confirm-test-crm --crm-comment-id "$COMMENT_ID"` выполняет только readback и локальное подтверждение при точном совпадении ID, сделки и текста. Если ID неизвестен или совпадение не доказано, оставить `unconfirmed` и передать на сверку. При неизвестном состоянии звонка сохранять резерв и слот, не редактировать SQLite вручную и не делать повторный originate. A02 HTTP-реконсиляция освобождает только middleware `outbound_session`, а не независимый staging `voice_reservation`. Для staging проверить `python -m scripts.staging_duplex_call --status --state "$STATE"`; при unresolved остановить серию и эскалировать на отдельную сверку, не обещая автоматическое освобождение.
 
 ### Граница офлайн-подтверждения
 
