@@ -160,9 +160,15 @@ class SwitchPeer:
             pass
         finally:
             writer.close()
-            await writer.wait_closed()
-            self.writers.discard(writer)
-            self.handlers.discard(task)
+            try:
+                await writer.wait_closed()
+            except ConnectionResetError:
+                # A killed remote process can reset a Windows TCP socket.
+                # The transport must already be closing; still unregister it.
+                assert writer.is_closing()
+            finally:
+                self.writers.discard(writer)
+                self.handlers.discard(task)
 
     async def close(self):
         if self.peer_task and not self.peer_task.done():
