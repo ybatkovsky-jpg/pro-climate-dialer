@@ -243,7 +243,21 @@ RECORDING_SCHEMA = (
        ON audio_assets WHEN EXISTS(SELECT 1 FROM recording_originals r WHERE r.asset_id=OLD.id)
        BEGIN SELECT RAISE(ABORT,'immutable original metadata'); END""",
 )
-MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA, GENERATION_SCHEMA, KNOWLEDGE_SCHEMA, RECORDING_SCHEMA)
+PCM_SCHEMA = (
+    """CREATE TABLE pcm_derivatives (
+       org_id TEXT NOT NULL, id TEXT NOT NULL UNIQUE, original_id TEXT NOT NULL,
+       sha256 TEXT NOT NULL CHECK(length(sha256)=64), size INTEGER NOT NULL CHECK(size>0 AND size<=960000 AND size%2=0),
+       duration_ms INTEGER NOT NULL CHECK(duration_ms>=0 AND duration_ms<=60000),
+       qc_state TEXT NOT NULL CHECK(qc_state IN ('passed','failed')),
+       qc_json TEXT NOT NULL, decoder TEXT NOT NULL, created_at INTEGER NOT NULL,
+       PRIMARY KEY(org_id,id), UNIQUE(org_id,original_id),
+       FOREIGN KEY(org_id,original_id) REFERENCES recording_originals(org_id,asset_id))""",
+    """CREATE TRIGGER pcm_immutable_update BEFORE UPDATE ON pcm_derivatives
+       BEGIN SELECT RAISE(ABORT,'immutable PCM'); END""",
+    """CREATE TRIGGER pcm_immutable_delete BEFORE DELETE ON pcm_derivatives
+       BEGIN SELECT RAISE(ABORT,'immutable PCM'); END""",
+)
+MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA, GENERATION_SCHEMA, KNOWLEDGE_SCHEMA, RECORDING_SCHEMA, PCM_SCHEMA)
 LEDGER = """CREATE TABLE studio_migrations (version INTEGER PRIMARY KEY,
     checksum TEXT NOT NULL, applied_at TEXT NOT NULL)"""
 SIDECARS = ("", "-wal", "-shm", "-journal")
