@@ -34,7 +34,84 @@ AUTH_SCHEMA = (
     """CREATE TABLE rate_limits (bucket TEXT PRIMARY KEY NOT NULL,
        window_start INTEGER NOT NULL, attempts INTEGER NOT NULL CHECK(attempts > 0))""",
 )
-MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA)
+GRAPH_SCHEMA = (
+    """CREATE TABLE voice_profiles (org_id TEXT NOT NULL REFERENCES organizations(id),
+       id TEXT NOT NULL UNIQUE, label TEXT NOT NULL, consent_reference TEXT,
+       consent_state TEXT NOT NULL CHECK(consent_state IN ('pending','active','revoked','expired')),
+       version INTEGER NOT NULL CHECK(version>=1), created_at INTEGER NOT NULL,
+       PRIMARY KEY(org_id,id))""",
+    """CREATE TABLE scenarios (org_id TEXT NOT NULL REFERENCES organizations(id),
+       id TEXT NOT NULL UNIQUE, name TEXT NOT NULL, created_by TEXT NOT NULL REFERENCES users(id),
+       created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(org_id,id))""",
+    """CREATE TABLE scenario_drafts (org_id TEXT NOT NULL, scenario_id TEXT NOT NULL,
+       revision INTEGER NOT NULL CHECK(revision>=1), graph_json TEXT NOT NULL,
+       graph_digest TEXT NOT NULL CHECK(length(graph_digest)=64),
+       PRIMARY KEY(org_id,scenario_id),
+       FOREIGN KEY(org_id,scenario_id) REFERENCES scenarios(org_id,id))""",
+    """CREATE TABLE scenario_versions (org_id TEXT NOT NULL, id TEXT NOT NULL UNIQUE,
+       scenario_id TEXT NOT NULL, version INTEGER NOT NULL CHECK(version>=1),
+       draft_revision INTEGER NOT NULL CHECK(draft_revision>=1),
+       voice_profile_id TEXT NOT NULL, graph_json TEXT NOT NULL,
+       graph_digest TEXT NOT NULL CHECK(length(graph_digest)=64),
+       text_digest TEXT NOT NULL CHECK(length(text_digest)=64),
+       state TEXT NOT NULL CHECK(state IN ('draft','text_approved')),
+       created_by TEXT NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL,
+       PRIMARY KEY(org_id,id), UNIQUE(org_id,scenario_id,version),
+       UNIQUE(org_id,scenario_id,draft_revision),
+       FOREIGN KEY(org_id,scenario_id) REFERENCES scenarios(org_id,id),
+       FOREIGN KEY(org_id,voice_profile_id) REFERENCES voice_profiles(org_id,id))""",
+    """CREATE TABLE utterances (org_id TEXT NOT NULL, version_id TEXT NOT NULL,
+       id TEXT NOT NULL, text TEXT NOT NULL, locale TEXT NOT NULL,
+       text_digest TEXT NOT NULL CHECK(length(text_digest)=64), PRIMARY KEY(org_id,version_id,id),
+       FOREIGN KEY(org_id,version_id) REFERENCES scenario_versions(org_id,id))""",
+    """CREATE TABLE scenario_approvals (id TEXT PRIMARY KEY NOT NULL, org_id TEXT NOT NULL,
+       version_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind='text'),
+       digest TEXT NOT NULL CHECK(length(digest)=64), actor_id TEXT NOT NULL REFERENCES users(id),
+       decision TEXT NOT NULL CHECK(decision='approved'), created_at INTEGER NOT NULL,
+       request_id TEXT NOT NULL, UNIQUE(org_id,version_id,kind,digest),
+       FOREIGN KEY(org_id,version_id) REFERENCES scenario_versions(org_id,id))""",
+    """CREATE TABLE audio_assets (org_id TEXT NOT NULL, id TEXT NOT NULL UNIQUE,
+       voice_profile_id TEXT NOT NULL, text_digest TEXT NOT NULL CHECK(length(text_digest)=64),
+       storage_key TEXT NOT NULL UNIQUE, original_sha256 TEXT, pcm_sha256 TEXT,
+       original_size INTEGER CHECK(original_size>0), pcm_size INTEGER CHECK(pcm_size>0),
+       duration_ms INTEGER CHECK(duration_ms>0),
+       qc_state TEXT NOT NULL CHECK(qc_state IN ('pending','accepted','rejected')),
+       created_at INTEGER NOT NULL, PRIMARY KEY(org_id,id),
+       FOREIGN KEY(org_id,voice_profile_id) REFERENCES voice_profiles(org_id,id),
+       CHECK(qc_state!='accepted' OR (original_sha256 IS NOT NULL AND pcm_sha256 IS NOT NULL
+          AND original_size IS NOT NULL AND pcm_size IS NOT NULL AND duration_ms IS NOT NULL)))""",
+    """CREATE TABLE simulation_runs (org_id TEXT NOT NULL, id TEXT NOT NULL UNIQUE,
+       version_id TEXT NOT NULL, graph_digest TEXT NOT NULL CHECK(length(graph_digest)=64),
+       fixture_set TEXT NOT NULL, seed INTEGER NOT NULL, model_revision TEXT,
+       status TEXT NOT NULL CHECK(status IN ('planned','running','complete','failed')),
+       results_json TEXT, created_at INTEGER NOT NULL, PRIMARY KEY(org_id,id),
+       FOREIGN KEY(org_id,version_id) REFERENCES scenario_versions(org_id,id),
+       CHECK(status!='complete' OR results_json IS NOT NULL))""",
+    """CREATE TRIGGER immutable_version_content BEFORE UPDATE OF org_id,id,scenario_id,version,
+       draft_revision,voice_profile_id,graph_json,graph_digest,text_digest,created_by,created_at
+       ON scenario_versions BEGIN SELECT RAISE(ABORT,'immutable version content'); END""",
+    """CREATE TRIGGER immutable_version_delete BEFORE DELETE ON scenario_versions
+       BEGIN SELECT RAISE(ABORT,'immutable version'); END""",
+    """CREATE TRIGGER version_state_transition BEFORE UPDATE OF state ON scenario_versions
+       WHEN NOT (OLD.state=NEW.state OR (OLD.state='draft' AND NEW.state='text_approved'))
+       BEGIN SELECT RAISE(ABORT,'invalid version transition'); END""",
+    """CREATE TRIGGER immutable_utterance_update BEFORE UPDATE ON utterances
+       BEGIN SELECT RAISE(ABORT,'immutable utterance'); END""",
+    """CREATE TRIGGER immutable_utterance_delete BEFORE DELETE ON utterances
+       BEGIN SELECT RAISE(ABORT,'immutable utterance'); END""",
+    """CREATE TRIGGER immutable_approval_update BEFORE UPDATE ON scenario_approvals
+       BEGIN SELECT RAISE(ABORT,'immutable approval'); END""",
+    """CREATE TRIGGER immutable_approval_delete BEFORE DELETE ON scenario_approvals
+       BEGIN SELECT RAISE(ABORT,'immutable approval'); END""",
+    """CREATE TRIGGER immutable_asset_identity BEFORE UPDATE OF org_id,id,voice_profile_id,
+       text_digest,storage_key,created_at ON audio_assets
+       BEGIN SELECT RAISE(ABORT,'immutable asset identity'); END""",
+    """CREATE TRIGGER immutable_audit_update BEFORE UPDATE ON audit_log
+       BEGIN SELECT RAISE(ABORT,'immutable audit'); END""",
+    """CREATE TRIGGER immutable_audit_delete BEFORE DELETE ON audit_log
+       BEGIN SELECT RAISE(ABORT,'immutable audit'); END""",
+)
+MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA)
 LEDGER = """CREATE TABLE studio_migrations (version INTEGER PRIMARY KEY,
     checksum TEXT NOT NULL, applied_at TEXT NOT NULL)"""
 SIDECARS = ("", "-wal", "-shm", "-journal")
