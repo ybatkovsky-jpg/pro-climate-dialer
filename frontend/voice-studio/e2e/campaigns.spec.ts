@@ -28,7 +28,7 @@ async function publish(page:Page,d:Page,org:string){
  const version=await post(page,'/scenarios/'+draft.id+'/versions',{expected_revision:2,expected_digest:saved.graph_digest});
  await post(page,'/versions/'+version.id+'/approve',{expected_digest:version.graph_digest},200);
  const people=await get(page,'/recording/people?org_id='+org);
- const dictor=people.items.find((x:{login:string})=>x.login==='studio-recording-dictor');
+ const dictor=people.items.find((x:{login:string})=>x.login==='studio-dictor');
  expect(dictor).toBeTruthy();
  const consent=await post(page,'/recording/profiles/'+profile.id+'/consent?org_id='+org,{dictor_id:dictor.id,expected_version:1,reference:'Synthetic F11 voice consent',signed_on:'2024-01-01',expires_on:'2099-12-31',confirmed:true},200);
  expect(consent.status).toBe('active');
@@ -56,7 +56,7 @@ test('F11 real offline campaigns: CAS, eligibility, assignment, history and role
  try{
   await login(page,'studio-owner');
   const d=await dc.newPage(),manager=await mc.newPage();
-  await login(d,'studio-recording-dictor');await login(manager,'studio-manager');
+  await login(d,'studio-dictor');await login(manager,'studio-manager');
   const org=await page.getByLabel('Организация',{exact:true}).inputValue();
   const publication=await publish(page,d,org);
   await page.getByRole('button',{name:'Кампании',exact:true}).click();
