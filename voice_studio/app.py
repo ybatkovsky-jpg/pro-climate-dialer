@@ -1,10 +1,28 @@
 """Standalone offline Studio application. Never starts telephony services."""
 from contextlib import asynccontextmanager
+import sqlite3
+from uuid import uuid4
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .api import auth_router
 from .storage import StudioDB
+
+MAX_BODY = 1024 * 1024
+ERROR_CODES = {
+    "unauthenticated", "invalid_credentials", "csrf_failed", "forbidden",
+    "not_found", "rate_limited", "invalid_request", "revision_conflict",
+    "digest_conflict", "invalid_state", "idempotency_conflict",
+}
+
+
+def error(request, status, code):
+    return JSONResponse(status_code=status, content={
+        "code": code, "request_id": request.state.request_id})
 
 
 def create_app(db=None):
@@ -22,12 +40,50 @@ def create_app(db=None):
     app.state.store = store
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 
+    @app.middleware("http")
+    async def request_boundary(request: Request, call_next):
+        request.state.request_id = str(uuid4())
+        # Reject unbounded/chunked request bodies in this JSON-only slice.
+        # The production ASGI server enforces Content-Length framing.
+        lengths = request.headers.getlist("content-length")
+        if (len(lengths) > 1 or request.headers.get("transfer-encoding")
+                or (lengths and (not lengths[0].isascii() or not lengths[0].isdigit()
+                                or len(lengths[0]) > 10))):
+            response = error(request, 400, "invalid_request")
+        elif lengths and int(lengths[0]) > MAX_BODY:
+            response = error(request, 413, "body_too_large")
+        elif request.method in {"POST", "PUT", "PATCH", "DELETE"} and not lengths:
+            response = error(request, 400, "length_required")
+        else:
+            try:
+                response = await call_next(request)
+            except (sqlite3.Error, PermissionError, RuntimeError):
+                response = error(request, 503, "storage_unavailable")
+            except Exception:
+                response = error(request, 500, "internal_error")
+        response.headers["X-Request-ID"] = request.state.request_id
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request, exc):
+        return error(request, 422, "invalid_request")
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request, exc):
+        code = exc.detail if isinstance(exc.detail, str) and exc.detail in ERROR_CODES else {
+            404: "not_found", 405: "method_not_allowed"}.get(exc.status_code, "request_failed")
+        return error(request, exc.status_code, code)
+
     @app.get("/studio/api/v1/health")
     def health():
         with store.connection():
             pass
         return {"status": "ok", "mode": "offline"}
 
+    app.include_router(auth_router(store))
     return app
 
 
