@@ -311,3 +311,39 @@ def test_studio_connection_lifecycle_concurrent_reads_and_writes(env):
     assert peak==1
     with db.connection() as conn:
         assert conn.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+
+
+def test_studio_path_checks_preserve_live_sqlite_writer_lock(tmp_path):
+    import subprocess
+    import sys
+
+    root=tmp_path/"studio";root.mkdir(mode=0o700)
+    db=StudioDB(root/"state.db",protected=(tmp_path/"middleware.db",tmp_path/"staging.db"))
+    db.initialize()
+    # Independent process, not another sqlite connection sharing the
+    # parent's SQLite lock bookkeeping. No writes in the probe.
+    probe="""import sqlite3,sys
+c=sqlite3.connect(sys.argv[1],timeout=0.1)
+try:
+    c.execute("BEGIN IMMEDIATE")
+except sqlite3.OperationalError as e:
+    if e.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+        raise
+    print("locked")
+else:
+    c.rollback()
+    print("acquired")
+finally:
+    c.close()
+"""
+    def result():
+        return subprocess.run([sys.executable,"-c",probe,str(db.path)],
+                              capture_output=True,text=True,check=True,timeout=10).stdout.strip()
+    with db.connection(write=True) as conn:
+        conn.execute("INSERT INTO organizations VALUES('lock-probe','Synthetic')")
+        assert result()=="locked"
+        db._checked()
+        with db.connection() as reader:
+            assert reader.execute("SELECT COUNT(*) FROM organizations").fetchone()[0]==0
+        assert result()=="locked"
+    assert result()=="acquired"

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from threading import RLock
 import sqlite3
+import stat
 from uuid import uuid4
 
 from core.private_storage import checked_path, private_parent, private_fd, private_database
@@ -306,6 +307,29 @@ def _expected_schema(migrations, count, ledger=True):
         return _objects(db)
 
 
+def _check_sqlite_files(path):
+    """Preserve POSIX SQLite locks: do not open/close live DB sidecars.
+
+    The checked, trusted 0700 parent is the boundary. lstat verifies
+    regular type, link count, ownership and mode without releasing
+    process-associated fcntl locks. SQLite may remove optional sidecars.
+    """
+    for suffix in SIDECARS:
+        candidate = checked_path(str(path) + suffix)
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError as exc:
+            if not suffix:
+                raise sqlite3.OperationalError("private database path unavailable") from exc
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise PermissionError("private file must be regular and have one link")
+        if os.name == "posix" and (info.st_uid != os.geteuid()
+                                  or stat.S_IMODE(info.st_mode) != 0o600):
+            raise PermissionError("private file must be owned and mode 0600")
+    return path
+
+
 class StudioDB:
     def __init__(self, path, *, protected, migrations=None):
         # SQLite may create/remove WAL sidecars at connection boundaries.
@@ -334,7 +358,7 @@ class StudioDB:
                 os.close(private_fd(path, os.O_CREAT | os.O_EXCL | os.O_RDWR))
             except FileExistsError:
                 pass
-        path = private_database(path)
+        path = _check_sqlite_files(path)
         _assert_disjoint(path, self.protected)
         return path
 

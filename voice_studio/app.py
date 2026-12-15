@@ -68,8 +68,8 @@ def create_app(db=None, *, generation_provider=None, generation_timeout=30):
                 response = await call_next(request)
             except (sqlite3.Error, PermissionError, RuntimeError) as exc:
                 # No exception message, paths, request body or credentials in logs.
-                LOG.warning("Studio storage unavailable: request_id=%s exception=%s",
-                            request.state.request_id, type(exc).__name__)
+                LOG.warning("Studio storage unavailable: request_id=%s exception=%s sqlite_code=%s",
+                            request.state.request_id, type(exc).__name__, getattr(exc, "sqlite_errorcode", None))
                 response = error(request, 503, "storage_unavailable")
             except Exception:
                 response = error(request, 500, "internal_error")

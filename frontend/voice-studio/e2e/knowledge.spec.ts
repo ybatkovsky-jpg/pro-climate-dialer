@@ -27,7 +27,11 @@ async function makeCard(page:Page,company:boolean,title:string){
  await page.getByRole('button',{name:'Сохранить карточку'}).click();
  const res=await created;expect(res.status()).toBe(201);const item=await res.json();
  await expect(page.getByRole('heading',{name:title,exact:true})).toBeFocused();
+ const validating=page.waitForResponse(r=>r.url().endsWith('/knowledge/items/'+item.id+'/validate')&&r.request().method()==='POST');
  await page.getByRole('button',{name:'Проверить карточку'}).click();
+ const checked=await validating;
+ expect(checked.status(),await checked.text()).toBe(200);
+ expect(await checked.json()).toEqual({revision:item.revision,digest:item.digest,valid:true,issues:[]});
  await expect(page.getByText('Карточка прошла проверку',{exact:true})).toBeVisible();
  const submitted=page.waitForResponse(r=>r.url().endsWith('/versions')&&r.request().method()==='POST');
  await page.getByRole('button',{name:'Отправить на проверку'}).click();
