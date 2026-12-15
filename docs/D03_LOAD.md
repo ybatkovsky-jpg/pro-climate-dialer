@@ -325,3 +325,22 @@ Linux FD 15→14. Дополнительный диагностический co
 shutdown_default_executor и регрессию эквивалентности stream/memory
 истории. Этот commit не меняет SHA уже запущенной calibration.
 Остальные большие задания 49499470278 ещё выполняются.
+
+
+### Named handles — фактический короткий диагностический прогон
+
+CI 49500050012, SHA 714f02a, job 152387911012 success; все четыре
+базовых job success, 598/438/160. Windows 10/10: handles
+233 baseline → 243 после стандартной очистки → 237 после
+shutdown_default_executor. Threads 1→3→1; weak bridge/esl/http=0.
+Названия типов получены NtQueryObject(ObjectTypeInformation) без имён
+объектов. Thread 5→7→5; Event 37→39→37; Semaphore 42→50→48;
+File 27→25→25. Остальные категории неизменны. Из net +10 шесть
+handles действительно освобождены при shutdown worker pool, остаток
+net +4 (Semaphore +6, File -2). Это не доказательство утечки семафоров
+и не доказательство отсутствия её на 1000 вызовах. В CI 100 stream
+пул прогрелся до 7 threads, weak refs=0, Proactor pending 2→1.
+Длинный A/B на eec6534 не содержит добавленного позже shutdown probe,
+но содержит количественные checkpoint по индексам типов. Для прямого
+сравнения именованных категорий на длинной серии нужен повтор на
+714f02a или более новом HEAD.
