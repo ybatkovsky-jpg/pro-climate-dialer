@@ -511,3 +511,99 @@ async def test_d06_cancel_during_durable_reservation(tmp_path, monkeypatch, envi
     while set(asyncio.all_tasks()) - baseline and loop.time() < deadline:
         await asyncio.sleep(.01)
     assert not (set(asyncio.all_tasks()) - baseline)
+
+
+@pytest.mark.asyncio
+async def test_d06_slot_exhaustion_and_reuse(tmp_path, monkeypatch, environment):
+    """Two competing invocations share one durable DB; reuse only after terminal evidence."""
+    import asyncio
+    from core import voice_accounting
+    from core.provider_state_store import ProviderStateStore
+    from core.voice_budget import VoiceBudget
+    from scripts import staging_smoke
+    from tests.integration.test_d01_smoke import NativeModel, SwitchPeer
+
+    stand = D01Stand(tmp_path, monkeypatch)
+    await stand.start()
+    first = None
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    try:
+        await stand.begin()
+        peer = stand.peer
+        original = peer.event
+
+        async def event(name, extra):
+            if name == "CHANNEL_ANSWER":
+                entered.set()
+                await release.wait()
+            await original(name, extra)
+
+        monkeypatch.setattr(peer, "event", event)
+        first = asyncio.create_task(staging_smoke.run(stand.args))
+        await asyncio.wait_for(entered.wait(), 5)
+        uid = peer.uuid
+        store = ProviderStateStore(stand.args.state)
+        with store.transaction() as st:
+            assert st.active is not None and st.active[0] == uid
+        commands = list(peer.commands)
+        assert sum(c.startswith("originate ") for c in commands) == 1
+        with pytest.raises(staging_smoke.SmokeFailure) as error:
+            await asyncio.wait_for(staging_smoke.run(stand.args), 5)
+        assert "unreconciled session" in str(error.value.__cause__)
+        assert peer.commands == commands
+        assert not stand.crm_calls and not stand.provider_calls
+        assert VoiceBudget(stand.args.state).summary("test")["reserved_micro"] == 5000000
+        with store._db() as db:
+            assert db.execute("SELECT session_id FROM voice_budget_call").fetchall() == [(uid,)]
+        release.set()
+        result = await asyncio.wait_for(first, 25)
+        assert result["termination_cause"] == "NORMAL_CLEARING"
+        assert result["bitrix24_status"] == "confirmed"
+        assert result["turns"] >= 1
+        await asyncio.wait_for(peer.peer_task, 5)
+        await stand.close_session()
+        assert peer.peer_task.done() and not peer.handlers and not peer.writers
+        with store.transaction() as st:
+            assert st.active is None
+        assert stand.crm_calls.count("crm.timeline.comment.add") == 1
+
+        # A fresh external switch connection, but the SAME persistent database
+        # and recording directory. Do not initialize a new budget or slot.
+        directory = tmp_path / "second-peer"
+        directory.mkdir(mode=0o700)
+        stand.peer = SwitchPeer(directory)
+        stand.native = NativeModel()
+        stand.provider_calls.clear()
+        stand.comments.clear()
+        stand._esl = await asyncio.start_server(stand.peer.handle, "127.0.0.1", 0)
+        stand.args.esl_port = stand._esl.sockets[0].getsockname()[1]
+        second = await asyncio.wait_for(staging_smoke.run(stand.args), 25)
+        await asyncio.wait_for(stand.peer.peer_task, 5)
+        uid2 = stand.peer.uuid
+        assert uid2 != uid
+        assert second["termination_cause"] == "NORMAL_CLEARING"
+        assert second["bitrix24_status"] == "confirmed"
+        assert second["turns"] >= 1
+        assert sum(c.startswith("originate ") for c in peer.commands) == 1
+        assert sum(c.startswith("originate ") for c in stand.peer.commands) == 1
+        assert stand.crm_calls.count("crm.timeline.comment.add") == 2
+        with store.transaction() as st:
+            assert st.active is None
+        with store._db() as db:
+            assert set(db.execute("SELECT session_id FROM voice_budget_call")) == {(uid,), (uid2,)}
+            assert set(db.execute("SELECT session_id FROM staging_budget_terminal")) == {(uid,), (uid2,)}
+            assert set(db.execute("SELECT session_uuid,status FROM staging_smoke_outbox")) == {
+                (uid, "confirmed"), (uid2, "confirmed")}
+        with VoiceBudget(stand.args.state)._transaction() as db:
+            assert all(voice_accounting.status(db, item)["terminal"] == 1 for item in (uid, uid2))
+    finally:
+        release.set()
+        if first is not None and not first.done():
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+        await stand.close_session()
+        await stand.stop()
+    assert stand.peer.peer_task.done()
+    assert not stand.peer.handlers and not stand.peer.writers
+    assert stand._esl is None
