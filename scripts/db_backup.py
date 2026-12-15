@@ -158,7 +158,7 @@ def _canonical(path):
 def _reject_conflicts(out_path, manifest, state_path):
     protected = [state_path] + [Path(str(state_path) + suffix) for suffix in SIDECARS]
     for target in (out_path, manifest, _lock_path(out_path), _journal_path(out_path),
-                   Path(str(out_path) + '.prev'), Path(str(manifest) + '.prev')):
+                   _guard_path(out_path), Path(str(out_path) + '.prev'), Path(str(manifest) + '.prev')):
         for source in protected:
             if _same_target(target, source) or _canonical(target) == _canonical(source):
                 raise ValueError(
@@ -169,34 +169,141 @@ def _lock_path(out_path):
     return Path(str(out_path) + ".lock")
 
 
+def _guard_path(out_path):
+    return Path(str(out_path) + ".guard")
+
+
+@contextmanager
+def _guard(out_path):
+    """Stable kernel-locked inode; never unlink this guard.
+
+    All cooperating backup, repair and unlock processes must acquire the
+    same guard before touching the removable marker. Process death releases
+    the OS lock, but leaves the marker for explicit operator reconciliation.
+    """
+    path = private_parent(_guard_path(out_path), create=True)
+    fd = private_fd(path, os.O_CREAT | os.O_RDWR)
+    try:
+        try:
+            if os.name == "posix":
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            elif os.name == "nt":
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                raise RuntimeError("unsupported backup lock platform")
+        except OSError as exc:
+            raise RuntimeError("backup lock is held by an active process") from exc
+        identity = _identity(os.fstat(fd))
+        _assert_identity(path, identity)
+        yield path, identity
+    finally:
+        # Closing the descriptor releases the kernel lock even after failure.
+        os.close(fd)
+
+
+def _pid_alive(pid):
+    """Conservative legacy-marker check; never signal/terminate on Windows."""
+    if type(pid) is not int or not 1 <= pid <= 2**31 - 1:
+        raise ValueError("invalid backup lock PID")
+    if os.name == "posix":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            if ctypes.get_last_error() == 87:  # ERROR_INVALID_PARAMETER
+                return False
+            return True  # inaccessible or unknown: fail closed
+        try:
+            return kernel.WaitForSingleObject(handle, 0) != 0
+        finally:
+            kernel.CloseHandle(handle)
+    return True
+
+
+class _HeldLock:
+    def __init__(self, path, identity, guard_context, guard):
+        self.path = path
+        self.identity = identity
+        self.guard_context = guard_context
+        self.guard = guard
+
+    def assert_owned(self):
+        _assert_identity(*self.guard)
+        _assert_identity(self.path, self.identity)
+
+    def release(self):
+        try:
+            self.assert_owned()
+            self.path.unlink()
+        finally:
+            self.guard_context.__exit__(None, None, None)
+
+
 def _acquire_lock(out_path):
     lock = _lock_path(out_path)
     checked_path(lock)
     private_parent(lock, create=True)
+    context = _guard(out_path)
+    guard = context.__enter__()
     try:
-        fd = private_fd(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        raise RuntimeError(
-            f"backup lock already held (concurrent backup or stale lock): {lock}. "
-            f"After confirming no backup is running, run: "
-            f"python -m scripts.db_backup unlock --out {out_path}") from None
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump({"pid": os.getpid(),
-                   "created_at": datetime.now(timezone.utc).isoformat()}, handle)
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    return lock
+        try:
+            fd = private_fd(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            raise RuntimeError(
+                f"backup lock already held (concurrent backup or stale lock): {lock}. "
+                f"Run python -m scripts.db_backup unlock --out {out_path} "
+                "after confirming the process stopped") from None
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            identity = _identity(os.fstat(handle.fileno()))
+            json.dump({"pid": os.getpid(),
+                       "created_at": datetime.now(timezone.utc).isoformat()}, handle)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        return _HeldLock(lock, identity, context, guard)
+    except BaseException:
+        context.__exit__(None, None, None)
+        raise
 
 
 def unlock(out_path):
-    """Remove a stale lock (operator action after confirming no backup runs)."""
-    lock = _lock_path(checked_path(out_path))
-    if not lock.exists():
-        return {"ok": True, "lock": str(lock), "removed": False}
-    _require_private(lock)
-    lock.unlink()
-    return {"ok": True, "lock": str(lock), "removed": True}
+    """Only remove a dead process marker under the same kernel lock as backup."""
+    out_path = checked_path(out_path)
+    lock = _lock_path(out_path)
+    with _guard(out_path) as guard:
+        try:
+            fd = private_fd(checked_path(lock), os.O_RDONLY)
+        except FileNotFoundError:
+            return {"ok": True, "lock": str(lock), "removed": False}
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            identity = _identity(os.fstat(handle.fileno()))
+            record = json.load(handle)
+            if not isinstance(record, dict) or _pid_alive(record.get("pid")):
+                raise RuntimeError("backup lock belongs to an active or unknown process")
+            _assert_identity(lock, identity)
+        # Windows does not permit unlinking an ordinary open handle. The
+        # permanent guard remains held across close, identity check, unlink.
+        _assert_identity(*guard)
+        _assert_identity(lock, identity)
+        lock.unlink()
+        return {"ok": True, "lock": str(lock), "removed": True}
 
 
 def _stash_previous(out_path, manifest):
@@ -345,7 +452,7 @@ def _verify_candidate(db_path, json_path, out_path):
             raise ValueError("candidate pair failed verification: " + "; ".join(result["problems"]))
 
 
-def _recover_locked(out_path, *, prefer_previous=False):
+def _recover_locked(out_path, *, prefer_previous=False, lock=None):
     """Recover using the pre-publication journal. Caller owns the target lock."""
     manifest = manifest_path(out_path)
     journal = _journal(out_path)
@@ -393,6 +500,8 @@ def _recover_locked(out_path, *, prefer_previous=False):
             if sha256_file(temp) != digest:
                 raise ValueError("staged recovery artifact changed")
         for i, (temp, target) in enumerate(zip(staged, targets)):
+            if lock is not None:
+                lock.assert_owned()
             if _digest_matches(target, expected[i]):
                 continue
             _assert_identity(temp, identities[i])
@@ -404,6 +513,8 @@ def _recover_locked(out_path, *, prefer_previous=False):
     finally:
         for temp in staged:
             temp.unlink(missing_ok=True)
+    if lock is not None:
+        lock.assert_owned()
     for path in (*previous, *temps):
         path.unlink(missing_ok=True)
     _sync_directory(out_path.parent)
@@ -417,14 +528,15 @@ def repair(out_path):
     out_path = checked_path(out_path)
     lock = _acquire_lock(out_path)
     try:
+        lock.assert_owned()
         if not _pending(out_path):
             result = verify(out_path)
             return {**result, "repaired": False}
         if not _journal_path(out_path).exists():
             raise ValueError("orphan previous files without publication journal")
-        return _recover_locked(out_path)
+        return _recover_locked(out_path, lock=lock)
     finally:
-        lock.unlink()
+        lock.release()
 
 
 def backup(state_path, out_path, *, now=None, overwrite=False):
@@ -486,6 +598,7 @@ def backup(state_path, out_path, *, now=None, overwrite=False):
         manifest_temp = _create_private_temp(out_path.parent, ".d04-manifest-")
         _write_manifest_temp(manifest_temp, record)
         _sync_file(temp_db)
+        lock.assert_owned()
         write_json(_journal_path(out_path), {
             "version": 1, "target": str(out_path), "source": str(state_path),
             "old": old, "new": [record["sha256"], sha256_file(manifest_temp)],
@@ -494,18 +607,22 @@ def backup(state_path, out_path, *, now=None, overwrite=False):
         journal_written = True
         _sync_directory(out_path.parent)
         try:
+            lock.assert_owned()
             if overwrite:
                 _stash_previous(out_path, manifest)
                 _sync_directory(out_path.parent)
+            lock.assert_owned()
             _publish(temp_db, out_path, overwrite=overwrite)
             _sync_directory(out_path.parent)
+            lock.assert_owned()
             _publish(manifest_temp, manifest, overwrite=overwrite)
             _sync_directory(out_path.parent)
         except BaseException:
             if old is not None:
-                _recover_locked(out_path, prefer_previous=True)
+                _recover_locked(out_path, prefer_previous=True, lock=lock)
                 journal_written = False
             raise
+        lock.assert_owned()
         _verify_candidate(out_path, manifest, out_path)
         _drop_previous(dict(zip((out_path, manifest), _previous_paths(out_path))))
         _sync_directory(out_path.parent)
@@ -518,7 +635,7 @@ def backup(state_path, out_path, *, now=None, overwrite=False):
             for temp in (temp_db, manifest_temp):
                 if temp is not None:
                     temp.unlink(missing_ok=True)
-        lock.unlink(missing_ok=True)
+        lock.release()
 
 
 def _load_manifest(backup_path):
