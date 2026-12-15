@@ -71,3 +71,105 @@ def auth_router(store):
             return {"items": auth.organizations(conn, user["user_id"])}
 
     return router
+
+
+# Scenario API: no publish, audio upload, telephony or simulation execution.
+from fastapi import Query
+from pydantic import field_validator
+from .graph import Graph, UUIDText, Digest, Revision, normalized_text, canonical_uuid, validate_graph
+from . import repositories as repo
+
+
+class ScenarioCreate(StrictModel):
+    org_id: UUIDText
+    name: str = Field(min_length=1, max_length=200)
+
+    @field_validator("name")
+    @classmethod
+    def normalize_name(cls, value):
+        return normalized_text(value).strip()
+
+
+class DraftPatch(StrictModel):
+    expected_revision: Revision
+    graph: Graph
+
+
+class SnapshotRequest(StrictModel):
+    expected_revision: Revision
+    expected_digest: Digest
+
+
+class ApprovalRequest(StrictModel):
+    expected_digest: Digest
+
+
+def path_id(value):
+    try:
+        return canonical_uuid(value)
+    except ValueError:
+        raise HTTPException(404, "not_found") from None
+
+
+def scenario_router(store):
+    router = APIRouter(prefix=PREFIX)
+
+    @router.get("/scenarios")
+    def list_items(request: Request, org_id: str, limit: int = Query(50, ge=1, le=200),
+                   offset: int = Query(0, ge=0, le=100000)):
+        with store.connection() as conn:
+            user = auth.principal(conn, request)
+            return {"items": repo.list_scenarios(conn, user["user_id"], path_id(org_id),
+                                                 limit, offset)}
+
+    @router.post("/scenarios", status_code=201)
+    def create(body: ScenarioCreate, request: Request):
+        authenticated(store, request, mutation=True)
+        with store.connection(write=True) as conn:
+            user = auth.principal(conn, request, mutation=True)
+            return repo.create_scenario(conn, user["user_id"], body.org_id, body.name,
+                                        request.state.request_id)
+
+    @router.get("/scenarios/{scenario_id}")
+    def detail(scenario_id: str, request: Request):
+        with store.connection() as conn:
+            user = auth.principal(conn, request)
+            row = repo.scoped_scenario(conn, user["user_id"], path_id(scenario_id))
+            return repo.draft_result(row, repo.get_draft(conn, row))
+
+    @router.patch("/scenarios/{scenario_id}/draft")
+    def patch(scenario_id: str, body: DraftPatch, request: Request):
+        authenticated(store, request, mutation=True)
+        with store.connection(write=True) as conn:
+            user = auth.principal(conn, request, mutation=True)
+            return repo.update_draft(conn, user["user_id"], path_id(scenario_id),
+                                     body.expected_revision, body.graph, request.state.request_id)
+
+    @router.post("/scenarios/{scenario_id}/validate")
+    def validate(scenario_id: str, request: Request):
+        authenticated(store, request, mutation=True)
+        with store.connection() as conn:
+            user = auth.principal(conn, request, mutation=True)
+            row = repo.scoped_scenario(conn, user["user_id"], path_id(scenario_id))
+            graph = repo.get_draft(conn, row)
+            issues = validate_graph(graph)
+            return {"revision": graph.revision, "valid": not issues, "issues": issues}
+
+    @router.post("/scenarios/{scenario_id}/versions", status_code=201)
+    def snapshot(scenario_id: str, body: SnapshotRequest, request: Request):
+        authenticated(store, request, mutation=True)
+        with store.connection(write=True) as conn:
+            user = auth.principal(conn, request, mutation=True)
+            return repo.snapshot_version(conn, user["user_id"], path_id(scenario_id),
+                                         body.expected_revision, body.expected_digest,
+                                         request.state.request_id)
+
+    @router.post("/versions/{version_id}/approve")
+    def approve(version_id: str, body: ApprovalRequest, request: Request):
+        authenticated(store, request, mutation=True)
+        with store.connection(write=True) as conn:
+            user = auth.principal(conn, request, mutation=True)
+            return repo.approve_version(conn, user["user_id"], path_id(version_id),
+                                        body.expected_digest, request.state.request_id)
+
+    return router
