@@ -340,7 +340,69 @@ CAMPAIGN_SCHEMA = (
     """CREATE TRIGGER offline_suppression_delete BEFORE DELETE ON offline_suppressions
        BEGIN SELECT RAISE(ABORT,'immutable suppression'); END""",
 )
-MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA, GENERATION_SCHEMA, KNOWLEDGE_SCHEMA, RECORDING_SCHEMA, PCM_SCHEMA, PUBLICATION_SCHEMA, CAMPAIGN_SCHEMA)
+EXPERIMENT_SCHEMA = (
+    """CREATE TABLE offline_experiments (
+       org_id TEXT NOT NULL REFERENCES organizations(id), id TEXT NOT NULL UNIQUE,
+       design_json TEXT NOT NULL, design_digest TEXT NOT NULL CHECK(length(design_digest)=64),
+       created_by TEXT NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL,
+       PRIMARY KEY(org_id,id))""",
+    """CREATE TABLE offline_experiment_arms (
+       org_id TEXT NOT NULL, experiment_id TEXT NOT NULL, arm TEXT NOT NULL,
+       version_id TEXT NOT NULL, graph_digest TEXT NOT NULL CHECK(length(graph_digest)=64),
+       manifest_digest TEXT NOT NULL CHECK(length(manifest_digest)=64),
+       weight INTEGER NOT NULL CHECK(weight BETWEEN 1 AND 10000),
+       is_control INTEGER NOT NULL CHECK(is_control IN (0,1)),
+       PRIMARY KEY(org_id,experiment_id,arm),
+       UNIQUE(org_id,experiment_id,version_id),
+       FOREIGN KEY(org_id,experiment_id) REFERENCES offline_experiments(org_id,id),
+       FOREIGN KEY(org_id,version_id) REFERENCES offline_publications(org_id,version_id))""",
+    """CREATE UNIQUE INDEX offline_experiment_one_control
+       ON offline_experiment_arms(org_id,experiment_id) WHERE is_control=1""",
+    """CREATE TABLE offline_experiment_assignments (
+       org_id TEXT NOT NULL, experiment_id TEXT NOT NULL, identity TEXT NOT NULL,
+       arm TEXT NOT NULL, stratum TEXT NOT NULL, randomization_digest TEXT NOT NULL CHECK(length(randomization_digest)=64),
+       assigned_at INTEGER NOT NULL, actor_id TEXT NOT NULL REFERENCES users(id),
+       PRIMARY KEY(org_id,experiment_id,identity),
+       FOREIGN KEY(org_id,experiment_id,arm) REFERENCES offline_experiment_arms(org_id,experiment_id,arm))""",
+    """CREATE TABLE offline_experiment_observations (
+       org_id TEXT NOT NULL, experiment_id TEXT NOT NULL, identity TEXT NOT NULL,
+       request_key TEXT NOT NULL, input_digest TEXT NOT NULL CHECK(length(input_digest)=64),
+       observed_at INTEGER NOT NULL, answered INTEGER NOT NULL CHECK(answered IN (0,1)),
+       converted INTEGER NOT NULL CHECK(converted IN (0,1)),
+       critical TEXT NOT NULL CHECK(critical IN ('none','opt_out_violation','unsafe','consent_violation','privacy_violation')),
+       evidence_ref TEXT NOT NULL, actor_id TEXT NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL,
+       PRIMARY KEY(org_id,experiment_id,identity),
+       UNIQUE(org_id,experiment_id,request_key),
+       FOREIGN KEY(org_id,experiment_id,identity) REFERENCES offline_experiment_assignments(org_id,experiment_id,identity),
+       CHECK(converted=0 OR answered=1))""",
+    """CREATE TABLE offline_experiment_stops (
+       org_id TEXT NOT NULL, experiment_id TEXT NOT NULL, reason TEXT NOT NULL
+       CHECK(reason IN ('critical_violation','manual','planned_end','sample_limit')),
+       evidence_ref TEXT NOT NULL, actor_id TEXT NOT NULL REFERENCES users(id), stopped_at INTEGER NOT NULL,
+       PRIMARY KEY(org_id,experiment_id),
+       FOREIGN KEY(org_id,experiment_id) REFERENCES offline_experiments(org_id,id))""",
+    """CREATE TRIGGER offline_experiment_arm_pin BEFORE INSERT ON offline_experiment_arms
+       WHEN NOT EXISTS (SELECT 1 FROM offline_publications p WHERE p.org_id=NEW.org_id
+       AND p.version_id=NEW.version_id AND p.graph_digest=NEW.graph_digest AND p.manifest_digest=NEW.manifest_digest)
+       OR EXISTS (SELECT 1 FROM offline_experiment_assignments a WHERE a.org_id=NEW.org_id AND a.experiment_id=NEW.experiment_id)
+       BEGIN SELECT RAISE(ABORT,'invalid experiment arm pin'); END""",
+    """CREATE TRIGGER offline_experiment_assignment_stop BEFORE INSERT ON offline_experiment_assignments
+       WHEN EXISTS (SELECT 1 FROM offline_experiment_stops s WHERE s.org_id=NEW.org_id AND s.experiment_id=NEW.experiment_id)
+       OR EXISTS (SELECT 1 FROM offline_suppressions s WHERE s.org_id=NEW.org_id AND s.identity=NEW.identity)
+       BEGIN SELECT RAISE(ABORT,'offline experiment stopped or suppressed'); END""",
+    """CREATE TRIGGER offline_experiment_observation_time BEFORE INSERT ON offline_experiment_observations
+       WHEN NOT EXISTS (SELECT 1 FROM offline_experiment_assignments a WHERE a.org_id=NEW.org_id
+       AND a.experiment_id=NEW.experiment_id AND a.identity=NEW.identity AND a.assigned_at<=NEW.observed_at)
+       BEGIN SELECT RAISE(ABORT,'invalid observation time'); END""",
+    *tuple(
+        f"CREATE TRIGGER {table}_{action.lower()} BEFORE {action} ON {table} "
+        "BEGIN SELECT RAISE(ABORT,'immutable offline experiment record'); END"
+        for table in ("offline_experiments","offline_experiment_arms","offline_experiment_assignments",
+                      "offline_experiment_observations","offline_experiment_stops")
+        for action in ("UPDATE","DELETE")
+    ),
+)
+MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA, GENERATION_SCHEMA, KNOWLEDGE_SCHEMA, RECORDING_SCHEMA, PCM_SCHEMA, PUBLICATION_SCHEMA, CAMPAIGN_SCHEMA, EXPERIMENT_SCHEMA)
 LEDGER = """CREATE TABLE studio_migrations (version INTEGER PRIMARY KEY,
     checksum TEXT NOT NULL, applied_at TEXT NOT NULL)"""
 SIDECARS = ("", "-wal", "-shm", "-journal")
