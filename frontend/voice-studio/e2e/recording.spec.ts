@@ -113,5 +113,40 @@ test('real browser capture, preview, re-record, private upload, WAV import and d
   await expect(d.getByRole('button',{name:'Сохранить оригинал',exact:true})).toHaveCount(0);
   expect((await (await d.request.get(P+'/audio/assets?assignment_id='+assignment.id)).json()).items).toHaveLength(2);
   await d.screenshot({path:info.outputPath('05-permission-denied.png'),fullPage:true});
+  // F08 uses the actual browser-captured WebM and imported WAV via real APIs.
+  await expect(d.getByRole('button',{name:'Обработать PCM',exact:true})).toHaveCount(0);
+  await expect(d.getByRole('button',{name:'Подготовить к публикации',exact:true})).toHaveCount(0);
+  await page.getByRole('button',{name:'Обновить очередь',exact:true}).click();
+  await page.getByRole('button',{name:'Открыть реплику hello',exact:true}).click();
+  const webm=page.locator('.plain-list > li').filter({hasText:original.original_sha256});
+  const wav=page.locator('.plain-list > li').filter({hasText:asset.original_sha256});
+  await webm.getByRole('button',{name:'Обработать PCM',exact:true}).click();
+  await expect(webm.getByRole('button',{name:'Прослушать PCM',exact:true})).toBeVisible();
+  const decoded=await (await page.request.get(P+'/audio/assets/'+original.id+'/processing')).json();
+  expect(['passed','failed']).toContain(decoded.qc_state);
+  expect(decoded.pcm.size).toBeGreaterThan(0);
+  await wav.getByRole('button',{name:'Обработать PCM',exact:true}).click();
+  await expect(wav.getByText('Пройден',{exact:true})).toBeVisible();
+  await wav.getByRole('button',{name:'Прослушать PCM',exact:true}).click();
+  const pcmAudio=wav.getByLabel('Телефонный PCM',{exact:true});
+  await expect(pcmAudio).toBeVisible();
+  await expect.poll(()=>pcmAudio.evaluate((a:HTMLAudioElement)=>a.readyState)).toBeGreaterThanOrEqual(1);
+  await pcmAudio.evaluate(async(a:HTMLAudioElement)=>{await a.play()});
+  await expect.poll(()=>pcmAudio.evaluate((a:HTMLAudioElement)=>a.currentTime)).toBeGreaterThan(0);
+  const bytes=await page.request.get(P+'/audio/assets/'+asset.id+'/pcm');
+  expect(bytes.status()).toBe(200);
+  const processed=await (await page.request.get(P+'/audio/assets/'+asset.id+'/processing')).json();
+  expect(createHash('sha256').update(await bytes.body()).digest('hex')).toBe(processed.pcm.sha256);
+  await page.screenshot({path:info.outputPath('06-f08-qc-pcm.png'),fullPage:true});
+  const prepare=page.waitForResponse(r=>r.url().endsWith('/prepare')&&r.request().method()==='POST');
+  await page.getByRole('button',{name:'Подготовить к публикации',exact:true}).click();
+  const pr=await prepare;expect(pr.status()).toBe(200);
+  const manifest=await pr.json();
+  expect(manifest.published).toBe(false);
+  expect(manifest.entries.find((e:{utterance_id:string})=>e.utterance_id==='hello').pcm_sha256).toBeTruthy();
+  await expect(page.getByTestId('audio-manifest').getByText(/Не опубликовано/)).toBeVisible();
+  await expect(page.getByTestId('audio-manifest').getByText(manifest.digest,{exact:false})).toBeVisible();
+  await page.screenshot({path:info.outputPath('07-f08-manifest.png'),fullPage:true});
+
  }finally{await dictor.close()}
 });
