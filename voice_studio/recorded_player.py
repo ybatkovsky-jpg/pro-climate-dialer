@@ -73,6 +73,8 @@ class RecordedResponsePlayer:
                 raise asyncio.CancelledError
             async with asyncio.timeout(self._timeout):
                 await self._sink.write(clip.data[offset:offset+320])
+            if self._closed or self._generation!=generation:
+                raise PlaybackError("playback_cancellation_stalled")
             frames+=1
         return PlaybackResult("delivered",frames)
 
@@ -111,6 +113,11 @@ class RecordedResponsePlayer:
                         self._closed=True
                         task.add_done_callback(self._observe)
                         raise PlaybackError("playback_cancellation_stalled")
+                    if not task.cancelled():
+                        self._closed=True
+                        self._observe(task)
+                        await self._flush()
+                        raise PlaybackError("playback_cancellation_stalled")
                 if not task.cancelled() and task.exception() is not None:
                     self._closed=True
                 await self._flush()
@@ -144,6 +151,8 @@ class RecordedResponsePlayer:
             await self._stop(close=False)
             raise
         except Exception as exc:
+            if generation!=self._generation:
+                return PlaybackResult("interrupted",0)
             self._closed=True
             await self._stop(close=True)
             raise PlaybackError("sink_error") from exc
