@@ -12,7 +12,7 @@ export const nav: {id:Section;label:string;mark:string;roles:Role[];stage?:strin
  {id:'campaigns',label:'Кампании',mark:'▣',roles:operations,stage:'F11'},
  {id:'history',label:'История звонков',mark:'◷',roles:operations,stage:'F13'},
  {id:'experience',label:'База опыта',mark:'▧',roles:operations,stage:'F13'},
- {id:'lab',label:'Лаборатория продаж',mark:'◇',roles:operations,stage:'F12–F14'},
+ {id:'lab',label:'Эксперименты',mark:'◇',roles:operations,stage:'F12'},
  {id:'knowledge',label:'База знаний',mark:'▥',roles:operations,stage:'F06'},
  {id:'finance',label:'Финансы',mark:'₽',roles:leaders,stage:'F15'},
  {id:'crm',label:'Интеграции с системой учёта',mark:'↔',roles:leaders,stage:'F15'},
