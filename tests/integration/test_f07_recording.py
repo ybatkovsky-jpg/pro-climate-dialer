@@ -230,7 +230,7 @@ def test_migration_v5_to_v6(tmp_path):
     org,owner=bootstrap(old,"Synthetic","owner",PW)
     with old.connection(write=True) as conn:
         draft=repo.create_scenario(conn,owner,org,"Preserved",str(uuid4()))
-    new=StudioDB(old.path,protected=protected);new.initialize();new.initialize()
+    new=StudioDB(old.path,protected=protected,migrations=MIGRATIONS[:6]);new.initialize();new.initialize()
     with new.connection() as conn:
         assert repo.draft_result(repo.scoped_scenario(conn,owner,draft["id"]),repo.get_draft(conn,repo.scoped_scenario(conn,owner,draft["id"])))==draft
         assert conn.execute("PRAGMA user_version").fetchone()[0]==6
