@@ -15,7 +15,7 @@ export const nav: {id:Section;label:string;mark:string;roles:Role[];stage?:strin
  {id:'lab',label:'Лаборатория продаж',mark:'◇',roles:operations,stage:'F12–F14'},
  {id:'knowledge',label:'База знаний',mark:'▥',roles:operations,stage:'F06'},
  {id:'finance',label:'Финансы',mark:'₽',roles:leaders,stage:'F15'},
- {id:'crm',label:'Интеграции CRM',mark:'↔',roles:leaders,stage:'F15'},
+ {id:'crm',label:'Интеграции с системой учёта',mark:'↔',roles:leaders,stage:'F15'},
  {id:'settings',label:'Настройки',mark:'⚙',roles:leaders,stage:'Последующие этапы'},
 ];
 export function canEdit(role:Role) { return operations.includes(role); }

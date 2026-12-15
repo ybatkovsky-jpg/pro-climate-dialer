@@ -32,8 +32,9 @@ with tempfile.TemporaryDirectory(prefix="studio-f03-") as directory:
         db.execute("INSERT INTO organizations VALUES(?,?)",(other,"Вторая учебная компания"))
         db.execute("INSERT INTO memberships VALUES(?,?,?,1)",(other,owner,"owner"))
         encoded = password_hash("synthetic-f03-password")
-        for role in ("admin","manager","dictor"):
+        for login, role in (("studio-admin","admin"),("studio-manager","manager"),("studio-dictor","dictor"),
+                            ("studio-expiry","owner"),("studio-network","owner")):
             user = str(uuid4())
-            db.execute("INSERT INTO users VALUES(?,?,?,1)",(user,"studio-"+role,encoded))
+            db.execute("INSERT INTO users VALUES(?,?,?,1)",(user,login,encoded))
             db.execute("INSERT INTO memberships VALUES(?,?,?,1)",(org,user,role))
     subprocess.run([sys.executable, "-m", "voice_studio.app"], check=True, env=env)

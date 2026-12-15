@@ -2,11 +2,11 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, ApiError, errorText, type Me, type Organization } from './api';
 import { nav, roleNames, type Section } from './navigation';
 
-function Problem({error}:{error:unknown}) {
+export function Problem({error}:{error:unknown}) {
   if (!error) return null;
   return <div className="notice error" role="alert">{errorText(error)}{error instanceof ApiError && error.requestId && <small>Код обращения: {error.requestId}</small>}</div>;
 }
-function Login({onLogin}:{onLogin:()=>Promise<void>}) {
+function Login({onLogin,notice}:{onLogin:()=>Promise<void>;notice:string}) {
   const [login,setLogin]=useState(''), [password,setPassword]=useState('');
   const [busy,setBusy]=useState(false), [error,setError]=useState<unknown>(null);
   async function submit(event:FormEvent) {
@@ -15,20 +15,22 @@ function Login({onLogin}:{onLogin:()=>Promise<void>}) {
     try { await api('/auth/login',{method:'POST',body:{login,password}});setPassword('');await onLogin(); }
     catch(e){setError(e);}finally{setBusy(false);}
   }
-  return <main className="login-page"><section className="login-intro"><div className="brand"><span className="brand-mark" aria-hidden="true">П</span><div>Про Климат<small>Студия сценариев</small></div></div><div><p className="eyebrow">Рабочее пространство</p><h1>Управление голосовыми сценариями</h1><p>Создавайте и согласовывайте технологию общения с клиентами. Сейчас доступен офлайн-контур.</p></div><span className="login-foot">Защищённый доступ · Без реальных звонков</span></section><section className="login-right"><form className="panel login-form" onSubmit={submit}><p className="eyebrow">Доступ к системе</p><h2>Вход в приложение</h2><p className="muted">Используйте учётную запись вашей организации.</p><Problem error={error}/><label htmlFor="login">Логин</label><input id="login" autoComplete="username" required minLength={3} maxLength={64} pattern="[a-z0-9][a-z0-9_.\-]{2,63}" value={login} onChange={e=>setLogin(e.target.value)}/><label htmlFor="password">Пароль</label><input id="password" type="password" autoComplete="current-password" required minLength={12} maxLength={128} value={password} onChange={e=>setPassword(e.target.value)}/><button className="primary" disabled={busy}>{busy?'Вход…':'Войти'}</button><p className="muted fine">Учётные записи создаёт администратор. Самостоятельная регистрация недоступна.</p></form></section></main>;
+  return <main className="login-page"><section className="login-intro"><div className="brand"><span className="brand-mark" aria-hidden="true">П</span><div>Про Климат<small>Студия сценариев</small></div></div><div><p className="eyebrow">Рабочее пространство</p><h1>Управление голосовыми сценариями</h1><p>Создавайте и согласовывайте технологию общения с клиентами. Сейчас доступен офлайн-контур.</p></div><span className="login-foot">Защищённый доступ · Без реальных звонков</span></section><section className="login-right"><form className="panel login-form" onSubmit={submit}><p className="eyebrow">Доступ к системе</p><h2>Вход в приложение</h2><p className="muted">Используйте учётную запись вашей организации.</p>{notice&&<p role="status" className="notice">{notice}</p>}<Problem error={error}/><label htmlFor="login">Логин</label><input id="login" autoComplete="username" required minLength={3} maxLength={64} pattern="[a-z0-9][a-z0-9_.\-]{2,63}" value={login} onChange={e=>setLogin(e.target.value)}/><label htmlFor="password">Пароль</label><input id="password" type="password" autoComplete="current-password" required minLength={12} maxLength={128} value={password} onChange={e=>setPassword(e.target.value)}/><button className="primary" disabled={busy}>{busy?'Вход…':'Войти'}</button><p className="muted fine">Учётные записи создаёт администратор. Самостоятельная регистрация недоступна.</p></form></section></main>;
 }
 export function App() {
   const [me,setMe]=useState<Me|null>(null), [orgs,setOrgs]=useState<Organization[]>([]);
   const [orgId,setOrgId]=useState(''), [loading,setLoading]=useState(true), [error,setError]=useState<unknown>(null);
   const [section,setSection]=useState<Section>('home'), [busy,setBusy]=useState(false), [message,setMessage]=useState('');
   const mainRef=useRef<HTMLElement>(null), first=useRef(true);
-  async function refresh() {
+  const [sessionNotice,setSessionNotice]=useState('');
+  function clearSession(notice='') {setMe(null);setOrgs([]);setOrgId('');setSection('home');setMessage('');setSessionNotice(notice);}
+  async function refresh():Promise<boolean> {
     setError(null);
     try {
       const identity=await api<Me>('/me');
       const result=await api<{items:Organization[]}>('/organizations');
-      setMe(identity);setOrgs(result.items);setOrgId(old=>result.items.some(o=>o.id===old)?old:result.items[0]?.id??'');
-    }catch(e){if(e instanceof ApiError && e.status===401){setMe(null);setOrgs([]);setOrgId('');}else setError(e);}
+      setMe(identity);setOrgs(result.items);setOrgId(old=>result.items.some(o=>o.id===old)?old:result.items[0]?.id??'');return true;
+    }catch(e){if(e instanceof ApiError && e.status===401){clearSession();}else {clearSession();setError(e);}return false;}
     finally{setLoading(false);}
   }
   useEffect(()=>{void refresh()},[]);
@@ -40,13 +42,13 @@ export function App() {
     if(busy)return;setBusy(true);setError(null);setMessage('');
     try {
       await api('/auth/'+action,{method:'POST'});
-      if(action==='logout'){setMe(null);setOrgs([]);setOrgId('');setSection('home');}
-      else {await refresh();setMessage('Сеанс обновлён.');}
-    }catch(e){if(e instanceof ApiError && e.status===401){setMe(null);setOrgs([]);setOrgId('');}else setError(e);}
+      if(action==='logout'){clearSession('Вы вышли из приложения.');}
+      else {if(await refresh())setMessage('Сеанс обновлён.');}
+    }catch(e){if(e instanceof ApiError && e.status===401){clearSession('Сеанс завершён. Войдите снова.');}else setError(e);}
     finally{setBusy(false);}
   }
   if(loading) return <main className="center"><p role="status">Проверяем сеанс…</p></main>;
   if(!me && error) return <main className="center"><section className="panel"><h1>Подключение недоступно</h1><Problem error={error}/><button className="primary" onClick={()=>{setLoading(true);void refresh()}}>Повторить</button></section></main>;
-  if(!me) return <Login onLogin={async()=>{setSection('home');await refresh();}}/>;
+  if(!me) return <Login notice={sessionNotice} onLogin={async()=>{setSessionNotice('');setSection('home');await refresh();}}/>;
   return <div className="shell"><a className="skip" href="#main">К основному содержанию</a><aside className="sidebar"><div className="brand"><span className="brand-mark" aria-hidden="true">П</span><div>Про Климат<small>Студия сценариев</small></div></div><div className="org-box"><label htmlFor="org">Организация</label><select id="org" value={orgId} onChange={e=>{setOrgId(e.target.value);setSection('home');setError(null);setMessage('')}}>{orgs.length===0&&<option value="">Нет доступных организаций</option>}{orgs.map(o=><option key={o.id} value={o.id}>{o.name}</option>)}</select>{org&&<span className="role-label">{roleNames[org.role]}</span>}</div><nav aria-label="Основное меню">{allowed.map(n=><button type="button" key={n.id} className={'nav-link '+(selected?.id===n.id?'active':'')} aria-current={selected?.id===n.id?'page':undefined} onClick={()=>{setSection(n.id);setError(null);setMessage('')}}><span className="nav-mark" aria-hidden="true">{n.mark}</span>{n.label}</button>)}</nav><div className="sidebar-foot">Офлайн-контур<br/><small>Телефония не подключена</small></div></aside><div className="workspace"><header className="topbar"><div><span className="muted fine">Рабочее пространство</span><strong>{org?.name??'Нет организации'}</strong></div><div className="account"><span className="account-name">{me.login}</span><button className="secondary compact" onClick={()=>void sessionAction('rotate')} disabled={busy}>Обновить сеанс</button><button className="secondary compact" onClick={()=>void sessionAction('logout')} disabled={busy}>Выйти</button></div></header><main id="main" ref={mainRef} tabIndex={-1} className="main"><header className="page-header"><div><p className="eyebrow">Студия сценариев</p><h1>{selected?.label??'Рабочий стол'}</h1></div><span className="pill">Без звонков</span></header><Problem error={error}/>{message&&<p role="status" className="notice">{message}</p>}{!org?<section className="panel"><h2>Нет доступных организаций</h2><p>Обратитесь к администратору для получения доступа.</p></section>:selected?.id==='home'?<section className="panel"><h2>Рабочее пространство</h2><p>Вы вошли как {me.login}. Роль: {roleNames[org.role]}.</p><p className="muted">Рабочие экраны сценариев появятся в следующем срезе.</p></section>:<section className="panel"><h2>Раздел в разработке</h2><p>Раздел реализуется в следующих этапах{selected?.stage?' ('+selected.stage+')':''}.</p><p className="muted">Действия пока недоступны. Реальные звонки не запускаются.</p></section>}</main></div></div>;
 }

@@ -59,3 +59,25 @@ test('invalid credentials and lost network are not success',async({page})=>{
   await expect(page.getByRole('alert')).toContainText('Нет связи с сервером');
   await expect(page.getByRole('heading',{name:'Вход в приложение'})).toBeVisible();
 });
+
+test('revoked session is cleared without a false rotation success',async({page,context})=>{
+  await login(page,'studio-expiry');
+  const second=await context.browser()!.newContext({baseURL:'http://localhost:5173'});
+  try {
+    const other=await second.newPage();await login(other,'studio-expiry');
+    await page.getByRole('button',{name:'Обновить сеанс'}).click();
+    await expect(page.getByRole('heading',{name:'Вход в приложение'})).toBeVisible();
+    await expect(page.getByRole('status')).toContainText('Сеанс завершён');
+  } finally {await second.close();}
+});
+test('failed logout does not claim that session ended',async({page})=>{
+  await login(page,'studio-network');
+  await page.route('**/studio/api/v1/auth/logout',r=>r.abort());
+  await page.getByRole('button',{name:'Выйти',exact:true}).click();
+  await expect(page.getByRole('alert')).toContainText('Нет связи с сервером');
+  await expect(page.getByRole('heading',{name:'Рабочий стол',exact:true})).toBeVisible();
+  expect((await page.request.get('/studio/api/v1/me')).status()).toBe(200);
+  await page.unroute('**/studio/api/v1/auth/logout');
+  await page.getByRole('button',{name:'Выйти',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'Вход в приложение'})).toBeVisible();
+});
