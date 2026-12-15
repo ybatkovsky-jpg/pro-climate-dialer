@@ -138,7 +138,8 @@ class D01Stand:
         self.monkeypatch.setenv("STAGING_SMOKE_CRM_DEAL_ID", self.args.crm_deal_id)
         self.provider_calls = []
         self.crm_calls = []
-        self.comments = {}
+        if self.shared_sessions is None:
+            self.comments = {}
         self.native = NativeModel()
         self.peer = SwitchPeer(directory, reject_originate=case == "originate_rejected")
         self._esl = await asyncio.start_server(self.peer.handle, "127.0.0.1", 0)
@@ -196,8 +197,9 @@ class D01Stand:
             assert smoke_crm.state(ProviderStateStore(self.args.state), self.peer.uuid) == "sending"
             assert data["fields"]["ENTITY_ID"] == CRM_DEAL_ID
             assert self.args.call not in data["fields"]["COMMENT"]
-            self.comments[COMMENT_ID] = {**data["fields"], "ID": COMMENT_ID}
-            result = COMMENT_ID
+            receipt = COMMENT_ID if self.shared_sessions is None else str(91 + len(self.comments))
+            self.comments[receipt] = {**data["fields"], "ID": receipt}
+            result = receipt
         elif method == "crm.timeline.comment.get":
             result = dict(self.comments[data["id"]])
         else:
