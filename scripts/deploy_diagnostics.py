@@ -14,6 +14,7 @@ from pathlib import Path
 
 from core.deploy_checks import APP_VERSION, REQUIRED_SECRETS
 from scripts.db_backup import table_counts
+from core.private_storage import private_database
 
 
 def default_state_path():
@@ -49,13 +50,14 @@ def collect(state_db=None, record_dir=None, environ=None):
     }
     if state.is_file():
         try:
-            conn = sqlite3.connect(f"file:{state.as_posix()}?mode=ro", uri=True, timeout=30)
+            safe = private_database(state)
+            conn = sqlite3.connect(safe.as_uri() + "?mode=ro", uri=True, timeout=30)
             try:
                 report["integrity"] = conn.execute("PRAGMA integrity_check").fetchone()[0]
                 report["tables"] = table_counts(conn)
             finally:
                 conn.close()
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, OSError, ValueError) as exc:
             report["db_error"] = type(exc).__name__
     report["ok"] = bool(state.is_file()) and report.get("integrity") == "ok" and "db_error" not in report
     return report
