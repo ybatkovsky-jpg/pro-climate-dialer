@@ -356,6 +356,15 @@ from scripts import db_backup as b
 state, target, point, overwrite = sys.argv[1:]
 original_replace = os.replace
 original_publish = b._publish
+original_link = os.link
+
+def link(src, dst, *args, **kwargs):
+    result = original_link(src, dst, *args, **kwargs)
+    if point == 'link-db' and str(dst) == target:
+        os._exit(73)
+    if point == 'link-manifest' and str(dst) == target + '.json':
+        os._exit(73)
+    return result
 
 def replace(src, dst, *args, **kwargs):
     result = original_replace(src, dst, *args, **kwargs)
@@ -373,6 +382,7 @@ def publish(src, dst, **kwargs):
         os._exit(73)
 
 os.replace = replace
+os.link = link
 b._publish = publish
 b.backup(state, target, overwrite=overwrite == '1')
 """
@@ -383,6 +393,8 @@ b.backup(state, target, overwrite=overwrite == '1')
 
 
 @pytest.mark.parametrize("overwrite,point,expected", [
+    (False, "link-db", "new"),
+    (False, "link-manifest", "new"),
     (False, "publish-db", "new"),
     (False, "publish-manifest", "new"),
     (True, "stash-db", "previous"),
@@ -1065,3 +1077,49 @@ async def test_d06_pause_serializes_with_inflight_reservation(
         with pytest.raises(RuntimeError, match="paused for rollback"):
             with store.transaction() as st:
                 st.active = (str(uuid4()), "test", "revision")
+
+
+def test_d06_repair_rejects_third_link_after_interrupted_publication(deploy_env, tmp_path):
+    state, _ = deploy_env
+    _seed(state)
+    target = tmp_path / "backup.sqlite"
+    _crash_publication(state, target, "link-db", False)
+    db_backup.unlock(target)
+    extra = tmp_path / "unrelated-link.sqlite"
+    os.link(target, extra)
+    before = target.read_bytes()
+    with pytest.raises(PermissionError, match="unexpected publication links"):
+        db_backup.repair(target)
+    assert target.read_bytes() == extra.read_bytes() == before
+    assert target.stat().st_nlink == 3
+    assert db_backup._pending(target)
+    extra.unlink()
+    assert db_backup.repair(target)["ok"]
+    assert db_backup.verify(target)["ok"]
+
+
+def test_d06_cleanup_failure_keeps_repair_journal(deploy_env, tmp_path, monkeypatch):
+    state, _ = deploy_env
+    target = tmp_path / "backup.sqlite"
+    db_backup.backup(state, target)
+    _seed(state)
+    before = db_backup.sha256_file(state)
+    previous = Path(str(target) + ".prev")
+    original = Path.unlink
+
+    def fail(path, *args, **kwargs):
+        if path == previous:
+            raise PermissionError("injected cleanup failure")
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", fail)
+        with pytest.raises(PermissionError, match="cleanup failure"):
+            db_backup.backup(state, target, overwrite=True)
+    assert db_backup._journal_path(target).exists()
+    assert previous.exists()
+    assert not db_backup.verify(target)["ok"]
+    assert db_backup.repair(target) == {"ok": True, "repaired": True, "generation": "new"}
+    assert db_backup.verify(target)["tables"]["calls"] == 1
+    assert not db_backup._pending(target)
+    assert db_backup.sha256_file(state) == before
