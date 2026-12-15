@@ -3,7 +3,7 @@ from fastapi import APIRouter, Query, Request
 from pydantic import Field, field_validator
 from .api import PREFIX, StrictModel, authenticated, path_id
 from .graph import UUIDText
-from . import auth, experiments as e
+from . import auth, experiments as e, experience
 from .campaigns import clean, LEADERS, READERS
 import time
 
@@ -61,7 +61,12 @@ def experiment_router(store):
     def observe(experiment_id:str,body:e.Observation,request:Request):
         authenticated(store,request,mutation=True)
         with store.connection(write=True) as conn:
-            return e.observe(conn,actor(conn,request,True),path_id(experiment_id),body,request.state.request_id)
+            user=actor(conn,request,True)
+            eid=path_id(experiment_id)
+            result=e.observe(conn,user,eid,body,request.state.request_id)
+            experience.collect_safely(conn,user,result["org_id"],request.state.request_id,
+                                      experience.collect_observation,eid,body.identity)
+            return result
 
     @r.post("/experiments/{experiment_id}/stop")
     def stop(experiment_id:str,body:Stop,request:Request):
