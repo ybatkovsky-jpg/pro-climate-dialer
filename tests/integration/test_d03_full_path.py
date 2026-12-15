@@ -5,6 +5,8 @@ D06_SESSIONS=1 (default smoke), 10, 104 for the extended series.
 """
 import os
 import time
+import json
+from pathlib import Path
 
 import pytest
 import pytest_asyncio
@@ -682,6 +684,18 @@ async def test_d06_slot_exhaustion_and_reuse(tmp_path, monkeypatch, environment)
     assert stand._esl is None
 
 
+
+def _recovery_metrics(name, record):
+    """Emit measured timing only after the accepted scenario assertions pass."""
+    root = os.getenv("D06_METRICS_DIR")
+    if root:
+        path = Path(root)
+        path.mkdir(parents=True, exist_ok=True)
+        target = path / (name + ".json")
+        target.write_text(json.dumps(record, indent=2, allow_nan=False), encoding="utf-8")
+    print("D06_RECOVERY " + json.dumps(record, allow_nan=False))
+
+
 async def _wait_child_marker(process, marker, log):
     import asyncio
     deadline = asyncio.get_running_loop().time() + 20
@@ -783,7 +797,9 @@ asyncio.run(main())
         snapshot = outbound_session.current()
         assert snapshot["session_uuid"] == uid and snapshot["phase"] == "acknowledged"
         assert budget.summary("test")["reserved_micro"] == 5000000
+        kill_at = time.perf_counter()
         await _kill_child(process)
+        killed_at = time.perf_counter()
         assert process.returncode != 0
 
         # A new ESL client represents the restarted process. Its durable guard
@@ -799,9 +815,15 @@ asyncio.run(main())
         assert response.status_code == 200 and response.json()["session"] == snapshot
         decisions = [(409, "channel_exists"), (503, "unavailable"),
                      (503, "unavailable"), (200, "released")]
+        timings = []
         for index, (status, decision) in enumerate(decisions, 1):
+            request_at = time.perf_counter()
             response = await api_client.post("/api/call/reconcile/" + uid, headers=headers)
             assert response.status_code == status
+            timings.append({"status": status, "decision": decision,
+                            "latency_ms": round((time.perf_counter()-request_at)*1000, 3)})
+            if decision == "released":
+                released_at = time.perf_counter()
             result = response.json() if status == 200 else response.json()["detail"]
             assert result["decision"] == decision and result["session_uuid"] == uid
             assert peer.commands == commands + ["uuid_exists " + uid] * index
@@ -832,6 +854,12 @@ asyncio.run(main())
         assert outbound_session.current()["session_uuid"] == uid2
         # Explicit new admission is allowed; reconciliation itself never dials.
         assert sum(c.startswith("originate ") for c in peer.commands) == 1
+        _recovery_metrics("a02-restart", {"ok": True, "scenario": "real_process_kill_a02",
+            "kill_ms": round((killed_at-kill_at)*1000, 3),
+            "kill_to_release_ms": round((released_at-kill_at)*1000, 3),
+            "kill_to_new_admission_ms": round((time.perf_counter()-kill_at)*1000, 3),
+            "decisions": timings, "original_originate": 1, "duplicate_originate": 0,
+            "terminal_records": 1, "crm_writes": 0, "old_slot_released": True})
     finally:
         await _kill_child(process)
         await stand.close_session()
@@ -911,7 +939,9 @@ asyncio.run(main())
         with store.transaction() as st:
             assert st.active is not None and st.active[0] == uid
         assert process.poll() is None
+        kill_at = time.perf_counter()
         await _kill_child(process)
+        killed_at = time.perf_counter()
         assert process.returncode != 0
         await asyncio.wait_for(peer.peer_task, 5)
         commands = list(peer.commands)
@@ -919,6 +949,7 @@ asyncio.run(main())
         assert not any(c.startswith("uuid_kill ") for c in commands)
         with pytest.raises(staging_smoke.SmokeFailure) as error:
             await asyncio.wait_for(staging_smoke.run(stand.args), 5)
+        blocked_at = time.perf_counter()
         assert "unreconciled session" in str(error.value.__cause__)
         assert peer.commands == commands
         with store.transaction() as st:
@@ -931,6 +962,12 @@ asyncio.run(main())
         assert VoiceBudget(stand.args.state).summary("test")["reserved_micro"] == 5000000
         assert smoke_crm.state(store, uid) is None
         assert not stand.crm_calls
+        _recovery_metrics("d01-restart", {"ok": True, "scenario": "real_process_kill_d01",
+            "kill_ms": round((killed_at-kill_at)*1000, 3),
+            "kill_to_retry_block_ms": round((blocked_at-kill_at)*1000, 3),
+            "original_originate": 1, "duplicate_originate": 0, "crm_writes": 0,
+            "old_slot_released": False, "recovery_ms": None,
+            "outcome": "unresolved_slot_retained"})
     finally:
         await _kill_child(process)
         await stand.close_session()
