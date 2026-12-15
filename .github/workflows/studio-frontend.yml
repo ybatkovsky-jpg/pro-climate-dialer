@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 jobs:
-  lock-bootstrap:
+  chromium-linux:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -15,7 +15,27 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: frontend/voice-studio/.nvmrc
-      - name: Generate initial lockfile only (not build acceptance)
+          cache: npm
+          cache-dependency-path: frontend/voice-studio/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r ../../requirements.txt
+      - name: Verify pinned toolchain and build
         run: |
-          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
-          node -e 'for(const l of require("fs").readFileSync("package-lock.json","utf8").split("\n")) console.log("STUDIO_LOCK:"+l)'
+          test "$(node -v)" = "v22.16.0"
+          test "$(npm -v)" = "10.9.2"
+          npm ci --no-audit --no-fund
+          npm run build
+      - run: npx playwright install --with-deps chromium
+      - name: Real Studio API browser tests
+        run: npm test
+      - name: Publish browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-browser-${{ github.run_id }}
+          path: |
+            frontend/voice-studio/playwright-report/
+            frontend/voice-studio/test-results/
+          if-no-files-found: warn
