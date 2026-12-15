@@ -49,6 +49,14 @@ with tempfile.TemporaryDirectory(prefix="studio-f03-") as directory:
             user = str(uuid4())
             db.execute("INSERT INTO users VALUES(?,?,?,1)",(user,login,encoded))
             db.execute("INSERT INTO memberships VALUES(?,?,?,1)",(experience_org,user,role))
+        # F14 review fixtures must not affect earlier recording or experiment queues.
+        proposal_org = str(uuid4())
+        db.execute("INSERT INTO organizations VALUES(?,?)",(proposal_org,"Учебная компания F14"))
+        for login, role in (("studio-proposal-owner","owner"),("studio-proposal-dictor","dictor"),
+                            ("studio-proposal-manager","manager"),("studio-proposal-admin","admin")):
+            user = str(uuid4())
+            db.execute("INSERT INTO users VALUES(?,?,?,1)",(user,login,encoded))
+            db.execute("INSERT INTO memberships VALUES(?,?,?,1)",(proposal_org,user,role))
         for login, role in (("studio-admin","admin"),("studio-manager","manager"),("studio-dictor","dictor"),
                             ("studio-expiry","owner"),("studio-network","owner"),
                             ("studio-visual","owner"),("studio-errors","owner"),
