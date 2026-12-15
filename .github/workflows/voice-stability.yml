@@ -173,19 +173,24 @@ jobs:
         run: python -m scripts.test_c01_reverse
 
   d06-long:
-    if: github.event_name == 'workflow_dispatch'
+    # Explicit opt-in calibration push also works on the development branch
+    # before workflow_dispatch is registered on the default branch.
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[d06-calibration]'))
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        include: >-
+          ${{ github.event_name == 'workflow_dispatch'
+          && fromJSON(format('[{{"os":"windows-latest","sessions":{0},"history":"{1}"}},{{"os":"ubuntu-latest","sessions":{0},"history":"{1}"}}]', inputs.sessions, inputs.history))
+          || fromJSON('[{"os":"windows-latest","sessions":100,"history":"stream"},{"os":"windows-latest","sessions":500,"history":"stream"},{"os":"windows-latest","sessions":1000,"history":"stream"},{"os":"windows-latest","sessions":1000,"history":"memory"},{"os":"ubuntu-latest","sessions":1000,"history":"stream"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     env:
-      D06_SESSIONS_INPUT: ${{ inputs.sessions }}
-      D06_OVERLOAD_INPUT: ${{ inputs.overload }}
-      D06_FAULT_INPUT: ${{ inputs['fault-rounds'] }}
-      D06_RESTART_INPUT: ${{ inputs['restart-rounds'] }}
-      D06_HISTORY_MODE: ${{ inputs.history }}
+      D06_SESSIONS_INPUT: ${{ matrix.sessions }}
+      D06_OVERLOAD_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.overload || 64 }}
+      D06_FAULT_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs['fault-rounds'] || 3 }}
+      D06_RESTART_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs['restart-rounds'] || 3 }}
+      D06_HISTORY_MODE: ${{ matrix.history }}
       D06_PROFILE: '1'
     steps:
       - uses: actions/checkout@v4
@@ -201,6 +206,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: d06-long-${{ runner.os }}-${{ inputs.sessions }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: d06-long-${{ runner.os }}-${{ matrix.sessions }}-${{ matrix.history }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: d06-long-results/
           if-no-files-found: error
