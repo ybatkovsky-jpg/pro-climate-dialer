@@ -24,7 +24,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install -r ../../requirements.txt
+      - name: Install Studio browser test dependencies
+        run: |
+          python -m pip install -r ../../requirements-test.txt
+          python -m pip check
+          python -c "import numpy; assert numpy.__version__ == '2.3.5'"
       - name: Verify pinned toolchain and build
         run: |
           test "$(node -v)" = "v22.16.0"
