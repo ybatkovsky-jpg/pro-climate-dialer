@@ -3,7 +3,7 @@
 Operator-facing tool; never talks to the network and never modifies the source
 database. Uses the D02 private-storage contract (private 0700 parent, 0600
 files, st_nlink == 1, no symlinks on POSIX) and publishes a backup/manifest
-pair atomically, refusing to overwrite the source database or its sidecars.
+pair with a recoverable publication journal, refusing to overwrite the source database or its sidecars.
 """
 import argparse
 import hashlib
@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from core.private_storage import checked_path, private_database, private_fd, private_parent
+from core.private_storage import checked_path, private_database, private_fd, private_parent, read_json, write_json
 
 FORMAT = "d04-sqlite-backup-v1"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -81,7 +81,8 @@ def _canonical(path):
 
 def _reject_conflicts(out_path, manifest, state_path):
     protected = [state_path] + [Path(str(state_path) + suffix) for suffix in SIDECARS]
-    for target in (out_path, manifest):
+    for target in (out_path, manifest, _lock_path(out_path), _journal_path(out_path),
+                   Path(str(out_path) + '.prev'), Path(str(manifest) + '.prev')):
         for source in protected:
             if _same_target(target, source) or _canonical(target) == _canonical(source):
                 raise ValueError(
@@ -187,6 +188,163 @@ def _publish(temp, target, *, overwrite):
     temp.unlink()
 
 
+
+def _journal_path(out_path):
+    return Path(str(out_path) + ".pending")
+
+
+def _previous_paths(out_path):
+    return (Path(str(out_path) + ".prev"), Path(str(manifest_path(out_path)) + ".prev"))
+
+
+def _sync_directory(path):
+    if os.name == "posix":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _sync_file(path):
+    fd = private_fd(path, os.O_RDWR)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _pending(out_path):
+    return any(os.path.lexists(p) for p in (_journal_path(out_path), *_previous_paths(out_path)))
+
+
+def _digest_matches(path, digest):
+    if not os.path.lexists(path):
+        return False
+    _require_private(path)
+    return sha256_file(path) == digest
+
+
+def _journal(out_path):
+    value = read_json(_journal_path(out_path))
+    if not isinstance(value, dict) or set(value) != {"version", "target", "source", "new", "old", "temps"}:
+        raise ValueError("invalid publication journal")
+    if value["version"] != 1 or value["target"] != str(out_path):
+        raise ValueError("publication journal target mismatch")
+    source = checked_path(value["source"])
+    _reject_conflicts(out_path, manifest_path(out_path), source)
+    for pair in (value["new"], value["old"]):
+        if pair is None and pair is value["old"]:
+            continue
+        if not isinstance(pair, list) or len(pair) != 2 or not all(
+                isinstance(v, str) and SHA256_RE.fullmatch(v) for v in pair):
+            raise ValueError("invalid journal digest")
+    if value["new"] is None:
+        raise ValueError("missing new publication digest")
+    temps = value["temps"]
+    if not isinstance(temps, list) or len(temps) != 2:
+        raise ValueError("invalid publication temp paths")
+    for name, prefix in zip(temps, ("backup", "manifest")):
+        if not isinstance(name, str) or not re.fullmatch(r"\.d04-" + prefix + r"-[0-9a-f]{32}\.tmp", name):
+            raise ValueError("invalid publication temp name")
+        candidate = out_path.parent / name
+        if any(_same_target(candidate, item) or _canonical(candidate) == _canonical(item)
+               for item in (source, *(Path(str(source) + suffix) for suffix in SIDECARS))):
+            raise ValueError("publication temp overlaps source")
+    return value
+
+
+def _verify_candidate(db_path, json_path, out_path):
+    """Validate actual candidate bytes against the original manifest, never mint one."""
+    with tempfile.TemporaryDirectory(prefix="d04-repair-") as directory:
+        copy = Path(directory) / "candidate.sqlite"
+        for source, dest in ((db_path, copy), (json_path, manifest_path(copy))):
+            with os.fdopen(private_fd(source, os.O_RDONLY), "rb") as src:
+                with os.fdopen(private_fd(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "wb") as dst:
+                    while chunk := src.read(1024 * 1024):
+                        dst.write(chunk)
+        record = read_json(manifest_path(copy))
+        if record.get("backup") != str(out_path):
+            raise ValueError("candidate manifest target mismatch")
+        result = verify(copy)
+        if not result["ok"]:
+            raise ValueError("candidate pair failed verification: " + "; ".join(result["problems"]))
+
+
+def _recover_locked(out_path, *, prefer_previous=False):
+    """Recover using the pre-publication journal. Caller owns the target lock."""
+    manifest = manifest_path(out_path)
+    journal = _journal(out_path)
+    previous = _previous_paths(out_path)
+    temps = tuple(out_path.parent / name for name in journal["temps"])
+    targets = (out_path, manifest)
+    # Reject unexpected bytes before mutating anything. Never overwrite an
+    # unrelated or tampered artifact even when the other generation is valid.
+    for i in range(2):
+        allowed = {journal["new"][i]}
+        if journal["old"] is not None:
+            allowed.add(journal["old"][i])
+        for path in (targets[i], previous[i], temps[i]):
+            if os.path.lexists(path):
+                _require_private(path)
+                if sha256_file(path) not in allowed:
+                    raise ValueError("publication artifact digest mismatch")
+    def locate(digests):
+        if digests is None:
+            return None
+        found = [next((p for p in choices if _digest_matches(p, digest)), None)
+                 for choices, digest in zip(zip(targets, previous, temps), digests)]
+        return found if all(found) else None
+
+    new, old = locate(journal["new"]), locate(journal["old"])
+    # Overwrites roll back to the previously verified generation unless the
+    # new pair is already fully committed. First publications roll forward.
+    committed = all(_digest_matches(p, h) for p, h in zip(targets, journal["new"]))
+    chosen = old if old and (prefer_previous or not committed) else new
+    if chosen is None:
+        raise ValueError("no complete journaled publication generation")
+    _verify_candidate(*chosen, out_path)
+    # Copy, not move, candidates to retain recovery evidence if repair itself
+    # is interrupted. Already-correct target files are left untouched.
+    for source, target in zip(chosen, targets):
+        if source == target:
+            continue
+        temp = _create_private_temp(out_path.parent, ".d04-repair-")
+        try:
+            with os.fdopen(private_fd(source, os.O_RDONLY), "rb") as src:
+                with os.fdopen(private_fd(temp, os.O_WRONLY), "wb") as dst:
+                    while chunk := src.read(1024 * 1024):
+                        dst.write(chunk)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+            os.replace(temp, target)
+            _sync_directory(out_path.parent)
+        finally:
+            temp.unlink(missing_ok=True)
+    _verify_candidate(*targets, out_path)
+    for path in (*previous, *temps):
+        path.unlink(missing_ok=True)
+    _sync_directory(out_path.parent)
+    _journal_path(out_path).unlink()
+    _sync_directory(out_path.parent)
+    return {"ok": True, "repaired": True, "generation": "previous" if chosen is old else "new"}
+
+
+def repair(out_path):
+    """Explicit offline repair; never bypass an existing lock."""
+    out_path = checked_path(out_path)
+    lock = _acquire_lock(out_path)
+    try:
+        if not _pending(out_path):
+            result = verify(out_path)
+            return {**result, "repaired": False}
+        if not _journal_path(out_path).exists():
+            raise ValueError("orphan previous files without publication journal")
+        return _recover_locked(out_path)
+    finally:
+        lock.unlink()
+
+
 def backup(state_path, out_path, *, now=None, overwrite=False):
     """Consistent SQLite backup (backup API) with a private SHA-256 manifest."""
     state_path = checked_path(state_path)
@@ -208,8 +366,17 @@ def backup(state_path, out_path, *, now=None, overwrite=False):
     private_parent(out_path, create=True)
     lock = _acquire_lock(out_path)
     temp_db = manifest_temp = None
-    published_db = False
+    journal_written = False
     try:
+        if _pending(out_path):
+            raise RuntimeError("incomplete publication; run repair")
+        old = None
+        if out_path.exists() or manifest.exists():
+            if not overwrite:
+                raise FileExistsError("backup or manifest already exists")
+            if not verify(out_path)["ok"]:
+                raise ValueError("previous pair is not verified")
+            old = [sha256_file(out_path), sha256_file(manifest)]
         temp_db = _create_private_temp(out_path.parent, ".d04-backup-")
         source = sqlite3.connect(f"file:{state_path.as_posix()}?mode=ro", uri=True, timeout=30)
         try:
@@ -237,43 +404,40 @@ def backup(state_path, out_path, *, now=None, overwrite=False):
         }
         manifest_temp = _create_private_temp(out_path.parent, ".d04-manifest-")
         _write_manifest_temp(manifest_temp, record)
-        if overwrite:
-            # Keep the previous good pair until the new one is fully published.
-            stash = _stash_previous(out_path, manifest)
-            try:
-                _publish(temp_db, out_path, overwrite=True)
-                temp_db = None
-                published_db = True
-                _publish(manifest_temp, manifest, overwrite=True)
-                manifest_temp = None
-            except BaseException:
-                _restore_previous(stash, out_path, manifest)
-                raise
-            _drop_previous(stash)
-        else:
-            _publish(temp_db, out_path, overwrite=False)
-            temp_db = None
-            published_db = True
-            try:
-                _publish(manifest_temp, manifest, overwrite=False)
-                manifest_temp = None
-            except BaseException:
-                # Keep the pair consistent: remove the backup we just published.
-                if published_db:
-                    try:
-                        out_path.unlink()
-                    except OSError:
-                        pass
-                raise
+        _sync_file(temp_db)
+        write_json(_journal_path(out_path), {
+            "version": 1, "target": str(out_path), "source": str(state_path),
+            "old": old, "new": [record["sha256"], sha256_file(manifest_temp)],
+            "temps": [temp_db.name, manifest_temp.name],
+        })
+        journal_written = True
+        _sync_directory(out_path.parent)
+        try:
+            if overwrite:
+                _stash_previous(out_path, manifest)
+                _sync_directory(out_path.parent)
+            _publish(temp_db, out_path, overwrite=overwrite)
+            _sync_directory(out_path.parent)
+            _publish(manifest_temp, manifest, overwrite=overwrite)
+            _sync_directory(out_path.parent)
+        except BaseException:
+            if old is not None:
+                _recover_locked(out_path, prefer_previous=True)
+                journal_written = False
+            raise
+        _verify_candidate(out_path, manifest, out_path)
+        _drop_previous(dict(zip((out_path, manifest), _previous_paths(out_path))))
+        _sync_directory(out_path.parent)
+        _journal_path(out_path).unlink()
+        journal_written = False
+        _sync_directory(out_path.parent)
         return record
     finally:
-        for temp in (temp_db, manifest_temp):
-            if temp is not None and temp.exists():
-                temp.unlink()
-        try:
-            lock.unlink()
-        except OSError:
-            pass
+        if not journal_written:
+            for temp in (temp_db, manifest_temp):
+                if temp is not None:
+                    temp.unlink(missing_ok=True)
+        lock.unlink(missing_ok=True)
 
 
 def _load_manifest(backup_path):
@@ -311,6 +475,8 @@ def _load_manifest(backup_path):
 def verify(backup_path):
     """Check manifest integrity, SHA-256, SQLite integrity and table counts."""
     backup_path = checked_path(backup_path)
+    if _pending(backup_path):
+        return {"ok": False, "problems": ["incomplete publication; run repair"]}
     manifest, problems = _load_manifest(backup_path)
     if not backup_path.is_file():
         problems.append("backup missing")
@@ -395,6 +561,8 @@ def main(argv=None):
     v.add_argument("--backup", required=True)
     r = sub.add_parser("restore-verify")
     r.add_argument("--backup", required=True)
+    repair_parser = sub.add_parser("repair", help="recover a journaled incomplete publication")
+    repair_parser.add_argument("--out", required=True)
     u = sub.add_parser("unlock",
                        help="remove a stale lock after confirming no backup runs")
     u.add_argument("--out", required=True)
@@ -404,6 +572,8 @@ def main(argv=None):
             result = backup(args.state, args.out, overwrite=args.overwrite)
         elif args.command == "verify":
             result = verify(args.backup)
+        elif args.command == "repair":
+            result = repair(args.out)
         elif args.command == "unlock":
             result = unlock(args.out)
         else:
