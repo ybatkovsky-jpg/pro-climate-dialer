@@ -570,3 +570,98 @@ CRM-сделка, реальные версии/лицензия FreeSWITCH medi
 Код готов к согласованным стендовым испытаниям, не к автоматическому
 production запуску. Main, production, реальные номера/CRM и платные API
 не затронуты; media gate и limit=1 сохраняются. E03 не заменён.
+
+
+### D06-R6 — самостоятельное ревью после закрытия (15.12.2026)
+
+Повторно проверен delta 5b39aa1..587d41f, включая ранее принятые
+инфраструктурные гарантии. Это новые регрессии, а не переоценка E.
+Код изменился после 587d41f; актуальная принятая программная ревизия
+410cd71, последний зелёный HEAD f4507f2 (изменение документа D01).
+
+| Область | Найденный дефект / исправление | SHA |
+| --- | --- | --- |
+| Backup publication | SIGKILL между link/unlink; только journal-bound пара с nlink=2, отказ при третьей ссылке; не терять журнал при ошибке очистки | 6461481, aa2db81 |
+| Backup snapshot | подмена манифеста после чтения; сравнение inode/size и метаданных fd/path с учётом Windows stat API | 0d53d2e, f3940db |
+| Backup recovery | атомарная публикация JSON lock/journal, crash во время repair scratch/restore, повторное восстановление | 94c1928, a305a84 |
+| Rollback | fail-closed lookup pause, канонический UUID, проверка guard inode/содержимого, запрет совпадающих БД | c75278b, 909afd3 |
+| A02 | проверка поколения внутри BEGIN IMMEDIATE непосредственно перед изменением слота | 3a2c3e3, 909afd3 |
+| Queue | запрет привязки заранее взятого задания после pause | 32c8f80, 201f96c |
+| Private storage | исключение зависания на FIFO до проверки типа fd | 0105cb5, 909afd3 |
+| Budget | отказ при нецелочисленных/некорректных исторических суммах и лимитах, overflow остаётся fail-closed | 5a4209a, 1a8b041 |
+| Preflight/diagnostics | строгие пути и sidecars, URI, минимум диска, limit=1 | 8fe031d, 4ea68d5, 805fe04, ed53d7e, 909afd3 |
+| Load/CI | чистые tracked files, SHA до/после, семантическая проверка JSON, корректная передача нулевых dispatch inputs | 7522891, 44bc0c8, 58c443b |
+| Operator CLI | subprocess проверки backup/repair/unlock/guard, бюджет, синтетический CDR, private report, запрет smoke без согласий | 58c443b, 410cd71 |
+| Документы | исключить перенаправление stdout в exclusive report, точные env/CLI/API, разделить A02 middleware и staging, явно исключить старый originate | f4507f2, a71e568, 377135e |
+
+provider_state_store: нового дефекта в проверенном admission/terminal-release
+переходе не выявлено; существующие pause/slot/budget regressions сохранены.
+Исходные тесты не удалены и не ослаблены. Владелец принял программные
+исправления и D01-документ до f4507f2 включительно.
+
+#### Фактические CI и граница доказательств
+
+| SHA | Run ID | Результат |
+| --- | --- | --- |
+| 587d41f | 49509783299 | 4 обязательных job success, исходная D06 final |
+| aa2db81 | 49517163030 | success, первые новые crash-регрессии |
+| f3940db | 49518962532 | 4/4 success, 630 collected / 470 integration+e2e / 160 unit |
+| 410cd71 | 49519243123 | 4/4 success, 471 integration+e2e, 160 unit |
+| f4507f2 | 49519309374 | 4/4 success, 631 collected / 471 integration+e2e / 160 unit, 20 warnings |
+| a71e568 | 49519615766 | GitHub Actions billing blocked; тесты не стартовали |
+| 377135e и последующие документационные коммиты | — | CI не подтверждён до восстановления биллинга |
+
+На f4507f2 из журналов CI подтверждены D05 accepted_count=23,
+ci_verified=true, skip_or_xfail=[], pytest_config_filters=[].
+Прирост к 587d41f: 33 тестовых случая (598→631), все новые случаи
+в integration/e2e. Короткий d06_load выполняется на обеих ОС:
+sessions=10, overload=8, fault-rounds=1, restart-rounds=1, history=stream.
+5/5 подпрогонов на каждой ОС, exit_code=0, evidence_complete=true
+(бюджетный профиль, endurance, overload, faults, две restart-схемы
+в одном подпрогоне). D05 --check-ci выполнен в Linux job. Ранее
+красные CI из-за диагностического текста 0600 и Windows stat identity
+исправлены 805fe04 и f3940db, не используются как evidence.
+
+По сообщению владельца, 49519615766 завершился за 3–4 секунды:
+"The job was not started because recent account payments have failed
+or your spending limit needs to be increased". Все четыре обязательных
+job не стартовали; это блокировка инфраструктуры, не падение тестов.
+Логи этого run недоступны. После f4507f2 изменены только документы;
+не считать их проверенными новым CI. После восстановления биллинга
+обязателен зелёный прогон актуального HEAD. Большой профиль 100/500/1000
+в CI 49499470278 остаётся историческим evidence на eec6534, не новым
+замером R6: повторные long измерения после изменений R6 не проводились.
+
+#### Операторский контракт и оставшиеся границы
+
+Runbook a71e568 + 377135e сверён с entrypoints, env, HTTP endpoints
+и D01. D06 CLI test (58c443b, 410cd71) подтверждает реальные subprocess
+вызовы на disposable SQLite, help flags и синтетическую сверку тарифа/CDR.
+Проверены backup/verify/restore-verify/repair/unlock, deploy_checks,
+deploy_diagnostics, rollback_guard pause/check, D05 audit и short D06 load.
+local_voice_preflight: наличие CLI проверено, живые модели/сервисы нет.
+Операторский report path exclusive, не перенаправлять stdout в тот же файл.
+GET health/ready не даёт разрешения outbound; GET queue/reconciliation
+и POST reconcile требуют API key. A02 не снимает staging voice_reservation.
+Нет команды автоматической live-остановки ОС, восстановления обеих
+production DB или снятия внешнего pause; операторская сверка обязательна.
+См. E_OPERATOR_RUNBOOK.md для точной последовательности.
+
+E01: фактические номера/лицензия/секреты/модели, звук, CRM, CDR и согласия.
+E02: реальные авторизованные 5→25→100, слышимый P95≤1500 ms и
+barge-in latency≤250 ms (не счётчик barge_in и не синтетическая TTFA).
+E03: реальный 8h Linux soak, restart/rollback/alerts, сверка ресурсов,
+пилот только отдельным решением владельца. D06 не заменяет E01–E03.
+Media gate безусловный 503, limit=1; preflight дополнительно проверяет
+MAX_CONCURRENT_CALLS=1. Main, production, реальные номера и платные
+API не менялись.
+
+Оценки оставлены без повышения: 95/85/85/70/55 (программная готовность
+к стенду/голос/CRM/телефония/коммерческая эксплуатация). Это экспертные
+ориентиры, не доля тестов. A–D 23/23, D06 1–6 закрыты в исходном офлайн
+объёме; R6 код принят на f4507f2, R6 документация ожидает CI.
+Открытые ограничения: операторские E 0/3, Windows ACL не live
+сертификация, остаточные Windows latency/handles, до-journal scratch
+после SIGKILL не удаляется автоматически без доказуемой принадлежности,
+доверенный приватный каталог и кооперативный протокол блокировок не
+защищают от произвольной модификации привилегированным процессом.
