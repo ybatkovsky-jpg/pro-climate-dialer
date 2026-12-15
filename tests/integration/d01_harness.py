@@ -54,8 +54,15 @@ class D01Stand:
         monkeypatch.setitem(sys.modules, "tone", pkg)
         monkeypatch.setitem(sys.modules, "tone.pipeline", pipeline)
         from scripts import local_voice_preflight
-        monkeypatch.setattr(local_voice_preflight, "preflight",
-                            AsyncMock(return_value={"prerequisites_present": True}))
+        if self.shared_sessions is None:
+            monkeypatch.setattr(local_voice_preflight, "preflight",
+                                AsyncMock(return_value={"prerequisites_present": True}))
+        else:
+            # AsyncMock retains every call/await argument and traceback graph.
+            # The endurance stub has identical behavior without a history.
+            async def ready(_args):
+                return {"prerequisites_present": True}
+            monkeypatch.setattr(local_voice_preflight, "preflight", ready)
         if os.name != "posix":
             monkeypatch.setattr(staging_duplex_call, "require_private_directory",
                                 lambda p, **_: Path(p))
@@ -134,8 +141,9 @@ class D01Stand:
         self.args.confirm_test_crm = True
         self.args.crm_portal = CRM_PORTAL
         self.args.crm_deal_id = CRM_DEAL_ID
-        self.monkeypatch.setenv("STAGING_SMOKE_CRM_PORTAL", self.args.crm_portal)
-        self.monkeypatch.setenv("STAGING_SMOKE_CRM_DEAL_ID", self.args.crm_deal_id)
+        if self.shared_sessions is None or self._session == 1:
+            self.monkeypatch.setenv("STAGING_SMOKE_CRM_PORTAL", self.args.crm_portal)
+            self.monkeypatch.setenv("STAGING_SMOKE_CRM_DEAL_ID", self.args.crm_deal_id)
         self.provider_calls = []
         self.crm_calls = []
         if self.shared_sessions is None:
