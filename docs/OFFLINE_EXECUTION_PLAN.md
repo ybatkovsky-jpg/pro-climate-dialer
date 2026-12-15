@@ -206,3 +206,59 @@ E 0/3. Известных открытых P0 в проверенном офла
 E03 8h Linux soak/rollback/recovery, отдельное решение о пилоте.
 E03 не заменён D06. Без отдельного решения владельца не менять main,
 production, реальные номера, реальные CRM, платные API или media gate.
+
+
+### D06-R6 — дополнительная офлайн-самопроверка (15.12.2026)
+
+Актуализирует D06 FINAL: после 587d41f обнаружены и исправлены новые
+дефекты. Принятая программная ревизия 410cd71; последний зелёный HEAD
+f4507f2, CI 49519309374. Подробный перечень — D05_FINAL_AUDIT.md,
+раздел D06-R6 (bdaa28d).
+
+- Backup/repair: crash между link/unlink, третья ссылка, потеря журнала
+  при ошибке очистки, подмена манифеста, атомарные lock/journal JSON,
+  прерывание repair и повтор. 6461481+aa2db81, 0d53d2e+f3940db,
+  94c1928+a305a84.
+- Rollback/guard/queue/A02: fail-closed lookup, UUID и guard identity,
+  distinct DB, проверка поколения внутри транзакции, запрет привязки
+  preclaimed job после pause. c75278b, 3a2c3e3, 32c8f80,
+  909afd3, 201f96c. Существующий staging pause сохранён.
+- Private storage и бюджет: FIFO не блокирует проверку fd,
+  SQLite noninteger/overflow отклоняются. 0105cb5, 5a4209a, 1a8b041.
+- Preflight/diagnostics: private DB/sidecars, корректный URI, диск и
+  лимит 1. 8fe031d, 4ea68d5, 805fe04, ed53d7e, 909afd3.
+- Load evidence: чистые tracked files, SHA до/после, проверка полей
+  JSON, нулевые dispatch inputs не подменяются default. 7522891,
+  44bc0c8. Реальные subprocess CLI tests 58c443b, 410cd71.
+- Runbook: f4507f2 (D01 exclusive output-report), a71e568 и 377135e
+  (E commands/env/endpoints, пороги и границы A02/staging). Отдельно
+  зафиксированы автоматизированные проверки и действия оператора.
+
+Фактические результаты:
+- f3940db / 49518962532: 630 collected / 470 integration+e2e / 160 unit;
+  4 обязательных job success.
+- 410cd71 / 49519243123: 471 integration+e2e / 160 unit; 4/4 success.
+- f4507f2 / 49519309374: 631 collected / 471 integration+e2e /
+  160 unit, 20 warnings; 4/4 success. D05 23/23, ci_verified=true,
+  skip_or_xfail=[], pytest_config_filters=[]. Прирост 33 случая к
+  587d41f. На Linux и Windows выполнен d06_load short CLI:
+  10 sessions / 8 overload / 1 fault-round / 1 restart-round,
+  5/5 подпрогонов на каждой ОС, exit_code=0, evidence_complete=true.
+- a71e568 / 49519615766: по аннотации GitHub, переданной владельцем,
+  jobs не стартовали из-за failed account payments/spending limit.
+  Это инфраструктурная блокировка, не падение тестов. Логи недоступны.
+  После f4507f2 — только документация, новый CI не подтверждён.
+
+После восстановления биллинга: зелёные четыре обязательных job на
+актуальном HEAD; D05 historical check-ci и short CLI обеих ОС.
+Повторный long 100/500/1000 — для актуального SHA при доступности CI;
+цифры 49499470278 остаются историческими на eec6534. Не приписывать
+R6 новые длинные измерения. Операторские испытания не проводились.
+
+Статус: D06 1–6 закрыты по исходной приёмке, программная R6 принята
+владельцем; документальная R6 ожидает CI. E01–E03 открыты (0/3).
+Оценки 95/85/85/70/55 неизменны. Media gate безусловный 503,
+лимит один, новые вызовы production не разрешены. E01 требует
+отдельного согласованного оператора; E02 и E03 не заменены офлайн
+метриками. Остаточные ограничения и полная матрица команд — D05 и
+E_OPERATOR_RUNBOOK.md. Биллинг GitHub меняет только владелец.
