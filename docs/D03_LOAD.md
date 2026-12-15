@@ -280,3 +280,48 @@ Windows 1000 memory и Linux 1000 stream. На момент записи иду�
 остаётся фактором. Владелец уже подтвердил функциональные серии на
 283de45; итоговая нагрузочная приёмка требует анализа новых артефактов,
 не простого наличия workflow. E03 не заменён.
+
+
+### Первый полный CI-артефакт calibration (Windows 100 stream)
+
+Run 49499470278, job 152385955352 success, SHA eec6534, artifact
+16859033582 (d06-long-Windows-100-stream-49499470278-1). ZIP скачан и
+прочитан: manifest.ok=true, все 7 подпрогонов exit_code=0,
+evidence_complete=true, head_sha=eec653439f85f4d9fe328f649ac12a03b62012cc.
+Python 3.12.10, Windows Server 2025.
+
+Endurance: 100/100, 92.904 s, CPU 9.641 s (10.37% ядра), RSS
+75313152→77037568 bytes (+1724416), private bytes
+91148288→91537408 (+389120), handles 226/266/252, tasks 2/18/1.
+p50/p95/p99/max полного цикла 879.443/1034.761/1341.556/1826.016 ms;
+TTFA 0/16/16/16 ms (разрешение часов Windows). Дубли/cleanup violations/
+unresolved=0. В финальном checkpoint: weak bridge/esl/http=0/0/0,
+threads 7 (baseline 1), Proactor pending 1 (baseline 2);
+Python-owned CRM 70962 bytes, correlation/TTFA 19484 bytes,
+история samples/calls — 16/16 bytes для пустых in-memory контейнеров
+(не включает текущую запись/буфер). Это stream, а не утверждение,
+что вся память процесса принадлежит этим контейнерам.
+
+Фазы по 100 вызовам, p95 суммарного времени за вызов:
+duplex 892.191 ms, SQLite transaction exit 328.120, CRM 137.819,
+SQL execute 52.559, GC 19.860, file fsync 11.870, budget reserve 5.282.
+Фазы вложены, суммировать нельзя. Корреляция cycle vs SQL transaction
+exit r=0.621; вызовы 51–54 имеют замедление DB/CRM. Самый медленный
+(78) — 1826.016 ms, duplex 1722.446 ms, DB exit 192.854 ms.
+Disk commit — измеримый вклад, но не единственная причина.
+Не ослаблять synchronous=FULL/инварианты durable.
+
+Overload 64/64 отклонены, лишние originate/резервы/CRM=0;
+p50/p95/p99 отказа 1.330/1.585/2.254 ms. Faults 15/15,
+CRM readback 3, retained unresolved 12, cleanup violations 0;
+p95 fault-to-stop 216.621 ms. Три A02 kill→release
+176.422/175.272/213.242 ms; три D01 kill→retry blocked
+14.758/11.652/12.066 ms (не освобождение).
+
+Короткий CI 49499311189 (af245f7, 4 базовых job success) на Windows
+показал weak bridge/esl/http=0, threads 1→4, handles 233→247;
+Linux FD 15→14. Дополнительный диагностический commit 714f02a
+добавляет названия типов Windows handles, измерение после штатного
+shutdown_default_executor и регрессию эквивалентности stream/memory
+истории. Этот commit не меняет SHA уже запущенной calibration.
+Остальные большие задания 49499470278 ещё выполняются.
