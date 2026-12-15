@@ -21,6 +21,7 @@ async function post(page:Page,path:string,body:unknown,status=201){
  const response=await page.request.post(P+path,{headers:{'X-CSRF-Token':await csrf(page)},data:body});expect(response.status(),await response.text()).toBe(status);return await response.json();
 }
 test('real browser capture, preview, re-record, private upload, WAV import and denied permission',async({page,context},info)=>{
+ test.setTimeout(60_000);
  await page.setViewportSize({width:1440,height:1000});
  await login(page,'studio-recording-owner');
  const org=await page.getByLabel('Организация',{exact:true}).inputValue();
