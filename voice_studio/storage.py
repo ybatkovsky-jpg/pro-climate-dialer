@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import os
 from pathlib import Path
+from threading import RLock
 import sqlite3
 from uuid import uuid4
 
@@ -307,6 +308,10 @@ def _expected_schema(migrations, count, ledger=True):
 
 class StudioDB:
     def __init__(self, path, *, protected, migrations=None):
+        # SQLite may create/remove WAL sidecars at connection boundaries.
+        # Do not let another thread in this standalone instance inspect or
+        # open those paths while a connection is being used/closed.
+        self._lifecycle = RLock()
         self.path = checked_path(path)
         self.protected = tuple(checked_path(p) for p in protected)
         if not self.protected:
@@ -402,6 +407,10 @@ class StudioDB:
             raise
 
     def initialize(self):
+        with self._lifecycle:
+            self._initialize()
+
+    def _initialize(self):
         self._checked(create=True)
         with closing(self._open()) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -431,7 +440,9 @@ class StudioDB:
 
     @contextmanager
     def connection(self, *, write=False):
-        with closing(self._open()) as db:
+        # Keep the guard through close, including rollback on failure. No
+        # await is permitted inside these synchronous transaction contexts.
+        with self._lifecycle, closing(self._open()) as db:
             if db.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
                 raise RuntimeError("studio database is not initialized in WAL mode")
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")

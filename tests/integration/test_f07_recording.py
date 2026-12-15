@@ -275,3 +275,39 @@ def test_unknown_cluster_packet_payload_and_duration_bound():
               ebml(0xA3,b"\x81\x00\x00\x80\xf8\xff\xfe"))
     with pytest.raises(InvalidAudio):
         inspect_audio(CHROMIUM_STREAM_PREFIX+late)
+
+
+def test_studio_connection_lifecycle_concurrent_reads_and_writes(env):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Lock
+
+    db,org,ids,profile,version=env
+    gate=Barrier(4)
+    state_lock=Lock()
+    active=0
+    peak=0
+
+    def worker(index):
+        nonlocal active,peak
+        gate.wait(timeout=10)
+        for step in range(8):
+            with db.connection(write=(step%2==0)) as conn:
+                with state_lock:
+                    active+=1
+                    peak=max(peak,active)
+                try:
+                    assert conn.execute("SELECT id FROM organizations WHERE id=?",(org,)).fetchone()[0]==org
+                    if step%2==0:
+                        conn.execute("UPDATE organizations SET name=? WHERE id=?",(f"Synthetic {index}:{step}",org))
+                    time.sleep(.002)
+                finally:
+                    with state_lock:
+                        active-=1
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures=[pool.submit(worker,i) for i in range(4)]
+        for future in futures:
+            future.result(timeout=30)
+    assert peak==1
+    with db.connection() as conn:
+        assert conn.execute("PRAGMA quick_check").fetchone()[0]=="ok"

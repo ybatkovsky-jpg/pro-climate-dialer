@@ -1,6 +1,7 @@
 """Standalone offline Studio application. Never starts telephony services."""
 from contextlib import asynccontextmanager
 import sqlite3
+import logging
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
@@ -17,6 +18,7 @@ from .knowledge_api import knowledge_router
 from .recording_api import recording_router
 from .audio_formats import MAX_BYTES as MAX_AUDIO_BODY
 
+LOG = logging.getLogger(__name__)
 MAX_BODY = 1024 * 1024
 ERROR_CODES = {
     "unauthenticated", "invalid_credentials", "csrf_failed", "forbidden",
@@ -64,7 +66,10 @@ def create_app(db=None, *, generation_provider=None, generation_timeout=30):
         else:
             try:
                 response = await call_next(request)
-            except (sqlite3.Error, PermissionError, RuntimeError):
+            except (sqlite3.Error, PermissionError, RuntimeError) as exc:
+                # No exception message, paths, request body or credentials in logs.
+                LOG.warning("Studio storage unavailable: request_id=%s exception=%s",
+                            request.state.request_id, type(exc).__name__)
                 response = error(request, 503, "storage_unavailable")
             except Exception:
                 response = error(request, 500, "internal_error")
