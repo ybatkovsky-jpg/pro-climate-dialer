@@ -29,9 +29,9 @@ export function Dashboard({org,me,onOpen,onExpired}:{org:Organization;me:Me;onOp
   </div>;
 }
 
-export function Scenarios({org,onExpired,onDirty}:{org:Organization;onExpired:()=>void;onDirty:(value:boolean)=>void}) {
+export function Scenarios({org,onExpired,onDirty,initialScenario}:{org:Organization;onExpired:()=>void;onDirty:(value:boolean)=>void;initialScenario?:string}) {
   const [rows,setRows]=useState<ScenarioRow[]|null>(null),[error,setError]=useState<unknown>(null),[offset,setOffset]=useState(0),[retry,setRetry]=useState(0);
-  const [view,setView]=useState<string|null>(null),[detail,setDetail]=useState<Draft|null>(null),[detailError,setDetailError]=useState<unknown>(null),[detailRetry,setDetailRetry]=useState(0);
+  const [view,setView]=useState<string|null>(initialScenario??null),[detail,setDetail]=useState<Draft|null>(null),[detailError,setDetailError]=useState<unknown>(null),[detailRetry,setDetailRetry]=useState(0);
   const [creating,setCreating]=useState(false),[name,setName]=useState(''),[busy,setBusy]=useState(false),[createError,setCreateError]=useState<unknown>(null),[notice,setNotice]=useState('');
   const createRef=useRef<HTMLInputElement>(null),detailRef=useRef<HTMLHeadingElement>(null),openRef=useRef<HTMLButtonElement>(null);
   const active=useRef(true); const editorDirty=useRef(false); const updateDirty=useRef((value:boolean)=>{editorDirty.current=value;onDirty(value)}).current;
