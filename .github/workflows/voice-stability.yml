@@ -131,6 +131,14 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements-test.txt
+      - name: Run all Studio F tests on Windows
+        if: github.ref == 'refs/heads/dev/voice-scenario-studio'
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem -Path tests -Recurse -File -Filter 'test_f*.py' | Sort-Object FullName | ForEach-Object { $_.FullName })
+          if ($files.Count -eq 0) { throw 'No Studio F tests discovered' }
+          python -m pytest -q @files
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - run: python -m pytest -q tests/integration/test_staging_smoke.py tests/integration/test_a05_recording.py tests/integration/test_d01_smoke.py tests/integration/test_d02_security.py tests/integration/test_d04_deploy.py tests/integration/test_d05_audit.py tests/integration/test_d06_operator_cli.py
 
 
@@ -142,6 +150,14 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements-test.txt
+      - name: Run all Studio F tests on Windows
+        if: github.ref == 'refs/heads/dev/voice-scenario-studio'
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem -Path tests -Recurse -File -Filter 'test_f*.py' | Sort-Object FullName | ForEach-Object { $_.FullName })
+          if ($files.Count -eq 0) { throw 'No Studio F tests discovered' }
+          python -m pytest -q @files
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run full B06 pipeline and 100-cycle invariants on Windows
         run: python -m pytest -q tests/integration/test_b06_pipeline.py tests/integration/test_b07_providers.py tests/integration/test_b08_dialogue.py tests/integration/test_b09_context.py tests/integration/test_c01_outbox.py tests/integration/test_c02_recording.py tests/integration/test_c03_accounting.py tests/integration/test_c04_queue.py tests/integration/test_d02_security.py
       - name: D03 measured offline load gate on Windows
