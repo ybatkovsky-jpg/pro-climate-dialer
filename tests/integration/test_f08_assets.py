@@ -27,11 +27,29 @@ def test_v6_v7(tmp_path):
     protected=(tmp_path/"middleware.db",tmp_path/"staging.db")
     old=StudioDB(root/"state.db",protected=protected,migrations=MIGRATIONS[:6])
     old.initialize()
-    new=StudioDB(old.path,protected=protected)
+    new=StudioDB(old.path,protected=protected,migrations=MIGRATIONS[:7])
     new.initialize();new.initialize()
     with new.connection() as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0]==7
         assert conn.execute("SELECT COUNT(*) FROM pcm_derivatives").fetchone()[0]==0
+    assert len(list(root.glob("*.backup")))==1
+
+def test_v7_v8(tmp_path):
+    root=tmp_path/"studio";root.mkdir(mode=0o700)
+    protected=(tmp_path/"middleware.db",tmp_path/"staging.db")
+    old=StudioDB(root/"state.db",protected=protected,migrations=MIGRATIONS[:7])
+    old.initialize()
+    from voice_studio.operator import bootstrap
+    org,user=bootstrap(old,"Migration fixture","owner","synthetic-password")
+    new=StudioDB(old.path,protected=protected)
+    new.initialize();new.initialize()
+    with new.connection() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0]==len(MIGRATIONS)
+        assert len(MIGRATIONS)>=8
+        assert conn.execute("SELECT id FROM users").fetchone()[0]==user
+        assert conn.execute("SELECT id FROM organizations").fetchone()[0]==org
+        assert conn.execute("SELECT COUNT(*) FROM pcm_derivatives").fetchone()[0]==0
+        assert conn.execute("SELECT COUNT(*) FROM offline_publications").fetchone()[0]==0
     assert len(list(root.glob("*.backup")))==1
 
 @pytest.mark.parametrize("good",[True,False])
