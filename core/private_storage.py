@@ -45,7 +45,10 @@ def check_fd(fd, *, migrate=False):
 
 
 def private_fd(path, flags, *, migrate=False):
-    fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
+    # Inspect untrusted file type without blocking on a FIFO before fstat.
+    # O_NONBLOCK has no effect on regular-file reads/writes.
+    fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) |
+                 getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0), 0o600)
     try:
         check_fd(fd, migrate=migrate)
         return fd
