@@ -16,7 +16,7 @@ E=P+"/experience"
 @pytest.fixture
 def client(env):
     with TestClient(create_app(env[0]),base_url="https://localhost") as c:
-        yield c,signin(c,"owner")
+        yield c
 
 def event(**changes):
     return dict(source="manual_import",source_id=str(uuid4()),evidence_key="review:1",
@@ -51,6 +51,7 @@ def test_all_event_types_and_sources():
     assert x.identity=="+12025550101" and len(x.evidence)==16
 
 def test_invalid_api_inputs(client,env):
+    client=(client,signin(client,"owner"))
     org=env[1]
     for changes in ({"source":"offline_simulation"},{"kind":"other"},{"evidence":[]},
                     {"identity":"1234"},{"occurred_at":4102444800},
@@ -62,6 +63,7 @@ def test_invalid_api_inputs(client,env):
         expect(c.post(E+"/events",headers=h,json=body),422)
 
 def test_idempotent_batch_conflict_and_atomicity(client,env):
+    client=(client,signin(client,"owner"))
     org=env[1];x=event()
     first=collect(client,org,[x,x])
     assert first["created"]==1 and first["duplicates"]==1
@@ -78,6 +80,7 @@ def test_idempotent_batch_conflict_and_atomicity(client,env):
                             (rows[0]["id"],)).fetchone()[0]==1
 
 def test_immutable_journal(client,env):
+    client=(client,signin(client,"owner"))
     collect(client,env[1],[event()])
     for sql in ("UPDATE offline_experience_events SET reason='rewritten'",
                 "DELETE FROM offline_experience_events"):
@@ -98,6 +101,7 @@ def test_roles_and_org_scope(env):
                    200 if write==201 else write)
 
 def test_csrf_and_no_live(client,env):
+    client=(client,signin(client,"owner"))
     c,h=client;org=env[1]
     expect(c.post(E+"/events",json={"org_id":org,"source":"manual_import","events":[event()]}),403)
     expect(c.post(E+"/sample",json={"org_id":org,"seed":"x","limit":1}),403)
@@ -105,6 +109,7 @@ def test_csrf_and_no_live(client,env):
         expect(c.post(P+path,headers=h,json={}),404)
 
 def test_filters_pagination_and_sampling(client,env):
+    client=(client,signin(client,"owner"))
     c,h=client;org=env[1];now=int(time.time())
     rows=[event(kind="unknown_question" if i<6 else "refusal",segment="north" if i<6 else "south",
                 occurred_at=now-i) for i in range(10)]
@@ -134,6 +139,7 @@ from tests.integration.test_f10_simulation import published,run,turn
 from tests.integration.test_f12_experiments import variants,create,assign_api,observe_api,observation
 
 def test_simulation_collection_and_pin_validation(client,env,published):
+    client=(client,signin(client,"owner"))
     c,h=client;org=env[1];_,_,m=published
     for intent,kind in (("unknown","unknown_question"),("interested","positive_moment"),
                         ("refusal","refusal"),("opt_out","opt_out")):
@@ -161,6 +167,7 @@ def test_simulation_collection_and_pin_validation(client,env,published):
     collect(client,org,[event(**(pin|{"version_id":str(uuid4())}))],404)
 
 def test_collection_failure_does_not_rollback_simulation(client,env,published,monkeypatch):
+    client=(client,signin(client,"owner"))
     c,h=client;db,org,ids,*_=env;_,_,m=published
     def damaged(conn,actor,org,run_id,rid):
         e.insert(conn,actor,org,e.Event.model_validate(event()),rid)
@@ -179,6 +186,7 @@ def test_collection_failure_does_not_rollback_simulation(client,env,published,mo
     assert repaired["created"]>=1
 
 def test_experiment_collection_and_cohort_denominators(client,env,variants):
+    client=(client,signin(client,"owner"))
     c,h=client;org=env[1]
     row=create(client,env,variants)
     a=assign_api(client,row,1,"north")
@@ -221,6 +229,7 @@ def test_experiment_collection_and_cohort_denominators(client,env,variants):
     assert all_report["event_count"]==3
 
 def test_query_validation_and_strict_sample_body(client,env):
+    client=(client,signin(client,"owner"))
     c,h=client;org=env[1]
     for path in ("/events","/analytics"):
         for bad in ({"from_at":20,"to_at":10},{"identity":"1234"},{"kind":"bogus"}):
