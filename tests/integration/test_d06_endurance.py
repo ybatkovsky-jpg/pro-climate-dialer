@@ -187,10 +187,18 @@ async def test_d06_measured_endurance(tmp_path, monkeypatch, environment):
             observed.clear()
             started = time.perf_counter()
             result = None
+            row = {"index": index + 1, "released": False, "resources_closed": False}
+            calls.append(row)
             try:
                 result = await asyncio.wait_for(staging_smoke.run(stand.args), 25)
                 assert peer.peer_task is not None
                 await asyncio.wait_for(peer.peer_task, 5)
+            except BaseException as exc:
+                row["error_type"] = type(exc).__name__
+                row.update(uuid=peer.uuid, originate=sum(c.startswith("originate ") for c in peer.commands),
+                           crm_writes=stand.crm_calls.count("crm.timeline.comment.add"),
+                           elapsed_ms=round((time.perf_counter()-started)*1000, 3))
+                raise
             finally:
                 await stand.close_session()
                 # Per-peer monkeypatch must not retain old peers over 1000 calls.
@@ -199,7 +207,7 @@ async def test_d06_measured_endurance(tmp_path, monkeypatch, environment):
             uid = peer.uuid
             originates = sum(c.startswith("originate ") for c in peer.commands)
             crm_writes = stand.crm_calls.count("crm.timeline.comment.add")
-            calls.append({"index": index + 1, "uuid": uid, "elapsed_ms": round(elapsed, 3),
+            row.update({"uuid": uid, "elapsed_ms": round(elapsed, 3),
                           "ttfa_ms": list(observed), "originate": originates, "crm_writes": crm_writes,
                           "active_slots_observed": slots, "result": result["termination_cause"],
                           "crm": result["bitrix24_status"], "released": False, "resources_closed": False})
@@ -239,7 +247,13 @@ async def test_d06_measured_endurance(tmp_path, monkeypatch, environment):
         watch.cancel()
         await asyncio.gather(watch, return_exceptions=True)
         await stand.stop()
-        await Probe.assert_tasks_closed(original_tasks)
+        teardown_error = None
+        try:
+            await Probe.assert_tasks_closed(original_tasks)
+        except AssertionError as exc:
+            teardown_error = exc
+            report["ok"] = False
+            report["teardown_failure"] = str(exc)
         gc.collect()
         after = probe.sample(stand, phase="final")
         elapsed = time.perf_counter() - start
@@ -253,18 +267,22 @@ async def test_d06_measured_endurance(tmp_path, monkeypatch, environment):
                       cpu_pct_one_core=round(100 * (time.process_time() - probe.cpu_start) /
                                              max(time.perf_counter() - probe.started, .001), 2),
                       baseline=before, final=after, peaks=peaks,
-                      completed=len(calls), successful=sum(c["result"] == "NORMAL_CLEARING" and c["crm"] == "confirmed" for c in calls),
-                      failed=sessions - sum(c["result"] == "NORMAL_CLEARING" and c["crm"] == "confirmed" for c in calls),
-                      duplicate_originate=sum(max(0, c["originate"] - 1) for c in calls),
-                      duplicate_crm=sum(max(0, c["crm_writes"] - 1) for c in calls),
-                      duplicate_uuid=len(calls)-len(seen),
-                      unresolved_slots=sum(not c["released"] for c in calls),
+                      attempted=len(calls), completed=sum("result" in c for c in calls),
+                      successful=sum(c.get("result") == "NORMAL_CLEARING" and c.get("crm") == "confirmed" for c in calls),
+                      failed=sum(c.get("result") != "NORMAL_CLEARING" or c.get("crm") != "confirmed" for c in calls),
+                      not_attempted=sessions-len(calls),
+                      duplicate_originate=sum(max(0, c.get("originate", 0) - 1) for c in calls),
+                      duplicate_crm=sum(max(0, c.get("crm_writes", 0) - 1) for c in calls),
+                      duplicate_uuid=len([c for c in calls if c.get("uuid")])-len({c["uuid"] for c in calls if c.get("uuid")}),
+                      unresolved_slots=sum(not c["released"] and c.get("originate", 0) > 0 for c in calls),
                       resource_cleanup_failures=sum(not c["resources_closed"] for c in calls),
-                      call_latency=_percentiles([c["elapsed_ms"] for c in calls]),
+                      call_latency=_percentiles([c["elapsed_ms"] for c in calls if "elapsed_ms" in c]),
                       ttfa=_percentiles(raw_ttfa),
                       rss_after_calls=[s["rss_bytes"] for s in post],
                       handles_after_calls=[s["handles"] for s in post])
         _write_report(report, "endurance-" + str(sessions))
+        if teardown_error is not None:
+            raise teardown_error
 
 
 @pytest.mark.asyncio
