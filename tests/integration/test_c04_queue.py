@@ -312,3 +312,22 @@ def test_idempotent_migration_preserves_calls_deals_and_slot(isolated_repos, clo
     with get_connection() as db:
         assert db.execute("SELECT count(*) FROM outbound_queue_runtime").fetchone()[0] == 1
         assert db.execute("SELECT count(*) FROM outbound_phone_attempts").fetchone()[0] == 0
+
+
+def test_d06_preclaimed_job_cannot_bind_after_rollback_pause(isolated_repos, clock):
+    from core.rollback_guard import pause
+    queue = reopen(isolated_repos)
+    item = QueueItem(phone=PHONE)
+    queue.add(item)
+    assert queue.get_next().job_id == item.job_id
+    before = job(item.job_id)
+    assert before["status"] == "in_progress" and before["session_uuid"] is None
+    pause(isolated_repos.path)
+    with pytest.raises(QueueRejected, match="rollback_admission_paused"):
+        queue.admit_start(QueueItem(phone=PHONE), str(uuid4()))
+    assert job(item.job_id) == before
+    assert outbound_session.current() is None
+    # Operator resolves the already claimed item; ordinary pause never silently
+    # releases an uncertain session or consumes another attempt.
+    queue.mark_failed(PHONE, "operator_cancelled_before_originate")
+    assert job(item.job_id)["status"] == "failed"
