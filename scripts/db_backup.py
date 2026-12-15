@@ -25,7 +25,7 @@ SIDECARS = ("-wal", "-shm", "-journal")
 
 def sha256_file(path):
     digest = hashlib.sha256()
-    with open(path, "rb") as handle:
+    with os.fdopen(private_fd(checked_path(path), os.O_RDONLY), "rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
@@ -180,8 +180,6 @@ def _write_manifest_temp(path, manifest):
 def _publish(temp, target, *, overwrite):
     if overwrite:
         os.replace(temp, target)
-        if os.name == "posix":
-            os.chmod(target, 0o600)
         return
     # No-overwrite publication is atomic: os.link fails if the target exists.
     os.link(temp, target)
@@ -378,7 +376,7 @@ def backup(state_path, out_path, *, now=None, overwrite=False):
                 raise ValueError("previous pair is not verified")
             old = [sha256_file(out_path), sha256_file(manifest)]
         temp_db = _create_private_temp(out_path.parent, ".d04-backup-")
-        source = sqlite3.connect(f"file:{state_path.as_posix()}?mode=ro", uri=True, timeout=30)
+        source = sqlite3.connect(state_path.as_uri() + "?mode=ro", uri=True, timeout=30)
         try:
             destination = sqlite3.connect(str(temp_db))
             try:
@@ -443,14 +441,12 @@ def backup(state_path, out_path, *, now=None, overwrite=False):
 def _load_manifest(backup_path):
     path = manifest_path(backup_path)
     problems = []
-    if not path.is_file():
-        return None, ["manifest missing"]
     try:
-        _require_private(path)
+        manifest = read_json(path)
+    except FileNotFoundError:
+        return None, ["manifest missing"]
     except PermissionError:
         return None, ["manifest is not a private regular file"]
-    try:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None, ["manifest unreadable"]
     if not isinstance(manifest, dict):
@@ -472,83 +468,76 @@ def _load_manifest(backup_path):
     return manifest, problems
 
 
-def verify(backup_path):
-    """Check manifest integrity, SHA-256, SQLite integrity and table counts."""
+def _inspect_snapshot(backup_path, *, workspace=None, restored=False):
+    """Hash and inspect the same private snapshot, never reopen the input path."""
     backup_path = checked_path(backup_path)
     if _pending(backup_path):
         return {"ok": False, "problems": ["incomplete publication; run repair"]}
     manifest, problems = _load_manifest(backup_path)
-    if not backup_path.is_file():
-        problems.append("backup missing")
+    if problems and restored:
         return {"ok": False, "problems": problems}
+    digest = hashlib.sha256()
+    size = 0
     try:
-        _require_private(backup_path)
+        source_fd = private_fd(private_parent(backup_path), os.O_RDONLY)
+    except FileNotFoundError:
+        return {"ok": False, "problems": problems + ["backup missing"]}
     except PermissionError:
         return {"ok": False, "problems": problems + ["backup is not a private regular file"]}
-    actual = sha256_file(backup_path)
-    if manifest is not None and manifest.get("sha256") != actual:
-        problems.append("sha256 mismatch")
-    if manifest is not None and manifest.get("bytes") != backup_path.stat().st_size:
-        problems.append("size mismatch")
-    conn = sqlite3.connect(f"file:{backup_path.as_posix()}?mode=ro", uri=True, timeout=30)
-    try:
-        integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
-        counts = table_counts(conn)
-    finally:
-        conn.close()
-    if integrity != "ok":
-        problems.append(f"integrity_check: {integrity}")
-    if manifest is not None and manifest.get("tables") != counts:
-        problems.append("table counts mismatch")
-    return {"ok": not problems, "problems": problems, "sha256": actual,
-            "integrity": integrity, "tables": counts}
+    with os.fdopen(source_fd, "rb") as source:
+        with tempfile.TemporaryDirectory(prefix="d04-restore-", dir=workspace) as temp_dir:
+            target = Path(temp_dir) / "restored.sqlite"
+            with os.fdopen(private_fd(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "wb") as destination:
+                for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                    size += len(chunk)
+                    destination.write(chunk)
+            actual = digest.hexdigest()
+            prefix = "restored " if restored else ""
+            if manifest is not None and manifest.get("sha256") != actual:
+                problems.append(prefix + "sha256 mismatch")
+            if manifest is not None and manifest.get("bytes") != size:
+                problems.append(prefix + "size mismatch")
+            # Immutable isolated copy: ignore external WAL/SHM and URI metacharacters.
+            try:
+                conn = sqlite3.connect(target.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=30)
+                try:
+                    integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+                    counts = table_counts(conn)
+                finally:
+                    conn.close()
+            except sqlite3.DatabaseError:
+                return {"ok": False, "problems": problems + ["SQLite snapshot unreadable"]}
+            if integrity != "ok":
+                problems.append(prefix + "integrity_check: " + integrity)
+            if manifest is not None and manifest.get("tables") != counts:
+                problems.append(prefix + "table counts mismatch")
+            # The input may have been replaced while reading. Refuse to certify
+            # a pathname which no longer denotes the inspected descriptor.
+            try:
+                current = backup_path.lstat()
+                original = os.fstat(source.fileno())
+                if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
+                    problems.append("backup path changed during inspection")
+            except OSError:
+                problems.append("backup path changed during inspection")
+            if _pending(backup_path):
+                problems.append("incomplete publication; run repair")
+            if restored:
+                return {"ok": not problems, "isolated": True, "restored_sha256": actual,
+                        "restored_integrity": integrity, "tables": counts, "problems": problems}
+            return {"ok": not problems, "problems": problems, "sha256": actual,
+                    "integrity": integrity, "tables": counts}
+
+
+def verify(backup_path):
+    """Check manifest, SHA-256 and SQLite against a single descriptor snapshot."""
+    return _inspect_snapshot(backup_path)
 
 
 def restore_verify(backup_path, *, workspace=None):
-    """Rehearse restoration into a disposable directory; the source DB and the
-    live database are never touched. The restored copy's SHA-256 is compared
-    with the manifest so in-place content edits are detected too."""
-    backup_path = checked_path(backup_path)
-    if _pending(backup_path):
-        return {"ok": False, "problems": ["incomplete publication; run repair"]}
-    manifest, problems = _load_manifest(backup_path)
-    if manifest is None:
-        return {"ok": False, "problems": problems or ["manifest invalid"]}
-    if problems:
-        return {"ok": False, "problems": problems}
-    if not backup_path.is_file():
-        return {"ok": False, "problems": ["backup missing"]}
-    try:
-        _require_private(backup_path)
-    except PermissionError:
-        return {"ok": False, "problems": ["backup is not a private regular file"]}
-    with tempfile.TemporaryDirectory(prefix="d04-restore-", dir=workspace) as temp_dir:
-        target = Path(temp_dir) / "restored.sqlite"
-        digest = hashlib.sha256()
-        size = 0
-        # Read the verified artifact through one handle: no verify/copy gap.
-        with open(backup_path, "rb") as source, open(target, "wb") as destination:
-            for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                digest.update(chunk)
-                size += len(chunk)
-                destination.write(chunk)
-        problems = []
-        if digest.hexdigest() != manifest["sha256"]:
-            problems.append("restored sha256 mismatch")
-        if size != manifest["bytes"]:
-            problems.append("restored size mismatch")
-        conn = sqlite3.connect(f"file:{target.as_posix()}?mode=ro", uri=True, timeout=30)
-        try:
-            integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
-            counts = table_counts(conn)
-        finally:
-            conn.close()
-        if integrity != "ok":
-            problems.append(f"restored integrity_check: {integrity}")
-        if counts != manifest["tables"]:
-            problems.append("restored table counts mismatch")
-        return {"ok": not problems, "isolated": True, "restored_sha256": digest.hexdigest(),
-                "restored_integrity": integrity, "tables": counts, "problems": problems}
+    """Rehearse restoration without changing either source or backup."""
+    return _inspect_snapshot(backup_path, workspace=workspace, restored=True)
 
 
 def main(argv=None):
