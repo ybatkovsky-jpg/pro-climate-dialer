@@ -111,7 +111,40 @@ GRAPH_SCHEMA = (
     """CREATE TRIGGER immutable_audit_delete BEFORE DELETE ON audit_log
        BEGIN SELECT RAISE(ABORT,'immutable audit'); END""",
 )
-MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA)
+GENERATION_SCHEMA = (
+    """CREATE TABLE generation_jobs (
+       id TEXT PRIMARY KEY NOT NULL, org_id TEXT NOT NULL, scenario_id TEXT NOT NULL,
+       actor_id TEXT NOT NULL REFERENCES users(id), request_key TEXT NOT NULL,
+       request_digest TEXT NOT NULL CHECK(length(request_digest)=64),
+       base_revision INTEGER NOT NULL, base_digest TEXT NOT NULL CHECK(length(base_digest)=64),
+       base_graph TEXT NOT NULL, brief_json TEXT NOT NULL, profile_id TEXT NOT NULL,
+       provider TEXT NOT NULL, status TEXT NOT NULL
+       CHECK(status IN ('running','ready','failed','applied','rejected')),
+       result_json TEXT, result_digest TEXT, error_code TEXT,
+       created_at INTEGER NOT NULL, deadline INTEGER NOT NULL,
+       applied_revision INTEGER, applied_digest TEXT, selected_alternative TEXT,
+       UNIQUE(org_id,actor_id,request_key),
+       FOREIGN KEY(org_id,scenario_id) REFERENCES scenarios(org_id,id),
+       FOREIGN KEY(org_id,profile_id) REFERENCES voice_profiles(org_id,id),
+       CHECK(status NOT IN ('ready','applied') OR (result_json IS NOT NULL AND result_digest IS NOT NULL)),
+       CHECK(status!='failed' OR error_code IS NOT NULL),
+       CHECK(status!='applied' OR (applied_revision IS NOT NULL AND applied_digest IS NOT NULL
+                                  AND selected_alternative IS NOT NULL)))""",
+    "CREATE INDEX generation_jobs_scope ON generation_jobs(org_id,scenario_id,created_at)",
+    """CREATE TRIGGER generation_job_input_immutable BEFORE UPDATE OF id,org_id,scenario_id,
+       actor_id,request_key,request_digest,base_revision,base_digest,base_graph,brief_json,
+       profile_id,provider,created_at,deadline ON generation_jobs
+       BEGIN SELECT RAISE(ABORT,'immutable generation input'); END""",
+    """CREATE TRIGGER generation_job_result_immutable BEFORE UPDATE OF result_json,result_digest
+       ON generation_jobs WHEN OLD.status!='running'
+       BEGIN SELECT RAISE(ABORT,'immutable generation result'); END""",
+    """CREATE TRIGGER generation_job_transition BEFORE UPDATE OF status ON generation_jobs
+       WHEN NOT (OLD.status=NEW.status OR
+          (OLD.status='running' AND NEW.status IN ('ready','failed')) OR
+          (OLD.status='ready' AND NEW.status IN ('applied','rejected')))
+       BEGIN SELECT RAISE(ABORT,'invalid generation transition'); END""",
+)
+MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA, GENERATION_SCHEMA)
 LEDGER = """CREATE TABLE studio_migrations (version INTEGER PRIMARY KEY,
     checksum TEXT NOT NULL, applied_at TEXT NOT NULL)"""
 SIDECARS = ("", "-wal", "-shm", "-journal")

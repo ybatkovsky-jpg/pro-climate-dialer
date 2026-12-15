@@ -11,12 +11,14 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .api import auth_router, scenario_router
 from .storage import StudioDB
+from .generation import configured_provider
+from .generation_api import generation_router
 
 MAX_BODY = 1024 * 1024
 ERROR_CODES = {
     "unauthenticated", "invalid_credentials", "csrf_failed", "forbidden",
     "not_found", "rate_limited", "invalid_request", "revision_conflict",
-    "digest_conflict", "invalid_state", "idempotency_conflict",
+    "digest_conflict", "invalid_state", "idempotency_conflict", "generation_invalid", "generation_timeout", "generation_provider_failed",
 }
 
 
@@ -25,7 +27,7 @@ def error(request, status, code):
         "code": code, "request_id": request.state.request_id})
 
 
-def create_app(db=None):
+def create_app(db=None, *, generation_provider=None, generation_timeout=30):
     store = db if db is not None else StudioDB.from_env()
 
     @asynccontextmanager
@@ -85,6 +87,8 @@ def create_app(db=None):
 
     app.include_router(auth_router(store))
     app.include_router(scenario_router(store))
+    app.include_router(generation_router(store, generation_provider if generation_provider is not None
+                                         else configured_provider(), timeout=generation_timeout))
     return app
 
 
