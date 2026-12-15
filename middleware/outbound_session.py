@@ -13,6 +13,9 @@ from core.voice_budget import VoiceBudget
 from core.staging_budget_args import budget_rub
 from uuid import UUID
 from .database import get_connection
+from . import database
+from core.rollback_guard import (assert_admission_open, database_identity,
+                                 reconciliation_guard, ReconciliationBusy)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +45,7 @@ def claim(session_uuid, *, phone="", scenario="", budget_hold=None):
     session_uuid = str(UUID(session_uuid))
     with get_connection() as db, db:
         db.execute("BEGIN IMMEDIATE")
+        assert_admission_open(db.execute("PRAGMA database_list").fetchone()[2])
         if db.execute("SELECT 1 FROM outbound_session WHERE slot=1").fetchone():
             raise RuntimeError("unresolved outbound session")
         if phone or scenario:
@@ -147,6 +151,17 @@ async def query_channel(session_uuid):
 
 async def reconcile(session_uuid):
     session_uuid = str(UUID(session_uuid))
+    path = database.DB_PATH
+    try:
+        with reconciliation_guard(path):
+            identity = database_identity(path)
+            return await _reconcile_owned(session_uuid, path, identity)
+    except ReconciliationBusy:
+        return {"session_uuid": session_uuid, "checked_at": time.time(),
+                "decision": "conflict", "basis": "reconciliation_or_rollback_in_progress"}
+
+
+async def _reconcile_owned(session_uuid, path, identity):
     with get_connection() as db:
         row = db.execute("SELECT session_uuid,phase,updated_at FROM outbound_session WHERE slot=1").fetchone()
         snapshot = tuple(row) if row else None
@@ -162,4 +177,14 @@ async def reconcile(session_uuid):
             observed = "invalid_uuid_exists_response"
     except Exception as exc:
         observed = "query_failed:" + type(exc).__name__
+    # A reply belongs to the exact database generation queried before I/O.
+    # An external replacement outside the cooperating rollback protocol
+    # must not turn old switch evidence into a release in a restored DB.
+    try:
+        unchanged = database_identity(database.DB_PATH) == identity
+    except OSError:
+        unchanged = False
+    if not unchanged:
+        return {"session_uuid": session_uuid, "checked_at": time.time(),
+                "decision": "conflict", "basis": "database_changed_during_check"}
     return _apply_reconciliation(session_uuid, observed, snapshot)
