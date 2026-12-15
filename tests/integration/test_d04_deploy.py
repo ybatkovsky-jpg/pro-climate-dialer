@@ -824,3 +824,244 @@ def test_d06_unlock_refuses_marker_replaced_during_pid_check(deploy_env, tmp_pat
         assert marker.read_bytes() == expected
     else:
         assert replacement.read_bytes() == expected
+
+
+def _offline_restore_copy(backup, target):
+    """Replace only disposable test state, inside rollback_window after stop."""
+    import shutil
+    assert db_backup.verify(backup)["ok"]
+    temp = target.with_name(target.name + ".restore-test")
+    with os.fdopen(db_backup.private_fd(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "wb") as dst:
+        with os.fdopen(db_backup.private_fd(backup, os.O_RDONLY), "rb") as src:
+            shutil.copyfileobj(src, dst)
+        dst.flush()
+        os.fsync(dst.fileno())
+    assert db_backup.sha256_file(temp) == db_backup.sha256_file(backup)
+    for suffix in db_backup.SIDECARS:
+        # All database handles have been closed before the test's offline swap.
+        Path(str(target) + suffix).unlink(missing_ok=True)
+    os.replace(temp, target)
+
+
+@pytest.mark.asyncio
+async def test_d06_rollback_pause_reconcile_stop_restore_both_stores(
+        isolated_repos, api_client, tmp_path, monkeypatch):
+    import asyncio
+    from uuid import uuid4
+    from core import call_handler, rollback_guard
+    from core.provider_state_store import ProviderStateStore
+    from middleware import auth, outbound_session
+    from middleware.database import get_connection
+    from middleware.circuit_store import CircuitStore
+    from middleware.queue import CallQueue, QueueItem
+
+    middleware = Path(isolated_repos.path)
+    staging = tmp_path / "staging.sqlite"
+    store = ProviderStateStore(staging)
+    store.initialize()
+    queue = CallQueue(CircuitStore(str(middleware)))
+    queue.restore_circuit()
+    monkeypatch.setattr(queue, "_is_calling_hours", lambda: True)
+    monkeypatch.setattr(type(queue), "_window", staticmethod(lambda _: True))
+    old_middleware = tmp_path / "old-middleware.sqlite"
+    old_staging = tmp_path / "old-staging.sqlite"
+    db_backup.backup(middleware, old_middleware)
+    db_backup.backup(staging, old_staging)
+    uid, stage_uid = str(uuid4()), str(uuid4())
+    outbound_session.claim(uid)
+    outbound_session.transition(uid, "unknown")
+    with store.transaction() as st:
+        st.active = (stage_uid, "test", "revision")
+    rollback_guard.pause(middleware)
+    rollback_guard.pause(staging)
+    with pytest.raises(RuntimeError, match="paused for rollback"):
+        outbound_session.claim(str(uuid4()))
+    with pytest.raises(RuntimeError, match="paused for rollback"):
+        with store.transaction() as st:
+            st.active = (str(uuid4()), "test", "revision")
+    with pytest.raises(RuntimeError, match="middleware outbound session unresolved"):
+        with rollback_guard.rollback_window(middleware, staging):
+            raise AssertionError("restore allowed with unresolved middleware slot")
+
+    monkeypatch.setattr(auth, "API_KEY", "offline-test-key")
+    monkeypatch.setattr(call_handler, "_active_handler", None)
+    entered, finish = asyncio.Event(), asyncio.Event()
+    queries = []
+
+    async def query(session_uuid):
+        queries.append(session_uuid)
+        entered.set()
+        await finish.wait()
+        return "false"
+
+    monkeypatch.setattr(outbound_session, "query_channel", query)
+    headers = {"X-API-Key": "offline-test-key"}
+    task = asyncio.create_task(api_client.post("/api/call/reconcile/" + uid, headers=headers))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        with pytest.raises(rollback_guard.ReconciliationBusy):
+            with rollback_guard.rollback_window(middleware, staging):
+                raise AssertionError("rollback allowed during A02 query")
+        duplicate = await api_client.post("/api/call/reconcile/" + uid, headers=headers)
+        assert duplicate.status_code == 409
+        assert duplicate.json()["detail"]["basis"] == "reconciliation_or_rollback_in_progress"
+        finish.set()
+        response = await asyncio.wait_for(task, 5)
+    finally:
+        finish.set()
+        if not task.done():
+            await asyncio.wait_for(task, 5)
+    assert response.status_code == 200 and queries == [uid]
+    assert outbound_session.current() is None
+    with get_connection() as db:
+        assert db.execute("SELECT COUNT(*) FROM calls WHERE call_id=?", (uid,)).fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM outbound_reconciliation_audit").fetchone()[0] == 1
+
+    # A02 has not released the independent staging slot.
+    with pytest.raises(RuntimeError, match="staging voice reservation unresolved"):
+        with rollback_guard.rollback_window(middleware, staging):
+            raise AssertionError("restore allowed with unresolved staging slot")
+    with store.transaction(terminal_confirmed=True) as st:
+        assert st.active[0] == stage_uid
+        st.active = None
+    item = QueueItem(phone="79000000071")
+    queue.add(item)
+    assert queue.get_next() is None
+    assert queue.stats["last_rejection"] == "rollback_admission_paused"
+    with get_connection() as db:
+        assert db.execute("SELECT status,attempt FROM outbound_queue_jobs WHERE job_id=?",
+                          (item.job_id,)).fetchone()[:] == ("pending", 0)
+
+    # The disposable service has no background workers; all API/query and DB
+    # operations have finished. Hold exclusion across BOTH actual file swaps.
+    with rollback_guard.rollback_window(middleware, staging):
+        _offline_restore_copy(old_middleware, middleware)
+        _offline_restore_copy(old_staging, staging)
+        with pytest.raises(rollback_guard.ReconciliationBusy):
+            with rollback_guard.reconciliation_guard(middleware):
+                raise AssertionError("A02 allowed inside restore window")
+    assert rollback_guard.paused(middleware) and rollback_guard.paused(staging)
+    assert db_backup.sha256_file(middleware) == db_backup.sha256_file(old_middleware)
+    assert db_backup.sha256_file(staging) == db_backup.sha256_file(old_staging)
+    with pytest.raises(RuntimeError, match="paused for rollback"):
+        outbound_session.claim(str(uuid4()))
+    with pytest.raises(RuntimeError, match="paused for rollback"):
+        with ProviderStateStore(staging).transaction() as st:
+            st.active = (str(uuid4()), "test", "revision")
+
+
+@pytest.mark.asyncio
+async def test_d06_late_a02_reply_cannot_release_restored_database(
+        isolated_repos, api_client, tmp_path, monkeypatch):
+    import asyncio
+    from uuid import uuid4
+    from core import call_handler, rollback_guard
+    from middleware import auth, outbound_session
+    from middleware.database import get_connection
+
+    state = Path(isolated_repos.path)
+    uid = str(uuid4())
+    outbound_session.claim(uid)
+    outbound_session.transition(uid, "unknown")
+    old = tmp_path / "old.sqlite"
+    db_backup.backup(state, old)
+    rollback_guard.pause(state)
+    monkeypatch.setattr(auth, "API_KEY", "offline-test-key")
+    monkeypatch.setattr(call_handler, "_active_handler", None)
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def query(session_uuid):
+        assert session_uuid == uid
+        entered.set()
+        await finish.wait()
+        return "false"
+
+    monkeypatch.setattr(outbound_session, "query_channel", query)
+    headers = {"X-API-Key": "offline-test-key"}
+    task = asyncio.create_task(api_client.post("/api/call/reconcile/" + uid, headers=headers))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        # Simulate an out-of-protocol operator replacement while A02 awaits
+        # its remote response. The restored DB even has the same slot tuple.
+        _offline_restore_copy(old, state)
+        before = db_backup.sha256_file(state)
+        finish.set()
+        response = await asyncio.wait_for(task, 5)
+    finally:
+        finish.set()
+        if not task.done():
+            await asyncio.wait_for(task, 5)
+    assert response.status_code == 409
+    assert response.json()["detail"]["basis"] == "database_changed_during_check"
+    assert outbound_session.current()["session_uuid"] == uid
+    with get_connection() as db:
+        assert db.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM outbound_reconciliation_audit").fetchone()[0] == 0
+    assert db_backup.sha256_file(state) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["middleware", "staging"])
+async def test_d06_pause_serializes_with_inflight_reservation(
+        isolated_repos, tmp_path, monkeypatch, kind):
+    import asyncio
+    import threading
+    from uuid import uuid4
+    from core import rollback_guard
+    from core.provider_state_store import ProviderStateStore
+    from middleware import outbound_session
+
+    state = Path(isolated_repos.path) if kind == "middleware" else tmp_path / "staging.sqlite"
+    uid = str(uuid4())
+    if kind == "staging":
+        store = ProviderStateStore(state)
+        store.initialize()
+    entered, release = threading.Event(), threading.Event()
+    pause_started = threading.Event()
+    real = rollback_guard.assert_admission_open
+
+    def check(path):
+        real(path)
+        entered.set()
+        assert release.wait(5), "reservation barrier timed out"
+
+    if kind == "middleware":
+        monkeypatch.setattr(outbound_session, "assert_admission_open", check)
+        def reserve():
+            outbound_session.claim(uid)
+    else:
+        monkeypatch.setattr(rollback_guard, "assert_admission_open", check)
+        def reserve():
+            with store.transaction() as st:
+                st.active = (uid, "test", "revision")
+
+    def pause():
+        pause_started.set()
+        rollback_guard.pause(state)
+
+    admission = asyncio.create_task(asyncio.to_thread(reserve))
+    pausing = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        pausing = asyncio.create_task(asyncio.to_thread(pause))
+        assert await asyncio.to_thread(pause_started.wait, 3)
+        assert not rollback_guard.paused(state)
+        assert not pausing.done()
+        release.set()
+        await asyncio.wait_for(admission, 5)
+        await asyncio.wait_for(pausing, 5)
+    finally:
+        release.set()
+        await asyncio.gather(admission, *([pausing] if pausing is not None else []),
+                             return_exceptions=True)
+    assert rollback_guard.paused(state)
+    if kind == "middleware":
+        assert outbound_session.current()["session_uuid"] == uid
+        with pytest.raises(RuntimeError, match="paused for rollback"):
+            outbound_session.claim(str(uuid4()))
+    else:
+        with store.transaction() as st:
+            assert st.active[0] == uid
+        with pytest.raises(RuntimeError, match="paused for rollback"):
+            with store.transaction() as st:
+                st.active = (str(uuid4()), "test", "revision")
