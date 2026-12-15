@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import secret_config
-from .private_storage import checked_path, private_parent
+from .private_storage import checked_path, private_parent, private_database
 
 APP_VERSION = "8.0.0"
 REQUIRED_SECRETS = ("ESL_PASSWORD", "API_KEY", "YANDEX_API_KEY")
@@ -132,9 +132,8 @@ def _check(checks, name, ok, detail):
 
 def _database_check(path):
     try:
-        checked_path(path)
-        private_parent(path)
-    except (PermissionError, FileNotFoundError):
+        path = private_database(path)
+    except (PermissionError, FileNotFoundError, sqlite3.Error):
         return False, "private state path rejected (symlink, traversal or permissions)"
     if not path.is_file():
         return False, "state database file not found"
@@ -142,7 +141,7 @@ def _database_check(path):
         info = path.stat()
         if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
             return False, "state database must be owned and mode 0600"
-    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=10)
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10)
     try:
         row = conn.execute("PRAGMA integrity_check").fetchone()
         if not row or row[0] != "ok":
@@ -176,6 +175,8 @@ def _record_dir_check(path):
 
 def preflight(environ=None, *, state_db, record_dir, min_disk_mb=DEFAULT_MIN_DISK_MB):
     """Run deployment preflight checks and return a JSON-serializable report."""
+    if type(min_disk_mb) is not int or min_disk_mb < DEFAULT_MIN_DISK_MB:
+        raise ValueError(f"minimum disk requirement is {DEFAULT_MIN_DISK_MB} MiB")
     env = dict(os.environ if environ is None else environ)
     checks = []
     _check(checks, "python_version", sys.version_info >= (3, 12),
@@ -200,7 +201,7 @@ def preflight(environ=None, *, state_db, record_dir, min_disk_mb=DEFAULT_MIN_DIS
     else:
         try:
             ok, detail = _database_check(state_path)
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, OSError, ValueError) as exc:
             ok, detail = False, type(exc).__name__
         _check(checks, "state_db", ok, detail)
     check_dir = Path(record_dir)
@@ -227,6 +228,8 @@ def main(argv=None):
     parser.add_argument("--record-dir", required=True, help="private recording directory")
     parser.add_argument("--min-disk-mb", type=int, default=DEFAULT_MIN_DISK_MB)
     args = parser.parse_args(argv)
+    if args.min_disk_mb < DEFAULT_MIN_DISK_MB:
+        parser.error(f"--min-disk-mb must be at least {DEFAULT_MIN_DISK_MB}")
     report = preflight(state_db=args.state, record_dir=args.record_dir,
                        min_disk_mb=args.min_disk_mb)
     print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
