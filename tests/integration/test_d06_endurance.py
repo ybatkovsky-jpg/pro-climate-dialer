@@ -5,6 +5,13 @@ limit is raised. D06_ENDURANCE_SESSIONS selects 1..1000 admitted calls.
 """
 import asyncio
 import gc
+import sqlite3
+import sys
+import threading
+import weakref
+from collections import Counter, defaultdict
+from functools import lru_cache, wraps
+from contextlib import contextmanager
 import json
 import os
 import platform
@@ -22,8 +29,20 @@ from core.provider_state_store import ProviderStateStore
 from core.voice_budget import VoiceBudget
 from scripts import staging_smoke
 from tests.integration.d01_harness import D01Stand
-from tests.integration.test_d03_load import rss_bytes
+from tests.integration.test_d03_load import process_memory
 from tests.integration.test_staging_smoke import environment  # noqa: F401
+
+
+@lru_cache(maxsize=1)
+def _handle_api():
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    fn = kernel.GetProcessHandleCount
+    fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    fn.restype = wintypes.BOOL
+    return fn, kernel.GetCurrentProcess()
 
 
 def _count_handles():
@@ -32,13 +51,226 @@ def _count_handles():
     if os.name == "nt":
         import ctypes
         from ctypes import wintypes
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.GetCurrentProcess.restype = wintypes.HANDLE
-        kernel.GetProcessHandleCount.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        fn, handle = _handle_api()
         count = wintypes.DWORD()
-        if kernel.GetProcessHandleCount(kernel.GetCurrentProcess(), ctypes.byref(count)):
+        if fn(handle, ctypes.byref(count)):
             return count.value, "handle"
     return None, "unavailable"
+
+
+@lru_cache(maxsize=1)
+def _handle_types_api():
+    """Windows process handle snapshot; no duplicated handles, no object names."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("HandleValue", wintypes.HANDLE), ("HandleCount", ctypes.c_size_t),
+                    ("PointerCount", ctypes.c_size_t), ("GrantedAccess", wintypes.ULONG),
+                    ("ObjectTypeIndex", wintypes.ULONG), ("HandleAttributes", wintypes.ULONG),
+                    ("Reserved", wintypes.ULONG)]
+
+    ntdll = ctypes.WinDLL("ntdll")
+    fn = ntdll.NtQueryInformationProcess
+    fn.argtypes = [wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p,
+                   wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
+    fn.restype = ctypes.c_long
+    return fn, Entry
+
+
+def _handle_types():
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    try:
+        fn, entry = _handle_types_api()
+        _, handle = _handle_api()
+        # ProcessHandleInformation=51; optional diagnostic, not an OS gate.
+        size = 65536
+        for _ in range(5):
+            buf = ctypes.create_string_buffer(size)
+            used = wintypes.ULONG()
+            status = fn(handle, 51, buf, size, ctypes.byref(used))
+            if status == 0:
+                header = 2 * ctypes.sizeof(ctypes.c_size_t)
+                count = ctypes.c_size_t.from_buffer(buf).value
+                if header + count * ctypes.sizeof(entry) > size:
+                    return None
+                entries = (entry * count).from_buffer(buf, header)
+                return dict(Counter(str(row.ObjectTypeIndex) for row in entries))
+            size = max(size * 2, used.value)
+            if size > 16 * 1024 * 1024:
+                break
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+class History:
+    """Raw records go to disk in stream mode; memory mode is the A/B control.
+
+    Calls may be edited until the next append. Only the current row is kept
+    in stream mode; materialization occurs AFTER the final memory sample.
+    """
+    def __init__(self, path=None):
+        self.items = [] if path is None else None
+        self.path = path
+        self.pending = None
+        self.count = 0
+        self.file = path.open("w", encoding="utf-8") if path else None
+
+    def append(self, item):
+        if self.items is not None:
+            self.items.append(item)
+        else:
+            self.flush_pending()
+            self.pending = item
+        self.count += 1
+
+    def flush_pending(self):
+        if self.pending is not None:
+            self.file.write(json.dumps(self.pending, allow_nan=False) + "\n")
+            self.pending = None
+
+    def __len__(self):
+        return self.count
+
+    def __getitem__(self, index):
+        if self.items is not None:
+            return self.items[index]
+        if index != -1 or self.pending is None:
+            raise IndexError(index)
+        return self.pending
+
+    def finish(self):
+        if self.items is not None:
+            return self.items
+        self.flush_pending()
+        self.file.close()
+        with self.path.open(encoding="utf-8") as source:
+            return [json.loads(line) for line in source]
+
+
+def _deep_bytes(value, visited=None):
+    """Python-owned size, deliberately not an RSS estimator or native size."""
+    if visited is None:
+        visited = set()
+    if id(value) in visited:
+        return 0
+    visited.add(id(value))
+    size = sys.getsizeof(value)
+    if isinstance(value, dict):
+        size += sum(_deep_bytes(k, visited) + _deep_bytes(v, visited) for k,v in value.items())
+    elif isinstance(value, (list, tuple, set)):
+        size += sum(_deep_bytes(v, visited) for v in value)
+    return size
+
+
+class PhaseProfile:
+    """Per-call elapsed time by actual operation, including worker-thread DB calls."""
+    def __init__(self, mp):
+        self.values = defaultdict(lambda: [0, 0.0, 0.0])
+        self.lock = threading.Lock()
+        self.enabled = os.getenv("D06_PROFILE", "0") == "1"
+        if not self.enabled:
+            return
+        from core import smoke_crm
+        for owner, name, key in ((smoke_crm, "deliver", "crm"),
+                                  (staging_smoke, "run_duplex", "duplex"),
+                                  (D01Stand, "begin", "stand_begin"),
+                                  (D01Stand, "close_session", "stand_close")):
+            original = getattr(owner, name)
+            def wrap_async(fn, label):
+                @wraps(fn)
+                async def wrapped(*args, **kwargs):
+                    t = time.perf_counter_ns()
+                    try:
+                        return await fn(*args, **kwargs)
+                    finally:
+                        self.add(label, t)
+                return wrapped
+            mp.setattr(owner, name, wrap_async(original, key))
+        original_reserve = VoiceBudget.reserve_in_transaction
+        def reserve(*args, **kwargs):
+            t = time.perf_counter_ns()
+            try:
+                return original_reserve(*args, **kwargs)
+            finally:
+                self.add("budget_reserve", t)
+        mp.setattr(VoiceBudget, "reserve_in_transaction", staticmethod(reserve))
+        original_connect = sqlite3.connect
+        profile = self
+
+        class TimedConnection(sqlite3.Connection):
+            def execute(self, sql, *args, **kwargs):
+                t = time.perf_counter_ns()
+                try:
+                    return super().execute(sql, *args, **kwargs)
+                finally:
+                    profile.add("sql_execute", t)
+            def __exit__(self, *args):
+                t = time.perf_counter_ns()
+                try:
+                    return super().__exit__(*args)
+                finally:
+                    profile.add("sql_transaction_exit", t)
+            def close(self):
+                t = time.perf_counter_ns()
+                try:
+                    return super().close()
+                finally:
+                    profile.add("sql_close", t)
+
+        def connect(*args, **kwargs):
+            t = time.perf_counter_ns()
+            try:
+                kwargs.setdefault("factory", TimedConnection)
+                return original_connect(*args, **kwargs)
+            finally:
+                self.add("sql_connect", t)
+
+        mp.setattr(sqlite3, "connect", connect)
+        original_fsync = os.fsync
+        def fsync(fd):
+            t = time.perf_counter_ns()
+            try:
+                return original_fsync(fd)
+            finally:
+                self.add("fsync", t)
+        mp.setattr(os, "fsync", fsync)
+
+    def add(self, label, start_ns):
+        if self.enabled:
+            elapsed = (time.perf_counter_ns() - start_ns) / 1e6
+            with self.lock:
+                row = self.values[label]
+                row[0] += 1
+                row[1] += elapsed
+                row[2] = max(row[2], elapsed)
+
+    def drain(self):
+        with self.lock:
+            values = {key: {"count": row[0], "total_ms": round(row[1], 3),
+                            "max_ms": round(row[2], 3)} for key, row in self.values.items()}
+            self.values.clear()
+        return values
+
+
+def _checkpoint(stand, probe, calls, seen, raw_ttfa, index):
+    loop = asyncio.get_running_loop()
+    proactor = getattr(loop, "_proactor", None)
+    return {"index": index, **process_memory(), "handles": _count_handles()[0],
+            "handle_types": _handle_types(),
+            "threads": len(threading.enumerate()),
+            "proactor_pending": len(getattr(proactor, "_cache", {})) if proactor else None,
+            "live_observed_objects": {key: len(refs) for key, refs in probe.weak.items()},
+            "python_owned_bytes": {
+                "sample_history": _deep_bytes(probe.samples.items) if isinstance(probe.samples, History) else _deep_bytes(probe.samples),
+                "call_history": _deep_bytes(calls.items),
+                "crm_emulator": _deep_bytes(stand.comments),
+                "correlation_and_ttfa": _deep_bytes((seen, raw_ttfa)),
+            }}
 
 
 def _percentiles(values):
@@ -67,21 +299,25 @@ class Probe:
     def __init__(self, monkeypatch):
         self.bridges, self.clients, self.http = [], [], []
         self.samples = []
+        self.weak = {key: weakref.WeakSet() for key in ("bridge", "esl", "http")}
         self.started = time.perf_counter()
         self.cpu_start = time.process_time()
-        for cls, bucket in ((MediaBridge, self.bridges), (LegacyESLClient, self.clients),
-                            (aiohttp.ClientSession, self.http)):
+        for cls, bucket, key in ((MediaBridge, self.bridges, "bridge"),
+                                 (LegacyESLClient, self.clients, "esl"),
+                                 (aiohttp.ClientSession, self.http, "http")):
             original = cls.__init__
-            def observe(obj, *args, _original=original, _bucket=bucket, **kwargs):
+            def observe(obj, *args, _original=original, _bucket=bucket,
+                        _weak=self.weak[key], **kwargs):
                 _original(obj, *args, **kwargs)
                 _bucket.append(obj)
+                _weak.add(obj)
             monkeypatch.setattr(cls, "__init__", observe)
 
     def sample(self, stand=None, *, phase="during", index=None):
         handles, kind = _count_handles()
         sample = {"elapsed_s": round(time.perf_counter() - self.started, 4),
                   "cpu_s": round(time.process_time() - self.cpu_start, 4),
-                  "rss_bytes": rss_bytes(), "handles": handles, "handle_kind": kind,
+                  **process_memory(), "handles": handles, "handle_kind": kind,
                   "tasks": len(asyncio.all_tasks()), "phase": phase, "index": index,
                   "media_ws": sum(b._ws is not None and not b._ws.closed for b in self.bridges),
                   "http_sessions": sum(not h.closed for h in self.http),
@@ -148,28 +384,41 @@ async def test_d06_measured_endurance(tmp_path, monkeypatch, environment):
     assert 1 <= sessions <= 1000
     stand = D01Stand(tmp_path, monkeypatch, shared_sessions=sessions)
     probe = Probe(monkeypatch)
-    raw_ttfa, calls, seen = [], [], set()
+    history_mode = os.getenv("D06_HISTORY_MODE", "memory")
+    assert history_mode in ("memory", "stream")
+    calls = History(tmp_path / "calls.jsonl" if history_mode == "stream" else None)
+    probe.samples = History(tmp_path / "samples.jsonl" if history_mode == "stream" else None)
+    raw_ttfa, seen = [], set()
+    profile = PhaseProfile(monkeypatch)
+    checkpoints = []
     observed = []
     original_report = staging_smoke.report
 
     def capture(*args, **kwargs):
         observed.extend(args[2].get("ttfa_samples_ms", []))
-        return original_report(*args, **kwargs)
+        t = time.perf_counter_ns()
+        try:
+            return original_report(*args, **kwargs)
+        finally:
+            profile.add("smoke_report", t)
 
     monkeypatch.setattr(staging_smoke, "report", capture)
     report = {"schema": "d06-endurance-v1", "platform": platform.platform(),
               "python": platform.python_version(), "requested": sessions,
               "admission_limit": 1, "state": "shared_sqlite", "calls": calls,
-              "samples": probe.samples, "ok": False}
+              "samples": probe.samples, "history_mode": history_mode,
+              "profile_enabled": profile.enabled, "checkpoints": checkpoints, "ok": False}
     original_tasks = set(asyncio.all_tasks())
     await stand.start()
     gc.collect()
     before = probe.sample(stand, phase="baseline")
+    checkpoints.append(_checkpoint(stand, probe, calls, seen, raw_ttfa, 0))
     watch = asyncio.create_task(probe.watch(stand))
     baseline = set(asyncio.all_tasks())
     start = time.perf_counter()
     try:
         for index in range(sessions):
+            cycle_start = time.perf_counter_ns()
             await stand.begin()
             peer = stand.peer
             # Verify the durable slot at the actual switch ANSWER boundary.
@@ -226,8 +475,14 @@ async def test_d06_measured_endurance(tmp_path, monkeypatch, environment):
                 assert voice_accounting.status(db, uid)["terminal"] == 1
             await probe.assert_closed(stand, baseline)
             calls[-1]["resources_closed"] = True
+            t = time.perf_counter_ns()
             gc.collect()
+            profile.add("gc_collect", t)
             probe.sample(stand, phase="after_call", index=index + 1)
+            row["whole_iteration_ms"] = round((time.perf_counter_ns()-cycle_start)/1e6, 3)
+            row["phase_profile"] = profile.drain()
+            if index == 0 or (index+1) % 100 == 0 or index+1 == sessions:
+                checkpoints.append(_checkpoint(stand, probe, calls, seen, raw_ttfa, index+1))
         with store._db() as db:
             terminal = db.execute("SELECT session_id FROM staging_budget_terminal").fetchall()
             ledger = db.execute("SELECT session_id FROM voice_budget_call").fetchall()
@@ -257,8 +512,13 @@ async def test_d06_measured_endurance(tmp_path, monkeypatch, environment):
         gc.collect()
         after = probe.sample(stand, phase="final")
         elapsed = time.perf_counter() - start
+        # The final RSS/handle snapshot precedes materialization of streamed history.
+        report["before_materialize"] = _checkpoint(stand, probe, calls, seen, raw_ttfa, len(calls))
+        calls = calls.finish()
+        probe.samples = probe.samples.finish()
+        report["calls"], report["samples"] = calls, probe.samples
         post = [s for s in probe.samples if s["phase"] == "after_call"]
-        fields = ("rss_bytes", "handles", "tasks", "media_ws", "http_sessions",
+        fields = ("rss_bytes", "private_bytes", "handles", "tasks", "media_ws", "http_sessions",
                   "esl_connections", "peer_connections")
         peaks = {field: max((s[field] for s in probe.samples if s[field] is not None), default=None)
                  for field in fields}
@@ -280,6 +540,28 @@ async def test_d06_measured_endurance(tmp_path, monkeypatch, environment):
                       ttfa=_percentiles(raw_ttfa),
                       rss_after_calls=[s["rss_bytes"] for s in post],
                       handles_after_calls=[s["handles"] for s in post])
+        blocks = []
+        for offset in range(0, len(calls), 100):
+            block = calls[offset:offset+100]
+            phases = defaultdict(list)
+            for row in block:
+                for key, value in row.get("phase_profile", {}).items():
+                    phases[key].append(value["total_ms"])
+            blocks.append({"first": offset+1, "last": offset+len(block),
+                           "cycle": _percentiles([r["elapsed_ms"] for r in block if "elapsed_ms" in r]),
+                           "iteration": _percentiles([r["whole_iteration_ms"] for r in block if "whole_iteration_ms" in r]),
+                           "phases": {key: _percentiles(values) for key, values in phases.items()}})
+        report["scaling_blocks"] = blocks
+        # Isolate test-owned data by dropping it after durable equality checks,
+        # then sample again. No production state or DB row is deleted.
+        report["after_materialize"] = process_memory()
+        stand.comments.clear()
+        stand.provider_calls.clear()
+        stand.crm_calls.clear()
+        raw_ttfa.clear()
+        seen.clear()
+        gc.collect()
+        report["after_emulator_release"] = {**process_memory(), "handles": _count_handles()[0]}
         _write_report(report, "endurance-" + str(sessions))
         if teardown_error is not None:
             raise teardown_error
