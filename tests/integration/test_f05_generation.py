@@ -229,7 +229,7 @@ def test_limits_and_interrupted_job_recovery(env):
                  base_graph,brief_json,profile_id,provider,status,created_at,deadline)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'running',?,?)""",
                 (jobid,org,draft["id"],owner,body["idempotency_key"],
-                 hash_json(request.model_dump(mode="json")),1,draft["graph_digest"],
+                 hash_json(request.model_dump(mode="json",exclude={"knowledge"})),1,draft["graph_digest"],
                  canonical_graph(Graph.model_validate(draft["graph"])),
                  canonical_json(request.brief.model_dump()),profile,"mock-v1",
                  int(time.time())-40,int(time.time())-1))
@@ -241,7 +241,7 @@ def test_limits_and_interrupted_job_recovery(env):
 def test_migration_and_external_opt_in(env):
     db,org,profile=env
     with db.connection() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0]==len(MIGRATIONS)==4
+        assert conn.execute("PRAGMA user_version").fetchone()[0]==len(MIGRATIONS)
     assert isinstance(configured_provider({}),MockProvider)
     with pytest.raises(ValueError):
         configured_provider({"STUDIO_GENERATION_PROVIDER":"openai"})
@@ -297,12 +297,12 @@ def test_upgrade_v3_to_generation_preserves_existing_draft(tmp_path):
     root=tmp_path/"studio"
     root.mkdir(mode=0o700)
     protected=(tmp_path/"middleware.db",tmp_path/"staging.db")
-    old=StudioDB(root/"state.db",protected=protected,migrations=MIGRATIONS[:-1])
+    old=StudioDB(root/"state.db",protected=protected,migrations=MIGRATIONS[:3])
     old.initialize()
     org,owner=bootstrap(old,"Demo","owner",PW)
     with old.connection(write=True) as conn:
         draft=repo.create_scenario(conn,owner,org,"Preserved",str(uuid4()))
-    new=StudioDB(old.path,protected=protected)
+    new=StudioDB(old.path,protected=protected,migrations=MIGRATIONS[:4])
     new.initialize()
     with new.connection() as conn:
         scenario=repo.scoped_scenario(conn,owner,draft["id"])

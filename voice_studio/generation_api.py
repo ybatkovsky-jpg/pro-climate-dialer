@@ -13,6 +13,7 @@ from .api import PREFIX, StrictModel, authenticated, path_id
 from .graph import (Graph, UUIDText, Key, Digest, Revision, canonical_uuid,
                     canonical_graph, canonical_json, graph_digest, hash_json)
 from .generation import Brief, parse_proposal, choose
+from . import knowledge as kb
 
 ROLES = {"owner", "admin", "manager"}
 TIMEOUT = 30
@@ -25,6 +26,7 @@ class CreateJob(StrictModel):
     expected_revision: Revision
     idempotency_key: UUIDText
     brief: Brief
+    knowledge: list[kb.Pin] = Field(default_factory=list,max_length=kb.MAX_PINS)
 
     @field_validator("scenario_id", "voice_profile_id", "idempotency_key")
     @classmethod
@@ -64,10 +66,11 @@ def _proposal(row):
     return parse_proposal(row["result_json"], base, row["profile_id"])
 
 
-def _result(row):
+def _result(conn,row):
     out = {k: row[k] for k in ("id","scenario_id","org_id","base_revision","base_digest",
            "provider","status","error_code","created_at","deadline","applied_revision",
            "applied_digest","selected_alternative")}
+    out["knowledge"] = kb.job_knowledge(conn,row)
     out["brief"] = json.loads(row["brief_json"])
     out["base_graph"] = json.loads(row["base_graph"])
     if row["result_json"] is not None:
@@ -77,13 +80,13 @@ def _result(row):
     return out
 
 
-def _response(row, request, *, created=False):
+def _response(conn,row, request, *, created=False):
     if row["status"] == "failed":
         status = {"generation_invalid":422,"generation_timeout":504}.get(row["error_code"],503)
         return JSONResponse(status_code=status, content={"code":row["error_code"],
                             "request_id":request.state.request_id,"job_id":row["id"]})
     return JSONResponse(status_code=202 if row["status"]=="running" else 201 if created else 200,
-                        content=_result(row))
+                        content=_result(conn,row))
 
 
 def generation_router(store, provider, *, timeout=TIMEOUT):
@@ -95,7 +98,13 @@ def generation_router(store, provider, *, timeout=TIMEOUT):
     @router.post("/generation/jobs")
     async def create(body: CreateJob, request: Request):
         authenticated(store, request, mutation=True)
-        request_digest = hash_json(body.model_dump(mode="json"))
+        payload = body.model_dump(mode="json")
+        # Preserve F05 idempotency digests for requests without knowledge.
+        if not payload["knowledge"]:
+            del payload["knowledge"]
+        else:
+            payload["knowledge"].sort(key=lambda p:p["version_id"])
+        request_digest = hash_json(payload)
         with store.connection(write=True) as conn:
             actor = auth.principal(conn, request, mutation=True)["user_id"]
             scenario = repo.scoped_scenario(conn, actor, body.scenario_id, ROLES)
@@ -106,7 +115,7 @@ def generation_router(store, provider, *, timeout=TIMEOUT):
             if existing is not None:
                 if existing["request_digest"] != request_digest:
                     raise HTTPException(409,"idempotency_conflict")
-                return _response(_expire(conn,dict(existing)),request)
+                return _response(conn,_expire(conn,dict(existing)),request)
             base = repo.get_draft(conn,scenario)
             if base.revision != body.expected_revision:
                 raise HTTPException(409,"revision_conflict")
@@ -114,6 +123,7 @@ def generation_router(store, provider, *, timeout=TIMEOUT):
                     or len(canonical_graph(base).encode('utf-8')) > 128*1024):
                 raise HTTPException(422,"invalid_request")
             repo.get_voice_profile(conn,actor,org,body.voice_profile_id)
+            knowledge = kb.resolve_pins(conn,actor,org,body.knowledge)
             if slot.locked():
                 raise HTTPException(429,"rate_limited")
             now = int(time.time())
@@ -126,12 +136,13 @@ def generation_router(store, provider, *, timeout=TIMEOUT):
             job_id = str(uuid4())
             conn.execute("""INSERT INTO generation_jobs
                 (id,org_id,scenario_id,actor_id,request_key,request_digest,base_revision,base_digest,
-                 base_graph,brief_json,profile_id,provider,status,created_at,deadline)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'running',?,?)""",
+                 base_graph,brief_json,profile_id,provider,status,created_at,deadline,knowledge_digest)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'running',?,?,?)""",
                 (job_id,org,body.scenario_id,actor,body.idempotency_key,request_digest,
                  base.revision,graph_digest(base),canonical_graph(base),
                  canonical_json(body.brief.model_dump()),body.voice_profile_id,provider.name,
-                 now,now+max(1,int(timeout))+2))
+                 now,now+max(1,int(timeout))+2,hash_json([{"version_id":v["id"],"digest":v["digest"]} for v in knowledge])))
+            conn.executemany("INSERT INTO generation_knowledge VALUES(?,?,?,?)",[(org,job_id,v["id"],v["digest"]) for v in knowledge])
             auth.audit(conn,request.state.request_id,"generation_create","success",
                        org_id=org,actor_id=actor,entity_id=job_id)
         # Provider is asynchronous, receives only data and no DB connection.
@@ -140,7 +151,7 @@ def generation_router(store, provider, *, timeout=TIMEOUT):
         code, result = None, None
         try:
             async with slot:
-                raw = await asyncio.wait_for(provider.generate(body.brief,base,body.voice_profile_id),
+                raw = await asyncio.wait_for(provider.generate(body.brief,base,body.voice_profile_id,knowledge=kb.provider_context(knowledge)) if knowledge else provider.generate(body.brief,base,body.voice_profile_id),
                                              timeout=timeout)
             result = parse_proposal(raw,base,body.voice_profile_id)
         except (asyncio.TimeoutError, TimeoutError):
@@ -164,7 +175,7 @@ def generation_router(store, provider, *, timeout=TIMEOUT):
         with store.connection() as conn:
             current_actor = auth.principal(conn,request,mutation=True)["user_id"]
             row = _scoped(conn,current_actor,job_id)
-            return _response(row,request,created=True)
+            return _response(conn,row,request,created=True)
 
     @router.get("/generation/jobs")
     def list_jobs(request: Request, scenario_id: str, limit: int = Query(20, ge=1, le=50),
@@ -185,7 +196,7 @@ def generation_router(store, provider, *, timeout=TIMEOUT):
     def get(job_id: str, request: Request):
         with store.connection(write=True) as conn:
             actor = auth.principal(conn,request)["user_id"]
-            return _result(_expire(conn,_scoped(conn,actor,path_id(job_id))))
+            return _result(conn,_expire(conn,_scoped(conn,actor,path_id(job_id))))
 
     @router.post("/generation/jobs/{job_id}/apply")
     def apply(job_id: str, body: ApplyJob, request: Request):
@@ -207,6 +218,7 @@ def generation_router(store, provider, *, timeout=TIMEOUT):
                 raise HTTPException(409,"invalid_state")
             if current.revision != row["base_revision"] or graph_digest(current) != row["base_digest"]:
                 raise HTTPException(409,"revision_conflict")
+            kb.job_knowledge(conn,row)
             try:
                 graph = choose(_proposal(row),body.alternative_id)
             except ValueError:
@@ -226,12 +238,12 @@ def generation_router(store, provider, *, timeout=TIMEOUT):
             actor = auth.principal(conn,request,mutation=True)["user_id"]
             row = _scoped(conn,actor,path_id(job_id))
             if row["status"] == "rejected":
-                return _result(row)
+                return _result(conn,row)
             if row["status"] != "ready":
                 raise HTTPException(409,"invalid_state")
             conn.execute("UPDATE generation_jobs SET status='rejected' WHERE id=?",(row["id"],))
             auth.audit(conn,request.state.request_id,"generation_reject","success",
                        org_id=row["org_id"],actor_id=actor,entity_id=row["id"])
-            return _result(_scoped(conn,actor,row["id"]))
+            return _result(conn,_scoped(conn,actor,row["id"]))
 
     return router

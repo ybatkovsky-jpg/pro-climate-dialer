@@ -13,12 +13,13 @@ from .api import auth_router, scenario_router
 from .storage import StudioDB
 from .generation import configured_provider
 from .generation_api import generation_router
+from .knowledge_api import knowledge_router
 
 MAX_BODY = 1024 * 1024
 ERROR_CODES = {
     "unauthenticated", "invalid_credentials", "csrf_failed", "forbidden",
     "not_found", "rate_limited", "invalid_request", "revision_conflict",
-    "digest_conflict", "invalid_state", "idempotency_conflict", "generation_invalid", "generation_timeout", "generation_provider_failed",
+    "digest_conflict", "invalid_state", "idempotency_conflict", "generation_invalid", "generation_timeout", "generation_provider_failed", "knowledge_invalid", "knowledge_not_approved", "knowledge_superseded",
 }
 
 
@@ -86,6 +87,7 @@ def create_app(db=None, *, generation_provider=None, generation_timeout=30):
         return {"status": "ok", "mode": "offline"}
 
     app.include_router(auth_router(store))
+    app.include_router(knowledge_router(store))
     app.include_router(scenario_router(store))
     app.include_router(generation_router(store, generation_provider if generation_provider is not None
                                          else configured_provider(), timeout=generation_timeout))

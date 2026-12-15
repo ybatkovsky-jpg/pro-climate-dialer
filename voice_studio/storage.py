@@ -144,7 +144,66 @@ GENERATION_SCHEMA = (
           (OLD.status='ready' AND NEW.status IN ('applied','rejected')))
        BEGIN SELECT RAISE(ABORT,'invalid generation transition'); END""",
 )
-MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA, GENERATION_SCHEMA)
+KNOWLEDGE_SCHEMA = (
+    """CREATE TABLE knowledge_items (
+       org_id TEXT NOT NULL REFERENCES organizations(id), id TEXT NOT NULL UNIQUE,
+       corpus TEXT NOT NULL CHECK(corpus IN ('sales','company')),
+       kind TEXT NOT NULL CHECK(kind IN ('research','expert','hypothesis','fact')),
+       created_by TEXT NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL,
+       PRIMARY KEY(org_id,id),
+       CHECK((corpus='company' AND kind='fact') OR
+             (corpus='sales' AND kind IN ('research','expert','hypothesis'))))""",
+    """CREATE TABLE knowledge_drafts (
+       org_id TEXT NOT NULL, item_id TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>=1),
+       card_json TEXT NOT NULL, digest TEXT NOT NULL CHECK(length(digest)=64),
+       PRIMARY KEY(org_id,item_id),
+       FOREIGN KEY(org_id,item_id) REFERENCES knowledge_items(org_id,id))""",
+    """CREATE TABLE knowledge_versions (
+       org_id TEXT NOT NULL, id TEXT NOT NULL UNIQUE, item_id TEXT NOT NULL,
+       version INTEGER NOT NULL CHECK(version>=1), draft_revision INTEGER NOT NULL CHECK(draft_revision>=1),
+       card_json TEXT NOT NULL, digest TEXT NOT NULL CHECK(length(digest)=64),
+       submitted_by TEXT NOT NULL REFERENCES users(id), submitted_at INTEGER NOT NULL,
+       PRIMARY KEY(org_id,id), UNIQUE(org_id,item_id,version), UNIQUE(org_id,item_id,draft_revision),
+       FOREIGN KEY(org_id,item_id) REFERENCES knowledge_items(org_id,id))""",
+    """CREATE TABLE knowledge_approvals (
+       org_id TEXT NOT NULL, version_id TEXT NOT NULL, digest TEXT NOT NULL CHECK(length(digest)=64),
+       actor_id TEXT NOT NULL REFERENCES users(id), approved_at INTEGER NOT NULL, request_id TEXT NOT NULL,
+       PRIMARY KEY(org_id,version_id),
+       FOREIGN KEY(org_id,version_id) REFERENCES knowledge_versions(org_id,id))""",
+    """CREATE TABLE generation_knowledge (
+       org_id TEXT NOT NULL, job_id TEXT NOT NULL REFERENCES generation_jobs(id),
+       version_id TEXT NOT NULL, digest TEXT NOT NULL CHECK(length(digest)=64),
+       PRIMARY KEY(job_id,version_id),
+       FOREIGN KEY(org_id,version_id) REFERENCES knowledge_versions(org_id,id))""",
+    "CREATE INDEX knowledge_items_scope ON knowledge_items(org_id,corpus,kind)",
+    """CREATE TRIGGER knowledge_item_immutable BEFORE UPDATE ON knowledge_items
+       BEGIN SELECT RAISE(ABORT,'immutable knowledge identity'); END""",
+    """CREATE TRIGGER knowledge_version_immutable BEFORE UPDATE ON knowledge_versions
+       BEGIN SELECT RAISE(ABORT,'immutable knowledge version'); END""",
+    """CREATE TRIGGER knowledge_version_delete BEFORE DELETE ON knowledge_versions
+       BEGIN SELECT RAISE(ABORT,'immutable knowledge version'); END""",
+    """CREATE TRIGGER knowledge_approval_immutable BEFORE UPDATE ON knowledge_approvals
+       BEGIN SELECT RAISE(ABORT,'immutable knowledge approval'); END""",
+    """CREATE TRIGGER knowledge_approval_delete BEFORE DELETE ON knowledge_approvals
+       BEGIN SELECT RAISE(ABORT,'immutable knowledge approval'); END""",
+    """CREATE TRIGGER knowledge_approval_digest BEFORE INSERT ON knowledge_approvals
+       WHEN NOT EXISTS (SELECT 1 FROM knowledge_versions v WHERE v.org_id=NEW.org_id
+                        AND v.id=NEW.version_id AND v.digest=NEW.digest)
+       BEGIN SELECT RAISE(ABORT,'knowledge approval digest mismatch'); END""",
+    """CREATE TRIGGER generation_knowledge_guard BEFORE INSERT ON generation_knowledge
+       WHEN NOT EXISTS (SELECT 1 FROM generation_jobs j JOIN knowledge_approvals a
+         ON a.org_id=j.org_id WHERE j.id=NEW.job_id AND j.org_id=NEW.org_id AND j.status='running'
+         AND a.version_id=NEW.version_id AND a.digest=NEW.digest)
+       BEGIN SELECT RAISE(ABORT,'invalid knowledge pin'); END""",
+    """CREATE TRIGGER generation_knowledge_immutable BEFORE UPDATE ON generation_knowledge
+       BEGIN SELECT RAISE(ABORT,'immutable knowledge pin'); END""",
+    """CREATE TRIGGER generation_knowledge_delete BEFORE DELETE ON generation_knowledge
+       BEGIN SELECT RAISE(ABORT,'immutable knowledge pin'); END""",
+    """ALTER TABLE generation_jobs ADD COLUMN knowledge_digest TEXT NOT NULL DEFAULT 'legacy'""",
+    """CREATE TRIGGER generation_knowledge_digest_immutable BEFORE UPDATE OF knowledge_digest ON generation_jobs
+       BEGIN SELECT RAISE(ABORT,'immutable knowledge digest'); END""",
+)
+MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA, GENERATION_SCHEMA, KNOWLEDGE_SCHEMA)
 LEDGER = """CREATE TABLE studio_migrations (version INTEGER PRIMARY KEY,
     checksum TEXT NOT NULL, applied_at TEXT NOT NULL)"""
 SIDECARS = ("", "-wal", "-shm", "-journal")
