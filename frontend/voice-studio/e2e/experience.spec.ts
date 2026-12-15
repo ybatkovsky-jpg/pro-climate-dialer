@@ -105,7 +105,7 @@ test('F13 real offline experience collection, evidence, cohort analytics, sample
   expect(report.groups.kind.crm_outcome).toBe(1);
   const crm=report.rates.find((x:{kind:string})=>x.kind==='crm_outcome');
   expect(crm.rate_assigned).toBe(.5);expect(crm.rate_answered).toBe(1);
-  const crmRow=analytics.getByRole('row').filter({has:analytics.getByRole('rowheader',{name:'Результат CRM',exact:true})});
+  const crmRow=analytics.getByRole('row').filter({has:page.getByRole('rowheader',{name:'Результат CRM',exact:true})});
   await expect(crmRow).toContainText('50%');await expect(crmRow).toContainText('100%');
   await analytics.screenshot({path:info.outputPath('21-f13-experience-analytics.png')});
   await page.getByLabel('Seed выборки',{exact:true}).fill('f13-browser-seed');
