@@ -4,7 +4,7 @@ import json
 import time
 from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Query, Request
-from . import auth, publication
+from . import auth, publication, experience
 from .api import PREFIX, authenticated, path_id
 from .graph import canonical_json
 from .simulation import SimulationRequest, simulate
@@ -46,6 +46,8 @@ def simulation_router(store):
                      "scripted-v1",status,canonical_json(result),int(time.time())))
                 auth.audit(conn,request.state.request_id,"simulation_execute",status,
                            org_id=p["org_id"],actor_id=actor,entity_id=run_id)
+                experience.collect_safely(conn,actor,p["org_id"],request.state.request_id,
+                                          experience.collect_simulation,run_id)
             return {"id":run_id,"version_id":body.version_id,"status":status,"result":result}
 
     @r.get("/simulations")
