@@ -203,6 +203,9 @@ class CallQueue:
         from .contact_consent import assert_allowed
         key = self._key(item.phone)
         with self._db() as db:
+            from core.rollback_guard import paused
+            if paused(self._circuit_store.path):
+                self._reject("rollback_admission_paused")
             assert_allowed(item.phone, db)
             if db.execute("SELECT 1 FROM outbound_session").fetchone():
                 self._reject("unresolved_outbound_session")
