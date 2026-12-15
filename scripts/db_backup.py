@@ -509,6 +509,8 @@ def restore_verify(backup_path, *, workspace=None):
     live database are never touched. The restored copy's SHA-256 is compared
     with the manifest so in-place content edits are detected too."""
     backup_path = checked_path(backup_path)
+    if _pending(backup_path):
+        return {"ok": False, "problems": ["incomplete publication; run repair"]}
     manifest, problems = _load_manifest(backup_path)
     if manifest is None:
         return {"ok": False, "problems": problems or ["manifest invalid"]}
