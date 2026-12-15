@@ -180,8 +180,10 @@ def test_rbac_csrf_org_scope_and_no_live(client,env):
                            ("approve",{"expected_digest":x["digest"]}),
                            ("reject",{"expected_digest":x["digest"],"reason":"test"})):
         expect(client.post(U+"/"+x["id"]+"/"+action,json=payload),403)
-    for path in ("/originate","/esl","/start-call","/proposals/live"):
+    for path in ("/originate","/esl","/start-call","/proposals/live-only/start"):
         expect(client.post(P+path,headers=h,json={}),404)
+    # The GET /proposals/{pid} pattern matches this path, but POST is forbidden.
+    expect(client.post(P+"/proposals/live",headers=h,json={}),405)
 
 def test_published_base_preserved_new_clips_required(client,env,published):
     h=signin(client,"owner")
