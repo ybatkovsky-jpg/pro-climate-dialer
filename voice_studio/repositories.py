@@ -275,3 +275,25 @@ def list_approvals(conn, actor_id, version_id):
     return [dict(x) for x in conn.execute("""SELECT * FROM scenario_approvals
         WHERE org_id=? AND version_id=? ORDER BY created_at,id""",
         (row["org_id"], version_id))]
+
+
+def profile_result(row):
+    # Consent evidence reference is deliberately not exposed by this editor API.
+    return {key: row[key] for key in ("id", "org_id", "label", "consent_state", "version")}
+
+
+def list_voice_profiles(conn, actor_id, org_id, limit, offset):
+    auth.membership(conn, actor_id, org_id)
+    return [profile_result(row) for row in conn.execute(
+        """SELECT id,org_id,label,consent_state,version FROM voice_profiles
+           WHERE org_id=? ORDER BY label,id LIMIT ? OFFSET ?""", (org_id, limit, offset))]
+
+
+def list_versions(conn, actor_id, scenario_id, limit, offset):
+    scenario = scoped_scenario(conn, actor_id, scenario_id)
+    rows = conn.execute("""SELECT * FROM scenario_versions
+        WHERE org_id=? AND scenario_id=? ORDER BY version DESC LIMIT ? OFFSET ?""",
+        (scenario["org_id"], scenario_id, limit, offset)).fetchall()
+    for row in rows:
+        verify_version(conn, row)
+    return [version_result(row) for row in rows]

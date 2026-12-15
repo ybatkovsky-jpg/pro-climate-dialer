@@ -90,6 +90,16 @@ class ScenarioCreate(StrictModel):
         return normalized_text(value).strip()
 
 
+class ProfileCreate(StrictModel):
+    org_id: UUIDText
+    label: str = Field(min_length=1, max_length=200)
+
+    @field_validator("label")
+    @classmethod
+    def normalize_label(cls, value):
+        return normalized_text(value).strip()
+
+
 class DraftPatch(StrictModel):
     expected_revision: Revision
     graph: Graph
@@ -113,6 +123,31 @@ def path_id(value):
 
 def scenario_router(store):
     router = APIRouter(prefix=PREFIX)
+
+    @router.get("/voice-profiles")
+    def profiles(request: Request, org_id: str, limit: int = Query(100, ge=1, le=200),
+                 offset: int = Query(0, ge=0, le=100000)):
+        with store.connection() as conn:
+            user = auth.principal(conn, request)
+            return {"items": repo.list_voice_profiles(conn, user["user_id"], path_id(org_id),
+                                                      limit, offset)}
+
+    @router.post("/voice-profiles", status_code=201)
+    def create_profile(body: ProfileCreate, request: Request):
+        authenticated(store, request, mutation=True)
+        with store.connection(write=True) as conn:
+            user = auth.principal(conn, request, mutation=True)
+            row = repo.create_voice_profile(conn, user["user_id"], body.org_id, body.label,
+                                            request.state.request_id)
+            return repo.profile_result(row)
+
+    @router.get("/scenarios/{scenario_id}/versions")
+    def versions(scenario_id: str, request: Request, limit: int = Query(50, ge=1, le=100),
+                 offset: int = Query(0, ge=0, le=100000)):
+        with store.connection() as conn:
+            user = auth.principal(conn, request)
+            return {"items": repo.list_versions(conn, user["user_id"], path_id(scenario_id),
+                                                limit, offset)}
 
     @router.get("/scenarios")
     def list_items(request: Request, org_id: str, limit: int = Query(50, ge=1, le=200),
