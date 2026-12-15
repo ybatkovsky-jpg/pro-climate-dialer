@@ -25,7 +25,16 @@ BASE_SCHEMA = (
        actor_id TEXT REFERENCES users(id), action TEXT NOT NULL, entity_id TEXT,
        outcome TEXT NOT NULL, occurred_at INTEGER NOT NULL, request_id TEXT NOT NULL)""",
 )
-MIGRATIONS = (BASE_SCHEMA,)
+AUTH_SCHEMA = (
+    """CREATE TABLE sessions (token_hash TEXT PRIMARY KEY NOT NULL,
+       user_id TEXT NOT NULL REFERENCES users(id), csrf_hash TEXT NOT NULL,
+       created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+       revoked_at INTEGER, CHECK(expires_at > created_at))""",
+    "CREATE INDEX sessions_user_idx ON sessions(user_id)",
+    """CREATE TABLE rate_limits (bucket TEXT PRIMARY KEY NOT NULL,
+       window_start INTEGER NOT NULL, attempts INTEGER NOT NULL CHECK(attempts > 0))""",
+)
+MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA)
 LEDGER = """CREATE TABLE studio_migrations (version INTEGER PRIMARY KEY,
     checksum TEXT NOT NULL, applied_at TEXT NOT NULL)"""
 SIDECARS = ("", "-wal", "-shm", "-journal")
