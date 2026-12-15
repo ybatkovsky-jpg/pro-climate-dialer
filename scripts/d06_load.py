@@ -25,6 +25,7 @@ def main(argv=None):
     parser.add_argument("--fault-rounds", type=int, default=3)
     parser.add_argument("--restart-rounds", type=int, default=3)
     parser.add_argument("--seed", type=int, default=20261215)
+    parser.add_argument("--history", choices=("memory", "stream"), default=os.getenv("D06_HISTORY_MODE", "stream"))
     parser.add_argument("--out", type=Path, required=True, help="new directory for evidence")
     args = parser.parse_args(argv)
     if not 2 <= args.overload <= 1000 or not 1 <= args.fault_rounds <= 100 or not 1 <= args.restart_rounds <= 100:
@@ -32,12 +33,18 @@ def main(argv=None):
     out = args.out.absolute()
     out.mkdir(parents=True, exist_ok=False)
     commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
-    manifest = {"schema": "d06-load-run-v1", "head_sha": commit.stdout.strip() if commit.returncode == 0 else None,
+    head = commit.stdout.strip() if commit.returncode == 0 else None
+    if not head or (os.getenv("GITHUB_SHA") and head != os.environ["GITHUB_SHA"]):
+        raise RuntimeError("load runner requires exact checked-out git SHA")
+    manifest = {"schema": "d06-load-run-v2", "head_sha": head,
+                "ci_run_id": os.getenv("GITHUB_RUN_ID"), "history_mode": args.history,
+                "phase_profiling": True,
                 "platform": platform.platform(), "python": platform.python_version(),
                 "sessions": args.sessions, "overload": args.overload, "fault_rounds": args.fault_rounds,
                 "restart_rounds": args.restart_rounds, "seed": args.seed, "runs": [], "ok": False}
     started = time.perf_counter()
     commands = [
+        ("budget-profile", ["tests/integration/test_c03_accounting.py::test_d06_budget_scaling_profile"]),
         ("endurance", [ENDURANCE + "::test_d06_measured_endurance"]),
         ("overload", [ENDURANCE + "::test_d06_measured_overload"]),
         ("faults", [ENDURANCE + "::test_d06_measured_random_faults"]),
@@ -48,6 +55,7 @@ def main(argv=None):
             directory = out / name
             directory.mkdir()
             env = dict(os.environ, D06_METRICS_DIR=str(directory),
+                       D06_HISTORY_MODE=args.history, D06_PROFILE="1",
                        D06_ENDURANCE_SESSIONS=str(args.sessions),
                        D06_OVERLOAD_ATTEMPTS=str(args.overload),
                        D06_FAULT_ROUNDS=str(args.fault_rounds), D06_FAULT_SEED=str(args.seed))
@@ -60,7 +68,8 @@ def main(argv=None):
                 result = subprocess.run(command, cwd=ROOT, env=env, stdout=log,
                                         stderr=subprocess.STDOUT)
             evidence = sorted(p.name for p in directory.glob("*.json"))
-            expected = ({"endurance-" + str(args.sessions) + ".json"} if name == "endurance" else
+            expected = ({"budget-scaling.json"} if name == "budget-profile" else
+                        {"endurance-" + str(args.sessions) + ".json"} if name == "endurance" else
                         {"overload.json"} if name == "overload" else
                         {"random-faults.json"} if name == "faults" else
                         {"a02-restart.json", "d01-restart.json"})
