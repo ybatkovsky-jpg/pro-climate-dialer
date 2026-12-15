@@ -105,3 +105,46 @@ def test_d05_audit_flags_missing_document(tmp_path):
     report = d05_audit.audit(_tree(tmp_path, docs_missing=("D05_FINAL_AUDIT.md",)))
     assert report["ok"] is False
     assert "docs/D05_FINAL_AUDIT.md" in report["docs_missing"]
+
+
+def test_d06_current_ci_run_is_never_queried_as_acceptance_evidence(tmp_path, monkeypatch):
+    root = _tree(tmp_path)
+    monkeypatch.setenv("GITHUB_RUN_ID", "49325578718")
+    queried = []
+
+    def info(run_id):
+        queried.append(run_id)
+        return {"headBranch": d05_audit.BRANCH, "conclusion": "success",
+                "headSha": "1721978" + "0" * 33,
+                "jobs": [{"name": name, "conclusion": "success"}
+                         for name in d05_audit.REQUIRED_JOBS]}
+
+    monkeypatch.setattr(d05_audit, "_ci_run_info", info)
+    report = d05_audit.audit(root, check_ci=True)
+    assert report["registry_valid"]
+    assert report["ci_verified"] is False and not report["ok"]
+    assert "49325578718" not in queried
+    assert queried == ["123456789"] * len(BASE)
+    assert all(not report["ci_check"][f"{task}:49325578718"]["ok"]
+               for task in TASKS if task not in BASE)
+    assert any("current CI run cannot be historical" in p for p in report["problems"])
+
+
+def test_d06_historical_ci_evidence_independent_of_current_workflow(tmp_path, monkeypatch):
+    root = _tree(tmp_path)
+    monkeypatch.setenv("GITHUB_RUN_ID", "999999999")
+    queried = []
+
+    def info(run_id):
+        queried.append(run_id)
+        return {"headBranch": d05_audit.BRANCH, "conclusion": "success",
+                "headSha": "1721978" + "0" * 33,
+                "jobs": [{"name": name, "conclusion": "success"}
+                         for name in (*d05_audit.REQUIRED_JOBS, "windows-smoke", "windows-b06")]}
+
+    monkeypatch.setattr(d05_audit, "_ci_run_info", info)
+    report = d05_audit.audit(root, check_ci=True)
+    assert report["ci_verified"] is True
+    assert set(queried) == {"123456789", "49325578718"}
+    assert "999999999" not in queried
+    assert all(item["ok"] for item in report["ci_check"].values())
