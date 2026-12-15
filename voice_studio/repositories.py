@@ -106,6 +106,34 @@ def update_draft(conn, actor_id, scenario_id, expected_revision, graph, request_
     return draft_result(scenario, graph)
 
 
+def verify_version(conn, row):
+    """Check all persisted projections before treating a snapshot as approved."""
+    graph = Graph.model_validate_json(row["graph_json"])
+    if (graph.scenario_id != row["scenario_id"]
+            or graph.revision != row["draft_revision"]
+            or graph.voice_profile_id != row["voice_profile_id"]
+            or canonical_graph(graph) != row["graph_json"]
+            or graph_digest(graph) != row["graph_digest"]
+            or text_digest(graph) != row["text_digest"]
+            or validate_graph(graph)):
+        raise RuntimeError("version integrity failed")
+    expected = sorted((u.id, u.text, u.locale, utterance_digest(u))
+                      for u in graph.utterances)
+    actual = [tuple(item) for item in conn.execute(
+        """SELECT id,text,locale,text_digest FROM utterances
+           WHERE org_id=? AND version_id=? ORDER BY id""",
+        (row["org_id"], row["id"]))]
+    if actual != expected:
+        raise RuntimeError("utterance projection integrity failed")
+    approvals = conn.execute(
+        """SELECT kind,digest,decision FROM scenario_approvals
+           WHERE org_id=? AND version_id=?""", (row["org_id"], row["id"])).fetchall()
+    required = [("text", row["graph_digest"], "approved")] if row["state"] == "text_approved" else []
+    if [tuple(item) for item in approvals] != required:
+        raise RuntimeError("approval integrity failed")
+    return graph
+
+
 def snapshot_version(conn, actor_id, scenario_id, expected_revision, expected_digest, request_id):
     scenario = scoped_scenario(conn, actor_id, scenario_id, {"owner", "admin", "manager"})
     org_id = scenario["org_id"]
@@ -124,6 +152,7 @@ def snapshot_version(conn, actor_id, scenario_id, expected_revision, expected_di
     if existing is not None:
         if existing["graph_digest"] != digest:
             raise RuntimeError("version integrity failed")
+        verify_version(conn, existing)
         return version_result(existing)
     version = conn.execute("""SELECT COALESCE(MAX(version),0)+1 FROM scenario_versions
         WHERE org_id=? AND scenario_id=?""", (org_id, scenario_id)).fetchone()[0]
@@ -150,16 +179,17 @@ def approve_version(conn, actor_id, version_id, digest, request_id):
     row = scoped_version(conn, actor_id, version_id, {"owner", "admin"})
     if row["graph_digest"] != digest:
         raise HTTPException(409, "digest_conflict")
-    graph = Graph.model_validate_json(row["graph_json"])
-    if graph_digest(graph) != digest or text_digest(graph) != row["text_digest"]:
-        raise RuntimeError("version integrity failed")
+    graph = verify_version(conn, row)
     # Reject approvals on stale drafts. Existing immutable approvals are
     # returned idempotently; later editing creates a new, unapproved snapshot.
     if row["state"] == "text_approved":
         return version_result(row)
     scenario = scoped_scenario(conn, actor_id, row["scenario_id"])
-    if get_draft(conn, scenario).revision != row["draft_revision"]:
+    current = get_draft(conn, scenario)
+    if current.revision != row["draft_revision"]:
         raise HTTPException(409, "revision_conflict")
+    if graph_digest(current) != digest:
+        raise HTTPException(409, "digest_conflict")
     if validate_graph(graph):
         raise HTTPException(422, "invalid_request")
     conn.execute("INSERT INTO scenario_approvals VALUES(?,?,?,?,?,?,?,?,?)",
