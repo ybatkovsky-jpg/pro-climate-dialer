@@ -1287,3 +1287,84 @@ def test_d06_preflight_disk_floor_cannot_be_lowered(deploy_env):
     state, records = deploy_env
     with pytest.raises(ValueError, match="minimum disk requirement"):
         deploy_checks.preflight(state_db=state, record_dir=records, min_disk_mb=0)
+
+
+@pytest.mark.parametrize("point", ["scratch-copy", "restore-db"])
+def test_d06_repair_itself_can_crash_and_retry(deploy_env, tmp_path, point):
+    import subprocess
+    import sys
+    state, _ = deploy_env
+    target = tmp_path / "backup.sqlite"
+    old = db_backup.backup(state, target)
+    _seed(state)
+    before = db_backup.sha256_file(state)
+    _crash_publication(state, target, "publish-db", True)
+    db_backup.unlock(target)
+    code = """
+import os, sys
+from scripts import db_backup as b
+target, point = sys.argv[1:]
+original_copy = b._copy_verified
+original_replace = os.replace
+def copy(src, dst, digest):
+    if point == "scratch-copy":
+        dst.write_bytes(b"partial scratch")
+        os._exit(73)
+    return original_copy(src, dst, digest)
+def replace(src, dst, *args, **kwargs):
+    result = original_replace(src, dst, *args, **kwargs)
+    if point == "restore-db" and str(dst) == target:
+        os._exit(73)
+    return result
+b._copy_verified = copy
+os.replace = replace
+b.repair(target)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(target), point],
+        cwd=Path(__file__).resolve().parents[2], capture_output=True, timeout=30)
+    assert result.returncode == 73, result.stderr.decode(errors="replace")
+    assert list(tmp_path.glob(".d04-repair-*"))
+    assert not db_backup.verify(target)["ok"]
+    assert db_backup.unlock(target)["removed"]
+    assert db_backup.repair(target)["ok"]
+    assert db_backup.verify(target)["sha256"] == old["sha256"]
+    assert not list(tmp_path.glob(".d04-*"))
+    assert db_backup.sha256_file(state) == before
+
+
+@pytest.mark.parametrize("phase", ["lock", "pending"])
+def test_d06_interrupted_json_serialization_does_not_publish_partial_marker(deploy_env, tmp_path, phase):
+    import subprocess
+    import sys
+    state, _ = deploy_env
+    target = tmp_path / "backup.sqlite"
+    old = db_backup.backup(state, target)
+    _seed(state)
+    before = db_backup.sha256_file(state)
+    code = """
+import os,sys,json
+from scripts import db_backup as b
+state, target, phase = sys.argv[1:]
+original = json.dump
+def dump(value, handle, *args, **kwargs):
+    if ((phase == "lock" and isinstance(value, dict) and "pid" in value) or
+        (phase == "pending" and isinstance(value, dict) and "temps" in value)):
+        handle.write('{"partial":')
+        handle.flush()
+        os.fsync(handle.fileno())
+        os._exit(73)
+    return original(value, handle, *args, **kwargs)
+json.dump = dump
+b.backup(state,target,overwrite=True)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(state), str(target), phase],
+        cwd=Path(__file__).resolve().parents[2], capture_output=True, timeout=30)
+    assert result.returncode == 73, result.stderr.decode(errors="replace")
+    assert not db_backup._pending(target)
+    assert db_backup.verify(target)["sha256"] == old["sha256"]
+    assert db_backup.unlock(target)["removed"] is (phase == "pending")
+    assert db_backup.backup(state, target, overwrite=True)["tables"]["calls"] == 1
+    assert db_backup.verify(target)["ok"]
+    assert db_backup.sha256_file(state) == before
