@@ -108,13 +108,15 @@ jobs:
         env:
           D06_METRICS_DIR: d06-metrics
         run: python -m pytest -q -s tests/integration/test_c03_accounting.py::test_d06_budget_scaling_profile
+      - name: D06 operator CLI full short profile
+        run: python -m scripts.d06_load --sessions 10 --overload 8 --fault-rounds 1 --restart-rounds 1 --history stream --out d06-metrics/cli
       - name: Upload D06 measured results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: d06-metrics-${{ runner.os }}-${{ github.run_id }}
           path: d06-metrics/
-          if-no-files-found: warn
+          if-no-files-found: error
       - name: D05 audit with live CI evidence (registry, git SHAs, CI runs)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -128,7 +130,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements-test.txt
-      - run: python -m pytest -q tests/integration/test_staging_smoke.py tests/integration/test_a05_recording.py tests/integration/test_d01_smoke.py tests/integration/test_d02_security.py tests/integration/test_d04_deploy.py tests/integration/test_d05_audit.py
+      - run: python -m pytest -q tests/integration/test_staging_smoke.py tests/integration/test_a05_recording.py tests/integration/test_d01_smoke.py tests/integration/test_d02_security.py tests/integration/test_d04_deploy.py tests/integration/test_d05_audit.py tests/integration/test_d06_operator_cli.py
 
 
   windows-b06:
@@ -160,13 +162,15 @@ jobs:
         env:
           D06_METRICS_DIR: d06-metrics
         run: python -m pytest -q -s tests/integration/test_c03_accounting.py::test_d06_budget_scaling_profile
+      - name: D06 operator CLI full short profile
+        run: python -m scripts.d06_load --sessions 10 --overload 8 --fault-rounds 1 --restart-rounds 1 --history stream --out d06-metrics/cli
       - name: Upload D06 measured results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: d06-metrics-${{ runner.os }}-${{ github.run_id }}
           path: d06-metrics/
-          if-no-files-found: warn
+          if-no-files-found: error
       - name: C01 standalone binding regression
         run: python -m pytest -q tests/integration/test_c01_outbox.py::test_api_foreign_local_deal_rejected_before_originate
       - name: C01 reverse collection order
@@ -187,9 +191,9 @@ jobs:
     timeout-minutes: 180
     env:
       D06_SESSIONS_INPUT: ${{ matrix.sessions }}
-      D06_OVERLOAD_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.overload || 64 }}
-      D06_FAULT_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs['fault-rounds'] || 3 }}
-      D06_RESTART_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs['restart-rounds'] || 3 }}
+      D06_OVERLOAD_INPUT: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.overload) || '64' }}
+      D06_FAULT_INPUT: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs['fault-rounds']) || '3' }}
+      D06_RESTART_INPUT: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs['restart-rounds']) || '3' }}
       D06_HISTORY_MODE: ${{ matrix.history }}
       D06_PROFILE: '1'
     steps:
