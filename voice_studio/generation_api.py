@@ -56,7 +56,8 @@ def _expire(conn, row):
 
 def _proposal(row):
     base = Graph.model_validate_json(row["base_graph"])
-    if graph_digest(base) != row["base_digest"] or base.revision != row["base_revision"]:
+    if (graph_digest(base) != row["base_digest"] or base.revision != row["base_revision"]
+            or base.scenario_id != row["scenario_id"]):
         raise RuntimeError("generation base integrity failed")
     if row["result_json"] is None or hash_json(json.loads(row["result_json"])) != row["result_digest"]:
         raise RuntimeError("generation result integrity failed")

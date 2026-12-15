@@ -4,6 +4,10 @@ on:
     branches: ['dev/voice-scenario-studio']
 permissions:
   contents: read
+env:
+  STUDIO_GENERATION_PROVIDER: mock
+  STUDIO_ALLOW_EXTERNAL_GENERATION: '0'
+
 jobs:
   chromium-linux:
     runs-on: ubuntu-24.04

@@ -215,11 +215,14 @@ class ExternalProvider:
                     data.extend(chunk)
                     if len(data) > 512*1024:
                         raise ValueError("provider response too large")
-                result = json.loads(data)
-                choice = result["choices"][0]
-                if choice["finish_reason"] != "stop":
-                    raise ValueError("partial provider output")
-                return choice["message"]["content"]
+                try:
+                    result = json.loads(data, object_pairs_hook=_unique_pairs)
+                    choice = result["choices"][0]
+                    if choice["finish_reason"] != "stop":
+                        raise ValueError("partial provider output")
+                    return choice["message"]["content"]
+                except (KeyError, IndexError, TypeError) as exc:
+                    raise ValueError("invalid provider envelope") from exc
 
 
 def configured_provider(env=None):

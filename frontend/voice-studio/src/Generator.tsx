@@ -17,16 +17,25 @@ function selectedGraph(p:Proposal,alternative:string):Graph{
  const entry=p.graph.nodes.find(n=>n.id===p.graph.entry);
  return {...p.graph,utterances:p.graph.utterances.map(u=>u.id===entry?.utterance_id&&text?{...u,text}:u)};
 }
+function stable(value:unknown):string{
+ if(Array.isArray(value)){
+  const items=value.map(stable).sort();return '['+items.join(',')+']';
+ }
+ if(value!==null&&typeof value==='object'){
+  const obj=value as Record<string,unknown>;return '{'+Object.keys(obj).sort().map(k=>JSON.stringify(k)+':'+stable(obj[k])).join(',')+'}';
+ }
+ return JSON.stringify(value);
+}
 function diff(before:Graph,after:Graph){
  const result:{kind:string;id:string;before:string;after:string}[]=[];
  for(const field of ['nodes','utterances'] as const){
-  const old=new Map(before[field].map(x=>[x.id,JSON.stringify(x)])),next=new Map(after[field].map(x=>[x.id,JSON.stringify(x)]));
+  const old=new Map(before[field].map(x=>[x.id,stable(x)])),next=new Map(after[field].map(x=>[x.id,stable(x)]));
   for(const id of new Set([...old.keys(),...next.keys()])){
    if(old.get(id)!==next.get(id))result.push({kind:field==='nodes'?'Блок':'Текстовка',id,before:old.get(id)??'—',after:next.get(id)??'—'});
   }
  }
  for(const field of ['entry','voice_profile_id','global_routes','limits'] as const){
-  if(JSON.stringify(before[field])!==JSON.stringify(after[field]))result.push({kind:'Правило',id:field,before:JSON.stringify(before[field]),after:JSON.stringify(after[field])});
+  if(stable(before[field])!==stable(after[field]))result.push({kind:'Правило',id:field,before:JSON.stringify(before[field]),after:JSON.stringify(after[field])});
  }
  return result;
 }
@@ -58,7 +67,7 @@ export function Generator({draft,org,onClose,onDraft}:{draft:Draft;org:Organizat
   const ctl=new AbortController();controller.current=ctl;
   const timer=window.setTimeout(()=>ctl.abort(),35000);
   try{await fn(ctl.signal)}catch(e){if(active.current){setError(ctl.signal.aborted?new ApiError(504,'generation_timeout'):e);
-   if(e instanceof ApiError&&e.jobId){try{const j=await api<Job>(path+'/'+e.jobId,{signal:ctl.signal});if(active.current)display(j)}catch{/* original error retained */}}
+   if(e instanceof ApiError&&e.jobId){try{const j=await api<Job>(path+'/'+e.jobId,{signal:ctl.signal});if(active.current){display(j);if(j.status!=='running')pending.current=null}}catch{/* original error retained */}}
   }}finally{window.clearTimeout(timer);if(active.current){setBusy(false);setRefresh(x=>x+1)}}
  }
  function field<K extends keyof Brief>(key:K,value:Brief[K]){setBrief(b=>({...b,[key]:value}));pending.current=null;setConfirmed(false)}
@@ -75,7 +84,7 @@ export function Generator({draft,org,onClose,onDraft}:{draft:Draft;org:Organizat
   if(active.current){setCurrent(d);onDraft(d);setJob(j=>j?{...j,status:'applied',applied_revision:d.revision,selected_alternative:choice}:j);setMessage('Предложение применено: редакция '+d.revision+'. Не утверждено и не опубликовано.');setConfirmed(false)}
  })}
  async function reject(){if(!job)return;await perform(async signal=>{const j=await api<Job>(path+'/'+job.id+'/reject',{method:'POST',signal});if(active.current){display(j);setMessage('Предложение отклонено. Черновик не изменён.')}})}
- const proposal=job?.proposal,graph=proposal?selectedGraph(proposal,choice):null,stale=job?.base_revision!==current.revision||job?.base_digest!==current.graph_digest;
+ const proposal=job?.proposal,graph=proposal?selectedGraph(proposal,choice):null,changes=graph?diff(current.graph,graph):[],stale=job?.base_revision!==current.revision||job?.base_digest!==current.graph_digest;
  return <section className="panel generator" aria-label="Генератор сценариев">
   <div className="section-heading"><div><h2 ref={title} tabIndex={-1}>Генератор сценариев</h2><p className="muted fine">Сохранённая редакция {current.revision} · Предложения не публикуются автоматически</p></div><button className="secondary" disabled={busy} onClick={onClose}>Вернуться в редактор</button></div>
   <div className="notice">По умолчанию используется детерминированный офлайн-шаблон, а не LLM. Внешний провайдер доступен только при явной настройке оператора. Не вводите секреты или персональные данные.</div>
@@ -98,7 +107,7 @@ export function Generator({draft,org,onClose,onDraft}:{draft:Draft;org:Organizat
    <h3>Ветви и возражения</h3><ul className="plain-list">{graph.nodes.map(n=><li key={n.id}><div><strong>{n.id} · {kinds[n.type]}</strong><p>{textFor(graph,n)||'Без реплики'}</p><small>{n.type==='end'?outcomes[n.outcome]:edges(graph).filter(e=>e.from===n.id).map(e=>e.label+' → '+e.to).join('; ')}</small></div></li>)}</ul><p className="fine muted">Глобальные правила: отказ, запрет контакта, небезопасная ситуация.</p><ul>{proposal.objections.map((o,i)=><li key={i}>{o.label} → {o.node_id}</li>)}</ul>
    <h3>Критика предложения</h3><ul>{proposal.critique.map((c,i)=><li key={i}>{c}</li>)}</ul>
    <h3>Реплики для проверки и записи ({graph.utterances.length})</h3><p className="muted fine">Наличие готового аудио не проверено. Это список текстов, а не подтверждённая запись.</p><ul className="plain-list">{graph.utterances.map(u=><li key={u.id}>{u.text}</li>)}</ul>
-   <h3>Различия с сохранённым графом</h3><p className="muted fine">Текущий черновик: редакция {current.revision}. Применение заменяет граф целиком.</p><div className="generation-diff">{diff(current.graph,graph).map(d=><details key={d.kind+d.id}><summary>{d.kind} · {d.id}</summary><div className="compare"><div><h4>Сейчас</h4><pre>{d.before}</pre></div><div><h4>Предложение</h4><pre>{d.after}</pre></div></div></details>)}</div>
+   <h3>Различия с сохранённым графом</h3><p className="muted fine">Текущий черновик: редакция {current.revision}. Применение заменяет граф целиком.</p><div className="generation-diff">{changes.length===0&&<p className="muted">Различий нет.</p>}{changes.map(d=><details key={d.kind+d.id}><summary>{d.kind} · {d.id}</summary><div className="compare"><div><h4>Сейчас</h4><pre>{d.before}</pre></div><div><h4>Предложение</h4><pre>{d.after}</pre></div></div></details>)}</div>
    {job.status==='ready'&&<>{stale&&<p role="alert" className="notice error">Основа устарела. Сформируйте новое предложение для актуальной редакции. Ваше предложение сохранено в истории.</p>}<label className="check-label"><input type="checkbox" checked={confirmed} disabled={busy||stale} onChange={e=>setConfirmed(e.target.checked)}/>Я проверил различия и подтверждаю замену черновика.</label><div className="toolbar"><button className="primary" disabled={busy||stale||!choice||!confirmed} onClick={()=>void apply()}>Применить к черновику</button><button className="secondary" disabled={busy} onClick={()=>void reject()}>Отклонить</button><button className="secondary" disabled={busy} onClick={()=>void reloadDraft()}>Проверить актуальную редакцию</button></div></>}
    </>}
   </section>}

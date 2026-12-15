@@ -249,3 +249,64 @@ def test_migration_and_external_opt_in(env):
         "STUDIO_ALLOW_EXTERNAL_GENERATION":"1","STUDIO_LLM_API_KEY":"synthetic-not-used",
         "STUDIO_LLM_MODEL":"synthetic-model"})
     assert isinstance(provider,ExternalProvider)
+
+
+def test_running_job_replay_does_not_invoke_provider_twice(env):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    class GatedProvider(MockProvider):
+        def __init__(self):
+            self.started, self.release = Event(), Event()
+            self.calls = 0
+
+        async def generate(self, *args):
+            self.calls += 1
+            self.started.set()
+            if not await asyncio.to_thread(self.release.wait, 10):
+                raise RuntimeError("test provider gate not released")
+            return await super().generate(*args)
+
+    db,org,profile=env
+    provider=GatedProvider()
+    with TestClient(create_app(db,generation_provider=provider),base_url="https://localhost") as client:
+        h=signin(client)
+        draft,body=setup(client,org,profile,h)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first=pool.submit(client.post,P+"/generation/jobs",headers=h,json=body)
+            try:
+                assert provider.started.wait(5)
+                second=client.post(P+"/generation/jobs",headers=h,json=body)
+                assert second.status_code==202,second.text
+                running=second.json()
+                assert running["status"]=="running"
+                assert client.get(P+"/generation/jobs/"+running["id"]).json()["status"]=="running"
+                assert client.post(P+"/generation/jobs",headers=h,
+                    json={**body,"idempotency_key":str(uuid4())}).status_code==429
+                unchanged(client,draft)
+            finally:
+                provider.release.set()
+            response=first.result(timeout=15)
+        assert response.status_code==201,response.text
+        assert response.json()["id"]==running["id"]
+        assert provider.calls==1
+        unchanged(client,draft)
+
+
+def test_upgrade_v3_to_generation_preserves_existing_draft(tmp_path):
+    root=tmp_path/"studio"
+    root.mkdir(mode=0o700)
+    protected=(tmp_path/"middleware.db",tmp_path/"staging.db")
+    old=StudioDB(root/"state.db",protected=protected,migrations=MIGRATIONS[:-1])
+    old.initialize()
+    org,owner=bootstrap(old,"Demo","owner",PW)
+    with old.connection(write=True) as conn:
+        draft=repo.create_scenario(conn,owner,org,"Preserved",str(uuid4()))
+    new=StudioDB(old.path,protected=protected)
+    new.initialize()
+    with new.connection() as conn:
+        scenario=repo.scoped_scenario(conn,owner,draft["id"])
+        assert repo.draft_result(scenario,repo.get_draft(conn,scenario))==draft
+        assert conn.execute("SELECT COUNT(*) FROM generation_jobs").fetchone()[0]==0
+        assert conn.execute("PRAGMA user_version").fetchone()[0]==4
+    assert len(list(root.glob("*.backup")))==1
