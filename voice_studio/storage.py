@@ -402,7 +402,41 @@ EXPERIMENT_SCHEMA = (
         for action in ("UPDATE","DELETE")
     ),
 )
-MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA, GENERATION_SCHEMA, KNOWLEDGE_SCHEMA, RECORDING_SCHEMA, PCM_SCHEMA, PUBLICATION_SCHEMA, CAMPAIGN_SCHEMA, EXPERIMENT_SCHEMA)
+EXPERIENCE_SCHEMA = (
+    """CREATE TABLE offline_experience_events (
+        org_id TEXT NOT NULL REFERENCES organizations(id), id TEXT NOT NULL,
+        source TEXT NOT NULL CHECK(source IN ('offline_simulation','experiment_observation','manual_import')),
+        source_id TEXT NOT NULL, evidence_key TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('unknown_question','routing_error','positive_moment','refusal','opt_out','crm_outcome','manual_note')),
+        reason TEXT NOT NULL, segment TEXT NOT NULL,
+        session_id TEXT, identity TEXT, experiment_id TEXT,
+        version_id TEXT, graph_digest TEXT, manifest_digest TEXT,
+        occurred_at INTEGER NOT NULL CHECK(occurred_at>=0),
+        evidence_json TEXT NOT NULL, input_digest TEXT NOT NULL CHECK(length(input_digest)=64),
+        actor_id TEXT NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL,
+        PRIMARY KEY(org_id,id), UNIQUE(org_id,source,source_id,evidence_key,kind),
+        FOREIGN KEY(org_id,version_id) REFERENCES offline_publications(org_id,version_id),
+        FOREIGN KEY(org_id,experiment_id,identity)
+            REFERENCES offline_experiment_assignments(org_id,experiment_id,identity),
+        CHECK((version_id IS NULL AND graph_digest IS NULL AND manifest_digest IS NULL)
+           OR (version_id IS NOT NULL AND graph_digest IS NOT NULL AND manifest_digest IS NOT NULL)),
+        CHECK(experiment_id IS NULL OR identity IS NOT NULL))""",
+    """CREATE INDEX offline_experience_filter ON offline_experience_events
+       (org_id,source,kind,segment,occurred_at,id)""",
+    """CREATE INDEX offline_experience_experiment ON offline_experience_events
+       (org_id,experiment_id,identity,kind)""",
+    """CREATE TRIGGER offline_experience_pin BEFORE INSERT ON offline_experience_events
+       WHEN NEW.version_id IS NOT NULL AND NOT EXISTS (
+         SELECT 1 FROM offline_publications p WHERE p.org_id=NEW.org_id
+         AND p.version_id=NEW.version_id AND p.graph_digest=NEW.graph_digest
+         AND p.manifest_digest=NEW.manifest_digest)
+       BEGIN SELECT RAISE(ABORT,'invalid experience publication pin'); END""",
+    """CREATE TRIGGER offline_experience_update BEFORE UPDATE ON offline_experience_events
+       BEGIN SELECT RAISE(ABORT,'immutable offline experience event'); END""",
+    """CREATE TRIGGER offline_experience_delete BEFORE DELETE ON offline_experience_events
+       BEGIN SELECT RAISE(ABORT,'immutable offline experience event'); END""",
+)
+MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA, GENERATION_SCHEMA, KNOWLEDGE_SCHEMA, RECORDING_SCHEMA, PCM_SCHEMA, PUBLICATION_SCHEMA, CAMPAIGN_SCHEMA, EXPERIMENT_SCHEMA, EXPERIENCE_SCHEMA)
 LEDGER = """CREATE TABLE studio_migrations (version INTEGER PRIMARY KEY,
     checksum TEXT NOT NULL, applied_at TEXT NOT NULL)"""
 SIDECARS = ("", "-wal", "-shm", "-journal")
