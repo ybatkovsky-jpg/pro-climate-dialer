@@ -23,3 +23,6 @@ pytz==2026.2
 
 # NOTE: python-ESL is NOT needed — we use pure-Python ESL client (core/esl_client.py)
 # The old SWIG-based python-ESL is incompatible with Python 3.12+
+
+# Offline Studio F08 decoder (PyAV wheels include FFmpeg libraries)
+av==16.0.1
