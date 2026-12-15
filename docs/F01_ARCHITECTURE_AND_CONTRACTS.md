@@ -104,13 +104,15 @@ docs/F*.md
     {"id":"clarify","type":"ask","utterance_id":"clarify_question",
       "routes":[{"intent":"conditioning","target":"finish"},{"intent":"ventilation","target":"finish"}],
       "fallback":"finish"},
-    {"id":"finish","type":"end","outcome":"completed","utterance_id":"goodbye"}
+    {"id":"finish","type":"end","outcome":"completed","utterance_id":"goodbye"},
+    {"id":"stop_contact","type":"end","outcome":"do_not_contact_requested","utterance_id":"opt_out_ack"},
+    {"id":"stop","type":"end","outcome":"declined","utterance_id":"stop_ack"}
   ],
   "global_routes":{"opt_out":"stop_contact","refusal":"stop","unsafe":"stop"}
 }
 ```
 
-Пример иллюстративный: global targets stop_contact/stop должны существовать в полном валидном графе. Для F02 эталонный fixture будет полным; этот фрагмент не предназначен для публикации. Глобальные критические события должны поддерживаться самим runtime даже при дефекте черновика. Отказ не может быть переопределён графом.
+Пример иллюстративный, с разрешёнными внутренними ссылками графа; связанные текстовки, профиль и аудиоманифест задаются отдельно, поэтому это не готовая к публикации версия. При проверке достижимости учитывать глобальные рёбра из каждого нетерминального узла. Глобальные критические события должны поддерживаться самим runtime даже при дефекте черновика. Отказ не может быть переопределён графом. Запись запрета — обязательное системное действие независимо от текста/наличия клипа; небезопасная ситуация не должна ошибочно учитываться как коммерческий отказ.
 
 Типы MVP: say, ask, end; сохранение фактов и маршрутизация — атрибуты ask; clarify — ask с ограниченным числом повторов. F04+: condition, subgraph, fact, approved_lookup, specialist_request, callback_request; переходы по строгому enum и типизированным предикатам, без произвольного кода. opt-out — системное действие, а не произвольный узел. Полный каталог типов фиксируется по стадиям, неподдержанные типы отклоняются.
 
