@@ -271,3 +271,63 @@ def test_migration_from_auth_schema(tmp_path):
         assert conn.execute("SELECT id FROM users").fetchone()[0] == user
         assert conn.execute("SELECT COUNT(*) FROM scenario_versions").fetchone()[0] == 0
     assert len(list(root.glob("*.backup"))) == 1
+
+
+@pytest.mark.parametrize("damage", ["extra_utterance", "missing_approval"])
+def test_snapshot_and_approval_fail_closed_on_inconsistent_projection(env, damage):
+    db, org, owner, other, profile, _ = env
+    with TestClient(create_app(db),base_url="https://localhost") as client:
+        h = signin(client)
+        sid = create(client,org,h)["id"]
+        draft = patch(client,sid,profile,h).json()
+        ver = snapshot(client,draft,h).json()
+        with db.connection(write=True) as conn:
+            if damage == "extra_utterance":
+                conn.execute("INSERT INTO utterances VALUES(?,?,?,?,?,?)",
+                             (org,ver["id"],"unexpected","Unexpected","ru-RU","0"*64))
+            else:
+                # A state bit alone is not evidence of an approval.
+                conn.execute("UPDATE scenario_versions SET state='text_approved' WHERE id=?",
+                             (ver["id"],))
+        assert snapshot(client,draft,h).status_code == 503
+        res = client.post(P+f"/versions/{ver['id']}/approve",headers=h,
+                          json={"expected_digest":ver["graph_digest"]})
+        assert res.status_code == 503
+        assert res.json()["code"] == "storage_unavailable"
+        with db.connection() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM scenario_approvals WHERE version_id=?",
+                                (ver["id"],)).fetchone()[0] == 0
+
+
+def test_all_scenario_mutations_require_csrf_and_share_rate_limit(env):
+    import time
+    db, org, owner, other, profile, _ = env
+    with TestClient(create_app(db),base_url="https://localhost") as client:
+        h = signin(client)
+        sid = create(client,org,h)["id"]
+        draft = patch(client,sid,profile,h).json()
+        ver = snapshot(client,draft,h).json()
+        requests = [
+            ("POST", P+"/scenarios", {"org_id":org,"name":"Other"}),
+            ("PATCH", P+f"/scenarios/{sid}/draft",
+             {"expected_revision":2,"graph":graph_for(sid,profile,3)}),
+            ("POST", P+f"/scenarios/{sid}/validate", None),
+            ("POST", P+f"/scenarios/{sid}/versions",
+             {"expected_revision":2,"expected_digest":draft["graph_digest"]}),
+            ("POST", P+f"/versions/{ver['id']}/approve",
+             {"expected_digest":ver["graph_digest"]}),
+        ]
+        for method,url,payload in requests:
+            kwargs = {"json":payload} if payload is not None else {"content":b""}
+            assert client.request(method,url,**kwargs).status_code == 403
+        with db.connection(write=True) as conn:
+            conn.execute("UPDATE rate_limits SET attempts=60,window_start=? WHERE bucket=?",
+                         (int(time.time()),"user:"+owner))
+        for method,url,payload in requests:
+            kwargs = {"json":payload} if payload is not None else {"content":b""}
+            response = client.request(method,url,headers=h,**kwargs)
+            assert response.status_code == 429
+            assert response.json()["code"] == "rate_limited"
+        assert client.get(P+f"/scenarios/{sid}").json()["revision"] == 2
+        with db.connection() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM scenario_approvals").fetchone()[0] == 0
