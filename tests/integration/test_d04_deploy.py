@@ -1123,3 +1123,167 @@ def test_d06_cleanup_failure_keeps_repair_journal(deploy_env, tmp_path, monkeypa
     assert db_backup.verify(target)["tables"]["calls"] == 1
     assert not db_backup._pending(target)
     assert db_backup.sha256_file(state) == before
+
+
+@pytest.mark.parametrize("operation", [db_backup.verify, db_backup.restore_verify])
+def test_d06_inspection_refuses_manifest_replaced_after_read(deploy_env, tmp_path, monkeypatch, operation):
+    state, _ = deploy_env
+    _seed(state)
+    target = tmp_path / "backup.sqlite"
+    db_backup.backup(state, target)
+    manifest = db_backup.manifest_path(target)
+    replacement = tmp_path / "replacement.json"
+    replacement.write_bytes(b'{"tampered": true}')
+    if os.name == "posix":
+        os.chmod(replacement, 0o600)
+    original = db_backup._load_manifest
+    triggered = []
+
+    def swap(path):
+        result = original(path)
+        os.replace(replacement, manifest)
+        triggered.append(True)
+        return result
+
+    monkeypatch.setattr(db_backup, "_load_manifest", swap)
+    result = operation(target)
+    assert triggered
+    assert not result["ok"]
+    assert "manifest changed during inspection" in result["problems"]
+    assert manifest.read_bytes() == b'{"tampered": true}'
+
+
+@pytest.mark.asyncio
+async def test_d06_a02_rejects_replacement_at_apply_connection(isolated_repos, tmp_path, monkeypatch):
+    """The replacement occurs AFTER the pre-apply check, before opening SQLite."""
+    from contextlib import contextmanager
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+    from middleware import outbound_session
+    from middleware.database import get_connection
+
+    state = Path(isolated_repos.path)
+    uid = str(uuid4())
+    outbound_session.claim(uid)
+    outbound_session.transition(uid, "unknown")
+    old = tmp_path / "old.sqlite"
+    db_backup.backup(state, old)
+    count = 0
+
+    @contextmanager
+    def connect(*args, **kwargs):
+        nonlocal count
+        count += 1
+        if count == 2:
+            _offline_restore_copy(old, state)
+        with get_connection(*args, **kwargs) as conn:
+            yield conn
+
+    monkeypatch.setattr(outbound_session, "get_connection", connect)
+    monkeypatch.setattr(outbound_session, "query_channel", AsyncMock(return_value="false"))
+    result = await outbound_session.reconcile(uid)
+    assert count == 2
+    assert result["decision"] == "conflict"
+    assert result["basis"] == "database_changed_during_check"
+    with get_connection() as db:
+        assert db.execute("SELECT session_uuid FROM outbound_session").fetchone()[0] == uid
+        assert db.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM outbound_reconciliation_audit").fetchone()[0] == 0
+
+
+def test_d06_pause_lookup_error_is_not_open(deploy_env, monkeypatch):
+    from core import rollback_guard
+    state, _ = deploy_env
+    marker = rollback_guard.pause_path(state)
+    original = Path.lstat
+
+    def inaccessible(path, *args, **kwargs):
+        if path == marker:
+            raise PermissionError("injected marker lookup failure")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", inaccessible)
+    with pytest.raises(PermissionError):
+        rollback_guard.assert_admission_open(state)
+
+
+def test_d06_pause_requires_canonical_epoch_and_distinct_databases(deploy_env):
+    from core import rollback_guard
+    from core.private_storage import write_json
+    state, _ = deploy_env
+    marker = rollback_guard.pause_path(state)
+    write_json(marker, {"state": str(state), "epoch": "not-a-uuid"})
+    assert rollback_guard.paused(state)
+    with pytest.raises(ValueError, match="invalid rollback pause marker"):
+        rollback_guard.pause(state)
+    with pytest.raises(ValueError, match="distinct"):
+        with rollback_guard.rollback_window(state, state):
+            raise AssertionError("same file allowed as two stores")
+
+
+def test_d06_reconciliation_guard_checks_owned_inode(deploy_env, tmp_path):
+    from core import rollback_guard
+    state, _ = deploy_env
+    path = Path(str(state) + ".reconcile-guard")
+    moved = tmp_path / "moved.guard"
+    with rollback_guard.reconciliation_guard(state) as owned:
+        owned()
+        try:
+            os.replace(path, moved)
+        except PermissionError:
+            # Windows can refuse renaming a held handle; still verify ownership.
+            owned()
+        else:
+            with os.fdopen(db_backup.private_fd(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "wb"):
+                pass
+            with pytest.raises(rollback_guard.ReconciliationBusy):
+                owned()
+    # Do not silently use arbitrary data as a kernel guard.
+    path.write_bytes(b"not an empty lock file")
+    with pytest.raises(PermissionError, match="empty lock file"):
+        with rollback_guard.reconciliation_guard(state):
+            raise AssertionError("nonempty guard accepted")
+
+
+def test_d06_private_fifo_or_directory_rejected_without_hang(deploy_env, tmp_path):
+    import subprocess
+    import sys
+    from core import rollback_guard
+    state, _ = deploy_env
+    marker = rollback_guard.pause_path(state)
+    if os.name == "posix":
+        os.mkfifo(marker, 0o600)
+    else:
+        marker.mkdir()
+    assert rollback_guard.paused(state)
+    result = subprocess.run(
+        [sys.executable, "-c",
+         "import sys; from core.rollback_guard import pause; pause(sys.argv[1])",
+         str(state)], cwd=Path(__file__).resolve().parents[2],
+        capture_output=True, timeout=10)
+    assert result.returncode != 0
+    assert b"PermissionError" in result.stderr or b"IsADirectoryError" in result.stderr
+    assert marker.exists()
+
+
+def test_d06_preflight_diagnostics_use_literal_uri_and_reject_hardlink(deploy_env, tmp_path):
+    state, records = deploy_env
+    literal = tmp_path / "state#%23.sqlite"
+    init_db(str(literal))
+    assert deploy_checks.preflight(state_db=literal, record_dir=records)["ok"]
+    report = deploy_diagnostics.collect(literal, str(records))
+    assert report["ok"] and "calls" in report["tables"]
+    alias = tmp_path / "hardlink.sqlite"
+    os.link(state, alias)
+    try:
+        assert not deploy_checks.preflight(state_db=alias, record_dir=records)["ok"]
+        assert not deploy_diagnostics.collect(alias, str(records))["ok"]
+    finally:
+        alias.unlink()
+    assert deploy_checks.preflight(state_db=state, record_dir=records)["ok"]
+
+
+def test_d06_preflight_disk_floor_cannot_be_lowered(deploy_env):
+    state, records = deploy_env
+    with pytest.raises(ValueError, match="minimum disk requirement"):
+        deploy_checks.preflight(state_db=state, record_dir=records, min_disk_mb=0)
