@@ -148,6 +148,11 @@ test('real browser capture, preview, re-record, private upload, WAV import and d
   await expect(page.getByTestId('audio-manifest').getByText(manifest.digest,{exact:false})).toBeVisible();
   await page.screenshot({path:info.outputPath('07-f08-manifest.png'),fullPage:true});
   expect(manifest.ready).toBe(false);
+  await expect(page.getByRole('button',{name:'Опубликовать офлайн',exact:true})).toBeDisabled();
+  await expect(d.getByRole('button',{name:'Опубликовать офлайн',exact:true})).toHaveCount(0);
+  await expect(d.getByRole('button',{name:'Симулятор',exact:true})).toHaveCount(0);
+  await post(page,'/versions/'+version.id+'/publish-offline',{expected_digest:manifest.graph_digest,expected_manifest_digest:manifest.digest},409);
+  expect((await page.request.get(P+'/versions/'+version.id+'/publication')).status()).toBe(404);
   expect(manifest.errors.some((e:{code:string})=>e.code==='missing_clip')).toBe(true);
   // Fill every remaining utterance using real authenticated upload and process
   // endpoints. The hello clip above exercises actual MediaRecorder and UI.
@@ -192,6 +197,74 @@ test('real browser capture, preview, re-record, private upload, WAV import and d
   await expect(page.getByTestId('audio-manifest').getByText(/8\/8 реплик · Не опубликовано/)).toBeVisible();
   await page.screenshot({path:info.outputPath('08-f08-manifest-ready.png'),fullPage:true});
   await info.attach('f08-qc-manifest.json',{body:JSON.stringify({evidence,manifest:ready},null,2),contentType:'application/json'});
+  // F10: use the actual published snapshot, real API, no route interception.
+  const cas={expected_digest:ready.graph_digest,expected_manifest_digest:ready.digest};
+  await post(d,'/versions/'+version.id+'/publish-offline',cas,403);
+  const publish=page.getByRole('button',{name:'Опубликовать офлайн',exact:true});
+  await expect(publish).toBeDisabled();
+  await page.getByRole('checkbox',{name:'Подтверждаю неизменяемую офлайн-публикацию текущего манифеста.'}).check();
+  await expect(publish).toBeEnabled();
+  const pubResponse=page.waitForResponse(r=>r.url().endsWith('/publish-offline')&&r.request().method()==='POST');
+  await publish.click();
+  const pub=await pubResponse;expect(pub.status(),await pub.text()).toBe(200);
+  expect(pub.request().postDataJSON()).toEqual(cas);
+  const publication=await pub.json();
+  expect(publication.published).toBe(true);expect(publication.offline_only).toBe(true);
+  expect(publication.manifest).toEqual(ready);
+  await expect(page.getByText('published / offline_only',{exact:false})).toBeVisible();
+  expect(await post(page,'/versions/'+version.id+'/publish-offline',cas,200)).toEqual(publication);
+  await expect(publish).toHaveCount(0);
+  await page.screenshot({path:info.outputPath('09-f10-published.png'),fullPage:true});
+  await page.getByRole('button',{name:'Перейти в симулятор',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'Симулятор',exact:true})).toBeVisible();
+  await page.getByLabel('Опубликованная версия',{exact:true}).selectOption(version.id);
+  await page.getByLabel('Текст реплики 1',{exact:true}).fill('Интересует вентиляция');
+  await page.getByLabel('Намерение 1',{exact:true}).selectOption('interested');
+  await page.getByRole('button',{name:'Добавить реплику',exact:true}).click();
+  await page.getByLabel('Текст реплики 2',{exact:true}).fill('Расскажите подробнее');
+  await page.getByLabel('Намерение 2',{exact:true}).selectOption('details');
+  const start=page.getByRole('button',{name:'Запустить симуляцию',exact:true});
+  const stop=page.getByRole('button',{name:'Остановить ожидание',exact:true});
+  await expect(stop).toBeDisabled();
+  async function simulateUI(){
+   const pending=page.waitForResponse(r=>r.url().endsWith('/simulations')&&r.request().method()==='POST');
+   await start.click();
+   const response=await pending;expect(response.status(),await response.text()).toBe(201);
+   const run=await response.json();expect(run.status).toBe('complete');
+   await expect(page.getByRole('region',{name:'Результат симуляции',exact:true})).toBeVisible();
+   return run;
+  }
+  const textRun=await simulateUI();
+  const result=textRun.result;
+  expect(result.mode).toBe('text');expect(result.terminal).toBe(true);expect(result.outcome).toBe('needs_review');
+  expect(result.events.map((e:{node:string})=>e.node)).toEqual(['hello','question','need','review']);
+  expect(result.classifications.map((e:{intent:string})=>e.intent)).toEqual(['interested','details']);
+  const panel=page.getByRole('region',{name:'Результат симуляции',exact:true});
+  await expect(panel).toContainText('Требуется проверка');
+  for(const e of result.events){
+   const pinned=ready.entries.find((x:{utterance_id:string})=>x.utterance_id===e.utterance);
+   expect(e.asset).toBe(pinned.pcm_id);expect(e.sha256).toBe(pinned.pcm_sha256);
+   await expect(panel).toContainText(e.asset);await expect(panel).toContainText(e.sha256);
+   await expect(panel).toContainText(e.node+' · Проиграно');
+  }
+  await page.screenshot({path:info.outputPath('10-f10-text-dialogue.png'),fullPage:true});
+  await page.getByLabel('Режим',{exact:true}).selectOption('audio');
+  await page.getByRole('checkbox',{name:'Перебить предыдущую реплику (barge-in)',exact:true}).nth(1).check();
+  const audioRun=await simulateUI();
+  expect(audioRun.result.barge_in).toBe(1);expect(audioRun.result.flushes).toBe(1);
+  expect(audioRun.result.outcome).toBe('needs_review');
+  await expect(panel).toContainText('need · Прервано');
+  await expect(panel).toContainText('Barge-in: 1 · Flush: 1');
+  await page.screenshot({path:info.outputPath('11-f10-audio-barge-in.png'),fullPage:true});
+  await expect(page.getByText(textRun.id,{exact:true})).toBeVisible();
+  await expect(page.getByText(audioRun.id,{exact:true})).toBeVisible();
+  await page.locator('.scenario-list > li').filter({hasText:textRun.id}).getByRole('button',{name:'Открыть результат',exact:true}).click();
+  await expect(panel).toContainText('need · Проиграно');
+  await expect(stop).toBeDisabled();
+  await post(d,'/simulations',{version_id:version.id,mode:'text',turns:[]},403);
+  await page.screenshot({path:info.outputPath('12-f10-history.png'),fullPage:true});
+  await info.attach('f10-publication-simulation.json',{body:JSON.stringify({publication,textRun,audioRun},null,2),contentType:'application/json'});
+
 
 
  }finally{await dictor.close()}
