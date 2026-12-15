@@ -240,3 +240,258 @@ async def test_d06_measured_endurance(tmp_path, monkeypatch, environment):
                       rss_after_calls=[s["rss_bytes"] for s in post],
                       handles_after_calls=[s["handles"] for s in post])
         _write_report(report, "endurance-" + str(sessions))
+
+
+@pytest.mark.asyncio
+async def test_d06_measured_overload(tmp_path, monkeypatch, environment):
+    """Measure actual rejected admissions above the durable one-call limit."""
+    import copy
+
+    contenders = int(os.getenv("D06_OVERLOAD_ATTEMPTS", "8"))
+    assert 2 <= contenders <= 1000
+    stand = D01Stand(tmp_path, monkeypatch, shared_sessions=2)
+    probe = Probe(monkeypatch)
+    await stand.start()
+    await stand.begin()
+    peer = stand.peer
+    original = peer.event
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+    first = None
+    report = {"schema": "d06-overload-v1", "admission_limit": 1,
+              "requested_contenders": contenders, "calls": calls, "samples": probe.samples,
+              "ok": False}
+
+    async def hold(name, extra):
+        if name == "CHANNEL_ANSWER":
+            entered.set()
+            await release.wait()
+        await original(name, extra)
+
+    peer.event = hold
+    watch = asyncio.create_task(probe.watch(stand))
+    baseline = set(asyncio.all_tasks())
+    start = time.perf_counter()
+    try:
+        first = asyncio.create_task(staging_smoke.run(stand.args))
+        await asyncio.wait_for(entered.wait(), 5)
+        uid = peer.uuid
+        before = list(peer.commands)
+        store = ProviderStateStore(stand.args.state)
+
+        async def reject(index):
+            args = copy.copy(stand.args)
+            then = time.perf_counter()
+            with pytest.raises(staging_smoke.SmokeFailure) as error:
+                await asyncio.wait_for(staging_smoke.run(args), 15)
+            assert "unreconciled session" in str(error.value.__cause__)
+            return {"index": index, "latency_ms": round((time.perf_counter()-then)*1000, 3)}
+
+        # Bound concurrent tasks in batches; all still contend with the
+        # same active call and same DB, not isolated per-request databases.
+        for offset in range(0, contenders, 32):
+            calls.extend(await asyncio.gather(*(reject(i) for i in
+                         range(offset, min(offset + 32, contenders)))))
+        assert len(calls) == contenders
+        assert peer.commands == before and not stand.crm_calls
+        with store.transaction() as st:
+            assert st.active is not None and st.active[0] == uid
+        with store._db() as db:
+            assert db.execute("SELECT session_id FROM voice_budget_call").fetchall() == [(uid,)]
+        release.set()
+        result = await asyncio.wait_for(first, 25)
+        assert result["bitrix24_status"] == "confirmed"
+        await asyncio.wait_for(peer.peer_task, 5)
+        await stand.close_session()
+        await probe.assert_closed(stand, baseline)
+        with store.transaction() as st:
+            assert st.active is None
+        then = time.perf_counter()
+        second = await stand.run(timeout=25)
+        assert second["bitrix24_status"] == "confirmed"
+        assert stand.peer.uuid != uid
+        recovery_ms = (time.perf_counter() - then) * 1000
+        await probe.assert_closed(stand, baseline)
+        with store._db() as db:
+            assert db.execute("SELECT count(*) FROM staging_budget_terminal").fetchone()[0] == 2
+            assert db.execute("SELECT count(*) FROM staging_smoke_outbox WHERE status='confirmed'").fetchone()[0] == 2
+        report.update(ok=True, rejected=contenders, admitted=2,
+                      extra_originate=0, extra_budget_reservations=0, extra_crm=0,
+                      peak_active_slots=1, recovery_call_ms=round(recovery_ms, 3))
+    finally:
+        release.set()
+        if first is not None and not first.done():
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+        await stand.close_session()
+        watch.cancel()
+        await asyncio.gather(watch, return_exceptions=True)
+        await stand.stop()
+        report.update(elapsed_s=round(time.perf_counter()-start, 3),
+                      rejected_observed=len(calls),
+                      rejection_latency=_percentiles([c["latency_ms"] for c in calls]),
+                      final=probe.sample(stand, phase="final"))
+        _write_report(report, "overload")
+
+
+@pytest.mark.asyncio
+async def test_d06_measured_random_faults(tmp_path, monkeypatch, environment):
+    """Seeded randomized order: actual HTTP 503/native error/TCP abort and CRM recovery."""
+    import random
+    from aiohttp import web
+    from core import smoke_crm
+    from middleware import bitrix
+
+    rounds = int(os.getenv("D06_FAULT_ROUNDS", "1"))
+    seed = int(os.getenv("D06_FAULT_SEED", "20261215"))
+    assert 1 <= rounds <= 100
+    rng = random.Random(seed)
+    plan = ["stt", "llm", "tts", "crm", "network"] * rounds
+    rng.shuffle(plan)
+    cases = []
+    report = {"schema": "d06-random-faults-v1", "seed": seed, "plan": plan,
+              "calls": cases, "ok": False}
+    started = time.perf_counter()
+    try:
+        for index, fault in enumerate(plan, 1):
+            directory = tmp_path / ("fault" + str(index))
+            directory.mkdir(mode=0o700)
+            with monkeypatch.context() as mp:
+                stand = D01Stand(directory, mp)
+                probe = Probe(mp)
+                hits, dropped = [], []
+                original_llm, original_tts, original_crm = stand._llm, stand._tts, stand._crm
+                failed_at = []
+
+                def hit():
+                    hits.append(fault)
+                    failed_at.append(time.perf_counter())
+
+                async def llm(request):
+                    if fault == "llm":
+                        await request.json()
+                        hit()
+                        return web.Response(status=503)
+                    return await original_llm(request)
+
+                async def tts(request):
+                    if fault == "tts" and any(kind == "llm" for kind, _ in stand.provider_calls):
+                        await request.json()
+                        hit()
+                        return web.Response(status=503)
+                    return await original_tts(request)
+
+                async def crm(request):
+                    if fault == "crm" and not hits and request.match_info["method"] == "crm.timeline.comment.get":
+                        await request.json()
+                        hit()
+                        stand.crm_calls.append("crm.timeline.comment.get")
+                        return web.Response(status=503)
+                    return await original_crm(request)
+
+                mp.setattr(stand, "_llm", llm)
+                mp.setattr(stand, "_tts", tts)
+                mp.setattr(stand, "_crm", crm)
+                await stand.start()
+                await stand.begin()
+                peer = stand.peer
+                original_event = peer.event
+
+                async def event(name, extra):
+                    if fault != "crm" and name in ("CHANNEL_HANGUP", "CHANNEL_DESTROY"):
+                        dropped.append(name)
+                        return
+                    await original_event(name, extra)
+
+                mp.setattr(peer, "event", event)
+                if fault == "stt":
+                    def unavailable(samples, state):
+                        hit()
+                        raise ConnectionError("synthetic native STT unavailable")
+                    mp.setattr(stand.native, "forward", unavailable)
+                elif fault == "network":
+                    delay = rng.uniform(.02, .15)
+
+                    async def disconnect(url):
+                        async with aiohttp.ClientSession() as http, http.ws_connect(
+                                url, headers={"Authorization": peer.token}) as ws:
+                            greeting = await ws.receive(timeout=4)
+                            assert greeting.type == aiohttp.WSMsgType.BINARY and greeting.data
+                            peer.played.extend(greeting.data)
+                            await asyncio.sleep(delay)
+                            hit()
+                            ws._response.connection.transport.abort()
+
+                    mp.setattr(peer, "media", disconnect)
+                watch = asyncio.create_task(probe.watch(stand))
+                baseline = set(asyncio.all_tasks())
+                then = time.perf_counter()
+                row = {"index": index, "fault": fault, "resource_cleanup_ok": False}
+                cases.append(row)
+                try:
+                    with pytest.raises(staging_smoke.SmokeFailure) as error:
+                        await asyncio.wait_for(staging_smoke.run(stand.args), 25)
+                    end = time.perf_counter()
+                    assert hits and len(failed_at) >= 1
+                    assert not isinstance(error.value.__cause__, asyncio.CancelledError)
+                    assert sum(c.startswith("originate ") for c in peer.commands) == 1
+                    uid = peer.uuid
+                    store = ProviderStateStore(stand.args.state)
+                    with store.transaction() as st:
+                        active = st.active
+                    with store._db() as db:
+                        assert db.execute("SELECT session_id FROM voice_budget_call").fetchall() == [(uid,)]
+                        terminal = db.execute("SELECT session_id FROM staging_budget_terminal").fetchall()
+                    row.update(uuid=uid, error_type=type(error.value.__cause__).__name__,
+                               call_latency_ms=round((end-then)*1000, 3),
+                               fault_to_stop_ms=round((end-failed_at[0])*1000, 3),
+                               crm_before=error.value.result["bitrix24_status"],
+                               active_slots=int(active is not None), originate=1,
+                               fault_injections=len(hits))
+                    recovery_start = time.perf_counter()
+                    if fault == "crm":
+                        assert active is None and terminal == [(uid,)]
+                        assert smoke_crm.state(store, uid) == "sending"
+                        assert stand.crm_calls.count("crm.timeline.comment.add") == 1
+                        client = bitrix.Bitrix24Client()
+                        try:
+                            await smoke_crm.reconcile(store, client, uid, stand.args, os.environ, "91")
+                        finally:
+                            await client.close()
+                        assert smoke_crm.state(store, uid) == "confirmed"
+                        assert stand.crm_calls.count("crm.timeline.comment.add") == 1
+                        row["recovery"] = "crm_read_only_confirmed"
+                    else:
+                        assert active is not None and active[0] == uid
+                        assert not terminal and not stand.crm_calls
+                        assert error.value.result["termination_cause"] == "unconfirmed"
+                        commands = list(peer.commands)
+                        with pytest.raises(staging_smoke.SmokeFailure) as retry:
+                            await asyncio.wait_for(staging_smoke.run(stand.args), 5)
+                        assert "unreconciled session" in str(retry.value.__cause__)
+                        assert peer.commands == commands
+                        row["recovery"] = "retry_blocked_unresolved"
+                    row.update(recovery_or_block_ms=round((time.perf_counter()-recovery_start)*1000, 3),
+                               crm_writes=stand.crm_calls.count("crm.timeline.comment.add"))
+                finally:
+                    await stand.close_session()
+                    await probe.assert_closed(stand, baseline)
+                    row["resource_cleanup_ok"] = True
+                    watch.cancel()
+                    await asyncio.gather(watch, return_exceptions=True)
+                    await stand.stop()
+                    row["final"] = probe.sample(stand, phase="final")
+                    row["peaks"] = {key: max((s[key] for s in probe.samples if s[key] is not None),
+                                              default=None) for key in ("rss_bytes", "handles", "tasks",
+                                                                       "media_ws", "http_sessions",
+                                                                       "esl_connections", "peer_connections")}
+        report["ok"] = True
+    finally:
+        report.update(elapsed_s=round(time.perf_counter()-started, 3), executed=len(cases),
+                      failed_calls=sum("error_type" in c for c in cases),
+                      crm_recovered=sum(c.get("recovery") == "crm_read_only_confirmed" for c in cases),
+                      retained_unresolved=sum(c.get("recovery") == "retry_blocked_unresolved" for c in cases),
+                      resource_cleanup_failures=sum(not c["resource_cleanup_ok"] for c in cases),
+                      fault_to_stop=_percentiles([c["fault_to_stop_ms"] for c in cases if "fault_to_stop_ms" in c]),
+                      recovery_or_block=_percentiles([c["recovery_or_block_ms"] for c in cases if "recovery_or_block_ms" in c]))
+        _write_report(report, "random-faults")
