@@ -286,12 +286,14 @@ def create(conn,actor,org,body,rid):
     return get(conn,actor,pid)
 
 
-def edit(conn,actor,pid,revision,body,rid):
+def edit(conn,actor,pid,revision,expected_digest,body,rid):
     row=scoped(conn,actor,pid)
     if row["status"]!="draft":
         raise HTTPException(409,"invalid_state")
     if row["revision"]!=revision:
         raise HTTPException(409,"revision_conflict")
+    if row["digest"]!=expected_digest:
+        raise HTTPException(409,"digest_conflict")
     if body.base_version_id!=row["base_version_id"]:
         invalid()
     payload=materialize(conn,actor,row["org_id"],body)
