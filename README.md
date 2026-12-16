@@ -1,252 +1,271 @@
-# Pro Climate Dialer v8.0
+# Pro Climate AI Sales Platform
 
-Омноканальная AI-платформа продаж для ООО «Про Климат» (Владивосток).
+> Платформа ООО «Про Климат» для проектирования, подготовки и проверки голосовых продаж. Voice Scenario Studio + голосовое ядро + интеграционный контур.
 
-Автоматические голосовые звонки через Yandex Realtime API, текстовый бот-продавец в MAX/Telegram, интеграция с Bitrix24.
+**Текущий статус: офлайн-инженерная приёмка пройдена в согласованном объёме. Коммерческая эксплуатация не разрешена.** Реальные звонки, внешняя AI-генерация, CRM-записи и фактические списания не входят в принятую офлайн-UAT.
 
-## Архитектура
+[![Voice stability offline](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/workflows/voice-stability.yml/badge.svg?branch=main)](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/workflows/voice-stability.yml) [![Studio frontend](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/workflows/studio-frontend.yml/badge.svg?branch=main)](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/workflows/studio-frontend.yml)
 
-```
-┌──────────────────────────────────────────────────────────────┐
-│                     Сервер 1 (62.113.41.135)                 │
-│                                                               │
-│  ┌─────────────┐   ┌──────────────┐   ┌───────────────────┐ │
-│  │  FreeSWITCH  │◄──│  AI Core     │──►│  Yandex Realtime  │ │
-│  │  (ESL 8021)  │   │  CallHandler │   │  API (WebSocket)  │ │
-│  └──────┬───────┘   └──────┬───────┘   └───────────────────┘ │
-│         │                  │                                   │
-│         │           ┌──────┴───────┐                          │
-│         │           │  Scenario    │   ┌───────────────────┐ │
-│         │           │  Engine +    │   │  Voice Humanizer   │ │
-│         │           │  ПОАП        │   │  (fillers, pauses) │ │
-│         │           └──────────────┘   └───────────────────┘ │
-│         │                                                   │
-│  ┌──────┴───────────────────────────────────────────────┐   │
-│  │                   Middleware (FastAPI :8000)           │   │
-│  │  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌─────────┐ │   │
-│  │  │  Queue   │ │ Bitrix24 │ │ WhatCRM  │ │  Auth   │ │   │
-│  │  │  Manager │ │ Client   │ │ (mock)   │ │  + JWT  │ │   │
-│  │  └──────────┘ └──────────┘ └──────────┘ └─────────┘ │   │
-│  └──────────────────────────────────────────────────────┘   │
-│                          │                                    │
-│  ┌───────────────────────┴───────────────────────────────┐   │
-│  │                  SQLite WAL (db/ai_dialer.db)          │   │
-│  └───────────────────────────────────────────────────────┘   │
-│                                                               │
-│  ┌───────────────────────────────────────────────────────┐   │
-│  │                   Text Bot Seller                      │   │
-│  │  ┌────────────┐  ┌──────────────┐  ┌──────────────┐  │   │
-│  │  │  Handler   │  │   Cascade    │  │  Channel     │  │   │
-│  │  │  (50 sess) │  │   Manager    │  │  Router      │  │   │
-│  │  └────────────┘  └──────────────┘  └──────────────┘  │   │
-│  └───────────────────────────────────────────────────────┘   │
-└──────────────────────────────────────────────────────────────┘
-```
+## 1. Назначение
 
-## Структура проекта
+Единый цикл подготовки голосовых продаж: от утверждённой базы знаний и сценария до записи реплик, тестовой публикации, симуляции, планирования кампании и анализа результатов. Рабочая студия позволяет готовить и проверять сценарии без подключения телефонии и без расходов на внешние сервисы.
 
-```
-/opt/ai-caller/
-├── core/                   # Ядро телефонии
-│   ├── esl_client.py       # FreeSWITCH ESL клиент
-│   ├── realtime_client.py  # Yandex Realtime API (STT+GPT+TTS)
-│   ├── call_handler.py     # Оркестрация звонка + ScenarioEngine + VoiceHumanizer
-│   ├── audio_utils.py      # Утилиты работы с аудио (PCM/WAV/FIFO)
-│   └── vad.py              # Детекция голосовой активности (Silero + Simple)
-├── scenarios/              # Сценарии разговоров
-│   ├── base.py             # FSM: ScenarioState, ScenarioTransition
-│   ├── engine.py           # ScenarioEngine — управление состояниями
-│   ├── poap.py             # ПОАП (Присоединение→Ответ→Аргументация→Призыв)
-│   └── loader.py           # Загрузчик YAML-сценариев
-├── middleware/              # API и интеграции
-│   ├── app.py              # Инициализация приложения (singleton)
-│   ├── api.py              # FastAPI маршруты (17 эндпоинтов)
-│   ├── database.py         # SQLite WAL (calls_queue, deals_cache, callbacks, calls_history)
-│   ├── models.py           # Pydantic модели данных
-│   ├── queue.py            # Менеджер очереди звонков (max 1 параллельный)
-│   ├── classifier.py       # Intent-классификатор ([INTENT:tag] + keywords)
-│   ├── bitrix.py           # Bitrix24 REST API + OAuth2 + webhooks
-│   ├── whatcrm.py          # WhatCRM (mock) + DEF-маршрутизация + каскад
-│   └── auth.py             # API-key аутентификация + JWT
-├── humanizer/              # Озвучивание речи
-│   ├── humanizer.py        # VoiceHumanizer (fillers, pauses, emotions)
-│   └── presets.py          # Пресеты: default, formal, friendly, empathetic
-├── text_bot/               # Текстовый бот-продавец
-│   ├── handler.py          # TextBotHandler (50 сессий, 24/7)
-│   ├── cascade.py          # CascadeManager (MAX→Telegram→менеджер)
-│   └── channel_router.py   # DEF-маршрутизация (МТС→MAX, остальные→Telegram)
-├── ui/                     # Bitrix24 iframe
-│   ├── templates/deal.html # Карточка сделки с кнопкой «Позвонить»
-│   └── static/app.js       # JS логика iframe
-├── tests/                  # Тесты (184 теста)
-│   ├── unit/               # 6 модулей, ~100 тестов
-│   ├── integration/        # 2 модуля, ~13 тестов
-│   └── e2e/                # 1 модуль, 2 теста
-├── deploy/                 # Деплой
-│   ├── systemd/            # 2 service-файла
-│   ├── nginx/              # Реверс-прокси + SSL
-│   ├── cron/               # Ежедневная метрика
-│   └── docker-compose.dev.yml
-├── scripts/                # Утилиты
-│   ├── init_db.py          # Создание таблиц SQLite
-│   ├── load_def_codes.py   # Загрузка DEF-кодов
-│   ├── generate_audio_cache.py  # Генерация аудиокэша через Yandex TTS
-│   └── seed_scenarios.py   # Валидация и загрузка сценариев
-├── config/
-│   ├── settings.yaml       # Основной конфиг
-│   └── scenarios/          # YAML-сценарии
-│       ├── cold_call.yaml  # Холодный звонок (11 состояний)
-│       ├── follow_up.yaml  # Перезвон (12 состояний)
-│       └── confirmation.yaml # Подтверждение встречи (6 состояний)
-├── main.py                 # Точка входа
-├── requirements.txt        # Зависимости Python
-└── .env.example            # Шаблон переменных окружения
+Платформа состоит из двух контуров: независимой офлайн-студии и ранее разработанного голосового ядра с операционными инструментами для последующих контролируемых испытаний. Наличие адаптера или исходного кода не означает, что соответствующая интеграция принята для реальной эксплуатации.
+
+## 2. Реализованные возможности
+
+| Подсистема | Возможности и текущие границы |
+| --- | --- |
+| Студия сценариев (F02–F04) | Организации, роли, авторизация, визуальный редактор графа, проверки, версии и утверждение текста. |
+| Генерация (F05) | Бриф, варианты вступлений, возражения, явное применение результата к черновику. По умолчанию детерминированный mock; внешний AI-адаптер требует отдельной проверки. |
+| База знаний (F06) | Карточки, источники, проверка и утверждение версий; не утверждённые знания не становятся подтверждённым источником генерации. |
+| Запись и аудиобиблиотека (F07–F08) | Браузерная запись, импорт WAV, прослушивание и перезапись, назначения дикторам, согласие, проверка качества и подготовка PCM 8 кГц в приватном хранилище. |
+| Маршрутизация и симуляция (F09–F10) | Воспроизведение закреплённых клипов, маршруты, перебивание, офлайн-публикация и история тестов. Намерение и уверенность задаются вручную; аудиовход синтетический. |
+| Кампании (F11) | Импорт учебных контактов, основания, стоп-лист, расписание, лимиты и бюджет, dry-run и офлайн-назначения. Отправки звонков нет. |
+| Эксперименты (F12) | Проектирование A/B-проверок, распределение, статистические параметры и аналитика. Нет реального выполнения кампаний. |
+| Опыт и предложения (F13–F14) | Доказательства из тестовых результатов, анализ, предложения об изменениях, согласование и создание новой неутверждённой версии. |
+| CRM и финансы (F15) | Fake-адаптер, локальные привязки и операции, подтверждение результатов, плановые затраты, атрибуция выручки и маржи. Не фактические платежи или бухгалтерский учёт. |
+| Аудит и устойчивость (F16) | Проверки безопасности, ролей, восстановления, браузерного интерфейса и Git-истории; остаточные риски перечислены ниже. |
+
+Денежные поля и отчёты показывают рубли (₽, до шести десятичных знаков); API и БД используют целые микро-рубли. Нулевая сумма и отсутствие данных различаются.
+
+## 3. Архитектура
+
+```mermaid
+flowchart TD
+    UI[Voice Studio: React / TypeScript] -->|same-origin /studio/api/v1| API[FastAPI: отдельная Studio API]
+    API --> AUTH[Роли, сессии, CSRF, аудит]
+    API --> SC[Сценарии, версии, знания]
+    API --> GEN[Mock-генератор по умолчанию]
+    API --> AUDIO[Запись, QC, публикация PCM]
+    API --> SIM[Офлайн-симуляция]
+    API --> CAM[Кампании, эксперименты, предложения]
+    API --> FIN[Fake CRM, финансовая атрибуция]
+    AUTH --> DB[(SQLite Studio)]
+    SC --> DB
+    GEN --> DB
+    AUDIO --> DB
+    AUDIO --> STORE[(Приватное аудиохранилище)]
+    SIM --> DB
+    CAM --> DB
+    FIN --> DB
+    subgraph VOICE[Отдельный голосовой и интеграционный контур]
+      CORE[Voice core / FreeSWITCH ESL]
+      MW[Middleware / очередь / CRM]
+      CORE <--> MW
+    end
+    SIM -.->|офлайн media seam| CORE
 ```
 
-## Ключевые возможности
+Studio не запускает телефонию, не использует боевую БД и не разрешает коммерческие вызовы. Отдельная Studio API и Vite dev-сервер привязаны к loopback. Голосовой контур содержит ранее реализованные компоненты FreeSWITCH, облачных и локальных голосовых адаптеров, а также интеграционные и эксплуатационные процедуры. Реальная сквозная работа требует отдельной приёмки.
 
-### Голосовой ИИ-звонок
-- Yandex Realtime API: STT → YandexGPT → TTS за один WebSocket
-- Persona: Евгения/Женя, голос jane cheerful
-- TTFA ≤ 450 мс через FIFO-стриминг
-- Автоматическое распознавание намерений через [INTENT:tag]
-- Запись разговоров в WAV 8kHz
+| Компонент | Стек |
+| --- | --- |
+| Frontend | React 19.1.1, TypeScript 5.9.3, Vite 6.4.6 |
+| Backend | Python 3.12 (CI), FastAPI 0.133.0, Starlette 1.3.1, Uvicorn 0.48.0 |
+| Данные | SQLite, версионируемые миграции, приватные файлы аудио |
+| Аудио | MediaRecorder, PCM, PyAV 16.0.1; локальная лаборатория голосовых адаптеров |
+| Телефония / CRM | FreeSWITCH ESL, предусмотренные адаптеры телефонии и Bitrix24; live-допуск закрыт |
+| Тесты | pytest 9.0.3, unittest, Playwright 1.58.2, Chromium |
 
-### ПОАП-методология
-- Присоединение → Ответ → Аргументация → Призыв
-- Строго ОДНА попытка нажима (call_to_action)
-- Автоматический переход к предложению мессенджера при отказе
+Node.js 22.16.0 и npm 10.9.2 закреплены текущим frontend-проектом и CI. Это проверенный стек, а не заявление об отсутствии уязвимостей или о поддержке всех версий ОС.
 
-### Сценарии (FSM)
-- Холодный звонок: greeting → offer → objection_price (ПОАП) → appointment → confirm
-- Перезвон: greeting_callback → recall_context → appointment
-- Подтверждение: greeting_confirm → confirm_details → confirm
-- Глобальные переходы: не_звоните → messenger_offer из любого состояния
+## 4. Структура репозитория
 
-### Текстовый бот-продавец
-- MAX + Telegram через WhatCRM
-- DEF-маршрутизация: МТС→MAX, остальные→Telegram
-- Каскадная доставка: MAX 30 мин → Telegram 24 ч → задача менеджеру
-- До 50 параллельных сессий, 24/7
-- Эмодзи, сокращения, разделение длинных сообщений
+```text
+frontend/voice-studio/  # интерфейс, редакторы, browser E2E
+voice_studio/           # отдельная API, доменная логика, SQLite, аудио
+core/                   # голосовое ядро, ESL, аудио и runtime
+middleware/             # очередь, CRM, API и интеграции
+scenarios/              # ранее разработанный сценарный движок
+humanizer/              # компоненты подготовки речи
+text_bot/               # ранее разработанный текстовый контур
+ui/                     # legacy-интерфейс Bitrix24, не Voice Studio
+scripts/                # операторские проверки, бэкап, лаборатория, аудит
+tests/                  # unit, integration и E2E Python
+deploy/                 # исторические конфигурации сервисов и reverse proxy
+docs/                   # архитектура, приёмка, риски, операторские процедуры
+.github/workflows/      # офлайн CI и browser CI
+```
 
-### Bitrix24
-- Local App (серверное): iframe в карточке сделки
-- REST API: crm.deal.update, disk.file.upload
-- Webhooks: ONCRMDEAL_UPDATE
-- OAuth2 с автообновлением токенов
+## 5. Быстрый старт: локальная офлайн Studio
 
-### Voice Humanizer
-- 20% — filler-слова (эмм, ну, вот, значит)
-- 15% — паузы (многоточия)
-- 10% — естественные оговорки
-- Эмоциональные маркеры по состоянию сценария
+Только новый изолированный стенд и синтетические данные. Не выполнять эти инструкции в действующем checkout или с существующими БД. Для полноценной эксплуатации нужен отдельный операторский план. Для офлайн Studio не требуются Telphin, FreeSWITCH, реальные API-ключи, CRM или платная AI-модель.
 
-## Быстрый старт
+### 5.1. Подготовка
 
-### Требования
-- Python 3.10+
-- FreeSWITCH с ESL
-- Telphin SIP-транк
-- Yandex Cloud API Key + Folder ID
+Установите Git, Python 3.12, Node.js 22.16.0 и npm 10.9.2. Клонируйте репозиторий в отдельный каталог:
 
-### Установка
-
-```bash
-# 1. Клонирование
+```sh
 git clone https://github.com/ybatkovsky-jpg/pro-climate-dialer.git
 cd pro-climate-dialer
-
-# 2. Создание venv
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-
-# 3. Настройка окружения
-cp .env.example .env
-# Заполнить .env реальными ключами
-
-# 4. Инициализация БД
-python scripts/init_db.py
-python scripts/seed_scenarios.py
-
-# 5. Генерация аудиокэша (опционально)
-python scripts/generate_audio_cache.py
-
-# 6. Запуск
-# Export .env through a trusted shell or service EnvironmentFile first.
-set -a; source .env; set +a
-python main.py
 ```
 
-### Запуск через systemd
+Запускать следует из проверенного коммита, а не предполагать, что любой новый HEAD автоматически принят.
+
+### 5.2. API: Linux (Bash)
+
+В терминале из корня репозитория:
 
 ```bash
-# Установка сервисов
-cp deploy/systemd/*.service /etc/systemd/system/
-systemctl daemon-reload
-# Use exactly one middleware service; these units are alternatives, not companions.
-systemctl enable fs-ai-dialer
-systemctl start fs-ai-dialer
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pip check
+
+# Отдельный приватный каталог только для этого нового стенда.
+LAB_DIR=$(mktemp -d)
+chmod 700 "$LAB_DIR"
+export STUDIO_DB_PATH="$LAB_DIR/studio.db"
+export DB_PATH="$LAB_DIR/unused-middleware.db"
+export STUDIO_STAGING_STATE_PATH="$LAB_DIR/unused-staging.db"
+export STATE="$STUDIO_STAGING_STATE_PATH"
+export STUDIO_GENERATION_PROVIDER=mock
+export STUDIO_ALLOW_EXTERNAL_GENERATION=0
+
+python -m voice_studio.operator initialize
+python -m voice_studio.operator bootstrap-admin --organization "Учебная компания" --login studio-owner
+python -m voice_studio.app
 ```
 
-### Nginx
+### 5.3. API: Windows (PowerShell)
 
-```bash
-cp deploy/nginx/ai-dialer.conf /etc/nginx/sites-available/
-ln -s /etc/nginx/sites-available/ai-dialer.conf /etc/nginx/sites-enabled/
-nginx -t && systemctl reload nginx
+Локальный офлайн-стенд, не эквивалент production-защите POSIX-хранилища. Используйте приватный каталог своего пользователя и ограничьте доступ к нему.
+
+```powershell
+py -3.12 -m venv .venv
+$python = Join-Path (Get-Location) '.venv\Scripts\python.exe'
+& $python -m pip install -r requirements.txt
+& $python -m pip check
+
+$lab = Join-Path $env:LOCALAPPDATA ('pro-climate-studio-lab-' + [guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $lab | Out-Null
+$env:STUDIO_DB_PATH = Join-Path $lab 'studio.db'
+$env:DB_PATH = Join-Path $lab 'unused-middleware.db'
+$env:STUDIO_STAGING_STATE_PATH = Join-Path $lab 'unused-staging.db'
+$env:STATE = $env:STUDIO_STAGING_STATE_PATH
+$env:STUDIO_GENERATION_PROVIDER = 'mock'
+$env:STUDIO_ALLOW_EXTERNAL_GENERATION = '0'
+
+& $python -m voice_studio.operator initialize
+& $python -m voice_studio.operator bootstrap-admin --organization "Учебная компания" --login studio-owner
+& $python -m voice_studio.app
 ```
 
-## API Endpoints
+Bootstrap интерактивно запрашивает пароль дважды (12–128 символов) и выполняется только для новой БД без пользователей. Дефолтных учётных данных нет. Для повторного запуска используйте те же абсолютные пути к файлам и не повторяйте bootstrap; при проверке перезапуска не создавайте новый каталог. Файлы `unused-*` — выделенные пути исключительно для нового изолированного стенда; на существующей установке необходимо указывать фактические защищаемые пути. См. [F02 — операторская инструкция](docs/F02_STUDIO_FOUNDATION.md).
 
-| Метод | Путь | Описание |
-|-------|------|----------|
-| POST | `/api/calls/start` | Запустить звонок |
-| POST | `/api/calls/stop/{call_id}` | Остановить звонок |
-| GET | `/api/calls/status/{call_id}` | Статус звонка |
-| GET | `/api/calls/history` | История звонков |
-| GET | `/api/queue` | Текущая очередь |
-| POST | `/api/queue/add` | Добавить в очередь |
-| DELETE | `/api/queue/{call_id}` | Удалить из очереди |
-| GET | `/api/deals/{deal_id}` | Данные сделки |
-| POST | `/api/callbacks` | Запланировать перезвон |
-| GET | `/api/metrics/daily` | Метрики за день |
-| GET | `/api/health` | Health check |
-| GET | `/b24/install` | Установка Bitrix24 App |
-| POST | `/b24/handler` | Webhook от Bitrix24 |
-| GET | `/b24/deal/{deal_id}` | iframe сделки |
-| POST | `/webhooks/whatcrm` | Входящее сообщение WhatCRM |
-| POST | `/webhooks/whatcrm/status` | Статус доставки WhatCRM |
+### 5.4. Интерфейс: второй терминал
 
-## Тестирование
+Из корня того же checkout:
 
-```bash
-# Все тесты
-pytest tests/ -v
-
-# Только unit
-pytest tests/unit/ -v
-
-# С покрытием
-pytest tests/ --cov=. --cov-report=term-missing
+```sh
+cd frontend/voice-studio
+npm ci
+npm run build
+npm run dev
 ```
 
-## Конфигурация
+Откройте http://localhost:5173/ в Chrome и войдите под созданным владельцем. API работает на `127.0.0.1:8081`, Vite на `127.0.0.1:5173`, прокси для `/studio/api/v1` настроен в `vite.config.ts`.
 
-Основной файл: `config/settings.yaml`
+Проверка API: http://127.0.0.1:8081/studio/api/v1/health — ожидается `{"status":"ok","mode":"offline"}` после успешной инициализации. Условия браузерной записи и secure cookies проверяйте в используемом браузере. Первый владелец создаётся через CLI; тестовые дополнительные роли создаёт отдельная E2E-фикстура, это не публичный API регистрации пользователей.
 
-Переменные окружения (.env):
-- `YANDEX_API_KEY` — ключ Yandex Cloud
-- `YANDEX_FOLDER_ID` — ID каталога Yandex
-- `API_KEY` — обязательный ключ аутентификации API
-- `ESL_PASSWORD` — обязательный секрет FreeSWITCH ESL
-- `B24_CLIENT_ID` — Client ID приложения Bitrix24
-- `B24_CLIENT_SECRET` — Client Secret приложения Bitrix24
-- `WHATCRM_API_TOKEN` — ключ WhatCRM API
+Не публикуйте Vite dev-сервер в интернете и не расширяйте Host/CORS/CSRF-политику ради удалённого запуска. Остановить оба процесса можно Ctrl+C; каталог стенда сохраняется для проверки данных и восстановления.
 
-## Лицензия
+## 6. Тестирование и CI
 
-Частный проект ООО «Про Климат».
+Для автоматического регресса сначала остановите ручной стенд: Playwright сам поднимает временный API и Vite на портах 8081 и 5173, с отдельной синтетической БД.
 
-Legacy Asterisk/ARI/AMI and older unapproved agents are disabled. See [route inventory and operator rotation checklist](docs/A04_ROUTE_AND_SECRET_AUDIT.md). Production outbound remains blocked pending release gate. Do not deploy until the owner authorizes rotation and staging.
+Из корня репозитория, в Python 3.12 venv:
+
+```sh
+python -m pip install -r requirements-test.txt
+python -m pip check
+python -m unittest tests.unit.test_case_collisions
+python scripts/check_case_collisions.py
+python -m pytest --collect-only -q tests/unit tests/integration tests/e2e
+python -m pytest -q tests/unit tests/integration tests/e2e
+```
+
+Для frontend-тестов Python из этого venv должен быть доступен как `python` в PATH (на Windows активируйте venv либо добавьте его Scripts в PATH текущего терминала).
+
+```sh
+cd frontend/voice-studio
+npm ci
+npm run build
+npx playwright install chromium
+npm test
+```
+
+На Ubuntu 24.04 CI устанавливает системные зависимости Chromium через `npx playwright install --with-deps chromium`. Voice stability offline отдельно использует `requirements-voice-lab.txt`; точные составы CI описаны в workflow. Browser E2E используют fake audio, не являются физической проверкой микрофона и не запускают реальную телефонию.
+
+| Workflow | Назначение |
+| --- | --- |
+| [Voice stability offline](.github/workflows/voice-stability.yml) | Python offline, legacy/integration/E2E, Windows smoke/B06 и Studio F, F16 audit. Длительный D06 — отдельный opt-in, а не обязательный push-тест. |
+| [Studio frontend](.github/workflows/studio-frontend.yml) | Проверка коллизий tracked-путей и имён модулей, TypeScript/Vite build, Chromium Playwright, сохранение артефактов. |
+
+Оба workflow настроены на push в `main` и pull request в `main`. История старых веток и доказательства предыдущих проверок сохраняются. Проверяйте заключения всех обязательных jobs на конкретном SHA: зелёный статус не переносится автоматически на новый коммит.
+
+### Подтверждённая контрольная точка (16.12.2026)
+
+- Принятый код UAT-FIX-01/02: [`7e32115`](https://github.com/ybatkovsky-jpg/pro-climate-dialer/commit/7e32115cc464eb4774f91843a9c4c81767fa5b31). [Voice stability offline 49768597387](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/runs/49768597387) и [Studio frontend 49768597333](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/runs/49768597333) — success.
+- По отчёту владельца: локальный чистый Windows-стенд, npm ci/build/dev OK, Playwright 29/29 (7 мин), money 3/3, recording 49,3 с при лимите 60 с, case-collision unittest 6/6, коллизий не найдено. Результаты владельца не являются независимой сторонней приёмкой.
+- Консолидация: [`bc9d501`](https://github.com/ybatkovsky-jpg/pro-climate-dialer/commit/bc9d501a0c210e7f583373ba8abb244e623486ea) — fast-forward main, изменения только CI-конфигурации относительно принятого кода. Отдельные [offline CI 49788044914](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/runs/49788044914) и [frontend CI 49788044816](https://github.com/ybatkovsky-jpg/pro-climate-dialer/actions/runs/49788044816) проверяются по ссылкам.
+
+## 7. Стендовое развёртывание
+
+Этот раздел описывает план, а не выполненный деплой. Локальная Studio проверена; удалённая защищённая публикация интерфейса, реальные разговоры и коммерческий запуск не приняты. `deploy/` содержит прежние конфигурации голосового контура, не готовый проверенный комплект удалённого Studio-деплоя.
+
+1. Выделить независимый Linux staging с отдельным системным пользователем, БД, аудиохранилищем и сетевой изоляцией. Зафиксировать SHA.
+2. Выполнить read-only диагностику, проверить владельца и права файлов, резервное копирование и восстановление по D04. Не смешивать Studio, middleware и staging state.
+3. Установить проверенные версии зависимостей, собрать frontend и поднять офлайн API. Сначала проверить доступ в локальном контуре.
+4. Отдельно спроектировать и испытать защищённый remote access, TLS, same-origin proxy, Host/CSRF/cookie и CSP. Не ослаблять защиту для доступа снаружи.
+5. Проверить UI, сохранение данных при перезапуске, restore и ресурсы сервера на синтетике. Не активировать внешние провайдеры, исходящие кампании и CRM-записи.
+6. Реальные AI, голос, тестовая телефония и CRM — только отдельными согласованными пакетами после выполнения применимых security/operator/legal gates.
+
+Для голосового ядра: [D04 Deploy / rollback](docs/D04_DEPLOY.md), [Local Voice Lab](docs/LOCAL_VOICE_LAB.md), [FreeSWITCH duplex staging](docs/FREESWITCH_DUPLEX_STAGING.md), [Release gate](docs/VOICE_RELEASE_GATE.md). Подключение платных моделей и вызовы по тестовым номерам требуют отдельного допуска и бюджета.
+
+## 8. Безопасность, данные и эксплуатация
+
+- Не помещать в Git реальные ключи, пароли, БД, номера клиентов, записи, персональные данные, файлы окружения или приватные адреса инфраструктуры.
+- Использовать защищённые абсолютные пути и раздельные состояния; для POSIX приватный каталог с режимом 0700, БД и sidecar-файлы 0600. Windows-регресс не подтверждает эквивалентную ACL-защиту.
+- Миграции Studio выполняются явно через операторский CLI, а не при первом HTTP-запросе. Перед изменением существующей базы предусмотреть проверенную резервную копию. Поддерживаемые операции бэкапа/восстановления сверять с D04 и профильной документацией Studio; SQLite-копия сама по себе не является полной копией аудио.
+- Сохранять утверждения, версии и привязки аудио; не подменять подтверждённые результаты синтетическими успехами. Не включать live-режим для обхода release gate.
+- Резервирование, лимиты и плановые стоимости в офлайн-контуре не являются фактом оплаты или разрешением звонка.
+
+## 9. Готовность и следующие этапы
+
+| Этап | Статус |
+| --- | --- |
+| F16 Engineering | ACCEPTED (scoped) |
+| UAT-FIX-01 / UAT-FIX-02 | ACCEPTED владельцем, локальный регресс 29/29 |
+| Ручная офлайн UAT | PARTIAL PASS; не подтверждены все 13 направлений вручную |
+| F16-SEC-DEP-01b–01d | ACCEPTED; точечные обновления зависимостей |
+| F16-RISK-02 / F-R12 (P1) | OPEN: 01e–01h не начаты, полный актуальный аудит зависимостей не завершён |
+| F-R08 (P0) | OPEN: ротация/отзыв ранее раскрытых ключей и решение по истории — owner-action |
+| UAT-UX-01 / UAT-AI-01 / UAT-VOICE-01 | NOT STARTED; требуют отдельного решения |
+| Независимое ревью | NOT PERFORMED |
+| F17 | BLOCKED / NOT STARTED |
+| E-gate / коммерческая эксплуатация | CLOSED / NO-GO |
+
+Обновление `main` не снимает эксплуатационные ограничения. Новые этапы начинаются после отдельного решения владельца. Планируемая последовательность: изолированный staging → реальные AI и физическое аудио → закрытие применимых рисков → контролируемые тесты телефонии и CRM → ограниченный пилот при допуске. Критерии готовности — подтверждённые измерения, а не условный процент наличия кода.
+
+## 10. Документация
+
+| Документ | Содержание |
+| --- | --- |
+| [План F01–F17](docs/F_COMMERCIAL_PLATFORM_PLAN.md) | Цели платформы и этапы развития |
+| [F01: архитектура и контракты](docs/F01_ARCHITECTURE_AND_CONTRACTS.md) | Границы, контракты, риски, тестовая матрица |
+| [F02: основа Studio](docs/F02_STUDIO_FOUNDATION.md) | Инициализация, авторизация и хранение |
+| [F05: генерация](docs/F05_GENERATION_ACCEPTANCE.md) / [F06: знания](docs/F06_KNOWLEDGE_ACCEPTANCE.md) | Генерация, утверждение и источники |
+| [F07: запись](docs/F07_RECORDING_ACCEPTANCE.md) / [F08: аудио](docs/F08_RECORDING_ACCEPTANCE.md) | Запись, подготовка и приватное хранение |
+| [F09: runtime](docs/F09_RUNTIME_ACCEPTANCE.md) / [F10: симуляция](docs/F10_SIMULATION_ACCEPTANCE.md) | Офлайн маршрутизация и воспроизведение |
+| [F11](docs/F11_ACCEPTANCE.md), [F12](docs/F12_ACCEPTANCE.md), [F13](docs/F13_ACCEPTANCE.md), [F14](docs/F14_ACCEPTANCE.md), [F15](docs/F15_ACCEPTANCE.md) | Кампании, эксперименты, опыт, предложения, CRM и финансы |
+| [F16: аудит и приёмка](docs/F16_AUDIT_AND_ACCEPTANCE.md) | История инженерной приёмки, доказательства, остаточные риски |
+| [D04: развёртывание](docs/D04_DEPLOY.md) / [E: operator runbook](docs/E_OPERATOR_RUNBOOK.md) | Диагностика, восстановление, подготовка стендового допуска |
+| [Release gate](docs/VOICE_RELEASE_GATE.md) / [Voice roadmap](docs/VOICE_PRODUCTION_ROADMAP.md) | Требования до реальных звонков и коммерческого запуска |
+
+Документы отдельных этапов сохраняют исторические статусы и ссылки на прежние ветки; их не следует интерпретировать как новый допуск. Состояние актуального коммита и CI проверяется в GitHub.
+
+---
+
+Проект ООО «Про Климат». README — техническая точка входа; не заменяет эксплуатационные процедуры и решение владельца о выпуске.
