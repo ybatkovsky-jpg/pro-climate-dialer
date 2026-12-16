@@ -205,3 +205,116 @@ def recover(conn,actor,org,oid,rid,retry=False,adapter=None):
         append(conn,actor,org,oid,"unknown")
         audit(conn,rid,actor,org,"crm_unknown",oid)
     return view(conn,row)
+
+
+def assignment_links(conn,org,o):
+    """Derive attribution from immutable existing assignments, not client amounts."""
+    if not o.campaign_id and not o.experiment_id:
+        fail(422)
+    ca=ea=None
+    if o.campaign_id:
+        ca=conn.execute("""SELECT a.*,c.version_id,r.evaluated_at FROM offline_campaign_assignments a
+            JOIN offline_campaigns c ON c.org_id=a.org_id AND c.id=a.campaign_id
+            JOIN offline_campaign_runs r ON r.org_id=a.org_id AND r.id=a.run_id
+            WHERE a.org_id=? AND a.campaign_id=? AND a.identity=?""",
+            (org,o.campaign_id,o.identity)).fetchone()
+        if ca is None:fail(404,"not_found")
+        if ca["evaluated_at"]>o.occurred_at:fail()
+    if o.experiment_id:
+        ea=conn.execute("""SELECT a.*,v.version_id FROM offline_experiment_assignments a
+            JOIN offline_experiment_arms v ON v.org_id=a.org_id AND v.experiment_id=a.experiment_id AND v.arm=a.arm
+            WHERE a.org_id=? AND a.experiment_id=? AND a.identity=?""",
+            (org,o.experiment_id,o.identity)).fetchone()
+        if ea is None:fail(404,"not_found")
+        if ea["assigned_at"]>o.occurred_at:fail()
+    if ca and ea and ca["version_id"]!=ea["version_id"]:fail()
+    if o.session_id:
+        # A simulation alone cannot establish contact identity; require an F13
+        # event linking the exact session, identity and corresponding version.
+        pin=(ca or ea)["version_id"]
+        if not conn.execute("""SELECT 1 FROM offline_experience_events
+            WHERE org_id=? AND session_id=? AND identity=? AND version_id=?
+            AND occurred_at<=?""",(org,o.session_id,o.identity,pin,o.occurred_at)).fetchone():
+            fail(404,"not_found")
+    return ca,ea
+
+def outcome_view(conn,row):
+    r=dict(row)
+    r["payload"]=json.loads(r.pop("payload_json"))
+    c=conn.execute("SELECT * FROM offline_crm_confirmations WHERE org_id=? AND operation_id=?",
+                   (r["org_id"],r["operation_id"])).fetchone()
+    r["status"]="confirmed" if c else "pending"
+    r["confirmation"]=dict(c) if c else None
+    r["offline_only"]=True
+    return r
+
+def outcome_row(conn,org,oid):
+    r=conn.execute("SELECT * FROM offline_crm_outcomes WHERE org_id=? AND operation_id=?",(org,oid)).fetchone()
+    if not r:fail(404,"not_found")
+    return r
+
+def import_outcome(conn,actor,org,o,rid):
+    auth.membership(conn,actor,org,roles=LEADERS)
+    b=binding(conn,org,o.binding_id)
+    payload=o.model_dump(mode="json")
+    d=digest(payload)
+    previous=conn.execute("SELECT * FROM offline_crm_outcomes WHERE org_id=? AND operation_id=?",(org,o.operation_id)).fetchone()
+    if previous:
+        if previous["digest"]!=d:fail(409,"idempotency_conflict")
+        return outcome_view(conn,previous)
+    if o.occurred_at>int(time.time()):fail()
+    assignment_links(conn,org,o)
+    # A CRM outcome must be bound to the exact typed stage-result operation.
+    # Manual imports create a local receipt; fake results require a previously
+    # applied matching operation. Neither is proof of external CRM settlement.
+    op=Operation(operation_id=o.operation_id,binding_id=o.binding_id,portal=b["portal"],
+                 external_org=b["external_org"],kind="stage_result",
+                 fields=Stage(identity=o.identity,deal_id=o.deal_id,stage=o.stage,
+                              amount_micro_rub=o.amount_micro_rub).model_dump(mode="json"))
+    if o.source=="fake":
+        existing=operation(conn,org,o.operation_id)
+        if existing["input_digest"]!=digest(op.model_dump(mode="json")):fail(409,"idempotency_conflict")
+        if latest(conn,org,o.operation_id)["status"]!="applied":fail(409,"invalid_state")
+    else:
+        existing=execute(conn,actor,org,op,rid)
+        if existing["status"]!="applied":fail(409,"invalid_state")
+    conn.execute("""INSERT INTO offline_crm_outcomes
+        (org_id,operation_id,binding_id,deal_id,stage,amount_micro_rub,identity,session_id,
+         campaign_id,experiment_id,source,status,payload_json,digest,occurred_at,actor_id,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?)""",
+        (org,o.operation_id,o.binding_id,o.deal_id,o.stage,o.amount_micro_rub,o.identity,o.session_id,
+         o.campaign_id,o.experiment_id,o.source,canonical_json(payload),d,o.occurred_at,actor,int(time.time())))
+    audit(conn,rid,actor,org,"crm_outcome_import",o.operation_id)
+    return outcome_view(conn,outcome_row(conn,org,o.operation_id))
+
+def confirm(conn,actor,org,oid,expected_digest,rid):
+    auth.membership(conn,actor,org,roles=LEADERS)
+    row=outcome_row(conn,org,oid)
+    if row["digest"]!=expected_digest:fail(409,"digest_conflict")
+    if conn.execute("SELECT 1 FROM offline_crm_confirmations WHERE org_id=? AND operation_id=?",(org,oid)).fetchone():
+        return outcome_view(conn,row)
+    o=Outcome.model_validate(json.loads(row["payload_json"]))
+    ca,ea=assignment_links(conn,org,o)
+    if latest(conn,org,oid)["status"]!="applied":fail(409,"invalid_state")
+    # One recognized terminal won revenue per binding/deal; no duplicate
+    # recognition under fresh operation IDs. Open/lost stage confirmations
+    # remain in the journal and do not reserve the revenue key.
+    if o.stage=="won" and conn.execute("""SELECT 1 FROM offline_financial_attribution
+        WHERE org_id=? AND binding_id=? AND deal_id=?""",(org,o.binding_id,o.deal_id)).fetchone():
+        fail(409,"idempotency_conflict")
+    now=int(time.time())
+    conn.execute("INSERT INTO offline_crm_confirmations VALUES(?,?,?,?,?)",(org,oid,expected_digest,actor,now))
+    if o.stage=="won":
+        cost=ca["planned_micro_rub"] if ca else None
+        seconds=ca["planned_seconds"] if ca else None
+        revenue=o.amount_micro_rub
+        # Multiple deals may belong to one assignment; per-deal cost/margin
+        # are not additive. Reports aggregate each assignment cost once.
+        conn.execute("""INSERT INTO offline_financial_attribution
+            (org_id,operation_id,binding_id,deal_id,campaign_id,experiment_id,identity,
+             planned_seconds,cost_micro_rub,revenue_micro_rub,margin_micro_rub,created_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (org,oid,o.binding_id,o.deal_id,o.campaign_id,o.experiment_id,o.identity,
+             seconds,cost,revenue,revenue-cost if revenue is not None and cost is not None else None,now))
+    audit(conn,rid,actor,org,"crm_outcome_confirm",oid)
+    return outcome_view(conn,row)
