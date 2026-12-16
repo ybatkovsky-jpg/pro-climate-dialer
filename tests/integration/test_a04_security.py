@@ -13,7 +13,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 LEGACY = (
     "ari_agent.py", "ari_agent_v2.py", "ari_agent_v3.py", "ari_agent_v4.py",
-    "ari_agent_v4.py.bak.vosk", "ari_agent_v5.py", "ari_agent_v6.py",
+    "ari_agent_v5.py", "ari_agent_v6.py",
     "call_ami.py", "call_ari_full.py", "call_novofon.py", "call_originate.py",
     "call_outbound.py", "call_telphin_ari.py", "call_telphin_v6.py", "make_call.py",
     "novofon_sip_reg.py", "proklimat_agi_dialog.py", "one_shot_call.py", "vladimir_call.py",
@@ -68,7 +68,7 @@ def test_empty_api_key_cannot_authenticate(monkeypatch):
 
 
 def test_tracked_source_has_no_literal_credentials():
-    paths = [*ROOT.glob("*.py"), ROOT / "ari_agent_v4.py.bak.vosk"]
+    paths = list(ROOT.glob("*.py"))
     for folder in ("core", "middleware", "scripts", "text_bot", "scenarios", "humanizer"):
         paths.extend((ROOT / folder).rglob("*.py"))
     credential = re.compile(r"(?:^|_)(?:PASSWORD|PASS|SECRET|API_KEY|TOKEN)$", re.I)
@@ -94,3 +94,23 @@ def test_tracked_source_has_no_literal_credentials():
     for name in ("ESL_PASSWORD", "API_KEY", "YANDEX_API_KEY"):
         assert re.search(r"^" + name + r"=$", example, re.M)
     assert 'esl_password: "ClueCon"' not in (ROOT / "config/settings.yaml").read_text(encoding="utf-8")
+
+
+def test_removed_legacy_backup_cannot_be_executed_or_tracked():
+    # The former executable-guard case is replaced by a stronger absence
+    # invariant: private backup files must not be in the checkout at all.
+    assert not (ROOT / "ari_agent_v4.py.bak.vosk").exists()
+    assert "*.bak.*" in (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+
+
+def test_legacy_and_active_caller_defaults_contain_no_dialable_numbers():
+    phone = re.compile(r"(?<![\w\d])\+?[78]\d{10}(?!\d)")
+    for name in (*LEGACY, "fs_ai_agent_v8.py", "core/esl_client.py",
+                 "config/settings.yaml", "ui/templates/deal.html"):
+        source = (ROOT / name).read_text(encoding="utf-8")
+        assert not phone.search(source), f"dialable legacy number in {name}"
+    from scripts.f16_offline_scan import inspect_text, sensitive_path
+    # Build synthetic digits rather than accidentally adding a phone literal.
+    sample = ("7" + "0" * 10).encode()
+    assert any(kind == "phone_ru_bare" for _, kind, _ in inspect_text(sample))
+    assert sensitive_path("legacy.py.bak.vosk")
