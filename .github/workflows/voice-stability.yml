@@ -2,6 +2,7 @@ name: Voice stability offline
 on:
   push:
     branches:
+      - main
       - 'dev/voice-stability'
       - 'dev/voice-scenario-studio'
   pull_request:
@@ -136,7 +137,7 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements-test.txt
       - name: Run all Studio F tests on Windows
-        if: github.ref == 'refs/heads/dev/voice-scenario-studio'
+        if: github.ref == 'refs/heads/dev/voice-scenario-studio' || github.ref == 'refs/heads/main' || github.event_name == 'pull_request'
         shell: pwsh
         run: |
           $files = @(Get-ChildItem -Path tests -Recurse -File -Filter 'test_f*.py' | Sort-Object FullName | ForEach-Object { $_.FullName })
@@ -155,7 +156,7 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements-test.txt
       - name: Run all Studio F tests on Windows
-        if: github.ref == 'refs/heads/dev/voice-scenario-studio'
+        if: github.ref == 'refs/heads/dev/voice-scenario-studio' || github.ref == 'refs/heads/main' || github.event_name == 'pull_request'
         shell: pwsh
         run: |
           $files = @(Get-ChildItem -Path tests -Recurse -File -Filter 'test_f*.py' | Sort-Object FullName | ForEach-Object { $_.FullName })
@@ -200,7 +201,7 @@ jobs:
   f16-offline-audit:
     # Candidate report, not a clean bill of health. Manual review remains
     # mandatory; no registry/advisory network queries, no live credentials.
-    if: github.ref == 'refs/heads/dev/voice-scenario-studio'
+    if: github.ref == 'refs/heads/dev/voice-scenario-studio' || github.ref == 'refs/heads/main' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

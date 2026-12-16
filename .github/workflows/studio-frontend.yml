@@ -1,7 +1,9 @@
 name: Studio frontend
 on:
   push:
-    branches: ['dev/voice-scenario-studio']
+    branches: [main, 'dev/voice-scenario-studio']
+  pull_request:
+    branches: [main]
 permissions:
   contents: read
 env:
