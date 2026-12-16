@@ -194,3 +194,183 @@ def test_no_network_no_live(client,env,monkeypatch):
         with pytest.raises(HTTPException) as exc:
             crm.recover(conn,env[2]["owner"],org,x["operation_id"],str(uuid4()),adapter=crm.LiveCrmAdapter())
         assert exc.value.status_code==409
+
+
+# F15b.2: real F11/F12 fixtures; no fabricated assignment or publication rows.
+import time
+from tests.integration import test_f11_campaigns as f11
+from tests.integration import test_f12_experiments as f12
+from tests.integration.test_f12_experiments import variants
+
+def campaign_fixture(c,h,env,published,contacts=None):
+    row=f11.create((c,h),env,published,budget_micro_rub=900000,
+                   planned_micro_rub_per_contact=100000)
+    f11.import_rows((c,h),row,contacts or [f11.basis(identity=PHONE),f11.basis(2)])
+    f11.run((c,h),row,f11.request(row,"assign"))
+    return row
+
+def outcome(b,campaign=None,**changes):
+    return dict(operation_id=str(uuid4()),binding_id=b["id"],deal_id="D1",stage="won",
+                identity=PHONE,amount_micro_rub=500000,source="manual_import",
+                campaign_id=campaign["id"] if campaign else None,occurred_at=int(time.time()))|changes
+
+def import_result(c,h,org,x,status=201):
+    return expect(c.post(C+"/outcomes",headers=h,json={"org_id":org,"outcome":x}),status)
+
+def confirm_result(c,h,org,x,status=200,**changes):
+    return expect(c.post(C+"/outcomes/"+x["operation_id"]+"/confirm",headers=h,
+                         json={"org_id":org,"expected_digest":x["digest"]}|changes),status)
+
+def report(c,org,status=200,**filters):
+    return expect(c.get(C+"/finance/report",params={"org_id":org}|filters),status)
+
+def test_outcome_import_links_and_validation(client,env,published):
+    h=signin(client,"owner");org=env[1];b=binding(client,h,org)
+    campaign=campaign_fixture(client,h,env,published)
+    x=outcome(b,campaign)
+    for changes,code in (({"campaign_id":None},422),({"campaign_id":str(uuid4())},404),
+                         ({"experiment_id":str(uuid4())},404),({"identity":"+12025550999"},404),
+                         ({"session_id":str(uuid4())},404),({"amount_micro_rub":-1},422),
+                         ({"amount_micro_rub":1.5},422),({"stage":"invented"},422),
+                         ({"source":"live"},422),({"status":"confirmed"},422),
+                         ({"binding_id":str(uuid4())},404),({"occurred_at":4102444800},422)):
+        import_result(client,h,org,x|changes,code)
+    a=import_result(client,h,org,x)
+    assert a["status"]=="pending" and a["confirmation"] is None
+    assert a["payload"]["identity"]==PHONE and a["campaign_id"]==campaign["id"]
+    assert import_result(client,h,org,x)==a
+    import_result(client,h,org,x|{"amount_micro_rub":1},409)
+    assert expect(client.get(C+"/outcomes",params={"org_id":org}),200)["items"]==[a]
+    assert report(client,org)["total"]["revenue_micro_rub"] is None
+    # Fake import must reference a previously applied exact typed operation.
+    fake=outcome(b,campaign,source="fake",deal_id="D2")
+    import_result(client,h,org,fake,404)
+    fields={k:fake[k] for k in ("identity","deal_id","stage","amount_micro_rub")}
+    post(client,h,org,op(b,"stage_result",fields,operation_id=fake["operation_id"]))
+    import_result(client,h,org,fake|{"amount_micro_rub":2},409)
+    assert import_result(client,h,org,fake)["status"]=="pending"
+
+def test_confirmation_roles_digest_and_immutable_audit(client,env,published):
+    h=signin(client,"owner");org=env[1];b=binding(client,h,org)
+    campaign=campaign_fixture(client,h,env,published)
+    a=import_result(client,h,org,outcome(b,campaign))
+    expect(client.post(C+"/outcomes/"+a["operation_id"]+"/confirm",
+                       json={"org_id":org,"expected_digest":a["digest"]}),403)
+    confirm_result(client,h,org,a,409,expected_digest="0"*64)
+    for role,code in (("manager",403),("dictor",403),("foreign",404)):
+        with TestClient(create_app(env[0]),base_url="https://localhost") as other:
+            hh=signin(other,role)
+            confirm_result(other,hh,org,a,code)
+            import_result(other,hh,org,outcome(b,campaign),code)
+    confirmed=confirm_result(client,h,org,a)
+    assert confirmed["status"]=="confirmed"
+    assert confirm_result(client,h,org,a)==confirmed
+    confirm_result(client,h,org,a,409,expected_digest="0"*64)
+    assert import_result(client,h,org,a["payload"])==confirmed
+    duplicate=import_result(client,h,org,outcome(b,campaign))
+    confirm_result(client,h,org,duplicate,409)
+    assert expect(client.get(C+"/outcomes",params={"org_id":org}),200)["items"]
+    with env[0].connection() as conn:
+        assert conn.execute("SELECT count(*) FROM offline_crm_confirmations").fetchone()[0]==1
+        assert conn.execute("SELECT count(*) FROM offline_financial_attribution").fetchone()[0]==1
+        assert conn.execute("SELECT count(*) FROM audit_log WHERE entity_id=? AND action='crm_outcome_confirm'",
+                            (a["operation_id"],)).fetchone()[0]==1
+    for table in ("offline_crm_outcomes","offline_crm_confirmations","offline_financial_attribution"):
+        for sql in ("DELETE FROM "+table,"UPDATE "+table+" SET operation_id=operation_id"):
+            with pytest.raises(sqlite3.IntegrityError):
+                with env[0].connection(write=True) as conn:conn.execute(sql)
+    # A separate administrator can confirm another deal.
+    second=import_result(client,h,org,outcome(b,campaign,deal_id="D2"))
+    with TestClient(create_app(env[0]),base_url="https://localhost") as admin:
+        ha=signin(admin,"admin")
+        assert confirm_result(admin,ha,org,second)["status"]=="confirmed"
+
+def test_campaign_finance_known_unknown_and_budget_cap(client,env,published):
+    h=signin(client,"owner");org=env[1];b=binding(client,h,org)
+    campaign=campaign_fixture(client,h,env,published)
+    cid=campaign["id"]
+    baseline=report(client,org,campaign_id=cid)["total"]
+    assert baseline["campaign_assigned"]==2 and baseline["campaign_answered"] is None
+    assert baseline["cost_micro_rub"]==200000 and baseline["planned_seconds"]==60
+    assert baseline["budget_cap_micro_rub"]==900000
+    assert baseline["actual_debit_micro_rub"] is None and baseline["actual_cash_received_micro_rub"] is None
+    assert baseline["revenue_micro_rub"] is None and baseline["margin_micro_rub"] is None
+    a=import_result(client,h,org,outcome(b,campaign))
+    assert report(client,org,campaign_id=cid)["total"]==baseline
+    confirm_result(client,h,org,a)
+    r=report(client,org,campaign_id=cid)
+    t=r["total"]
+    assert t["confirmed_known_amounts"]==1 and t["confirmed_unknown_amounts"]==0
+    assert t["revenue_micro_rub"]==500000 and t["margin_micro_rub"]==300000
+    assert r["campaigns"][0]["revenue_micro_rub"]==500000
+    # Two deals for one assignment must not multiply its planned cost.
+    other=import_result(client,h,org,outcome(b,campaign,deal_id="D2",amount_micro_rub=700000))
+    confirm_result(client,h,org,other)
+    t=report(client,org,campaign_id=cid)["total"]
+    assert t["cost_micro_rub"]==200000 and t["revenue_micro_rub"]==1200000
+    assert t["margin_micro_rub"]==1000000
+    unknown=import_result(client,h,org,outcome(b,campaign,deal_id="D3",amount_micro_rub=None))
+    confirm_result(client,h,org,unknown)
+    t=report(client,org,campaign_id=cid)["total"]
+    assert t["confirmed_known_amounts"]==2 and t["confirmed_unknown_amounts"]==1
+    assert t["known_revenue_micro_rub"]==1200000
+    assert t["revenue_micro_rub"] is None and t["margin_micro_rub"] is None
+    assert t["actual_debit_micro_rub"] is None and t["budget_cap_micro_rub"]==900000
+    assert report(client,org,campaign_id=cid,from_at=4102444800)["total"]["cost_micro_rub"] is None
+    assert report(client,org,campaign_id=cid,from_at=4102444800)["total"]["revenue_micro_rub"] is None
+    report(client,org,404,campaign_id=str(uuid4()))
+    report(client,org,422,from_at=20,to_at=10)
+    report(client,org,422,arm="A")
+    with env[0].connection() as conn:
+        assert conn.execute("SELECT count(*) FROM offline_campaign_assignments WHERE campaign_id=?",(cid,)).fetchone()[0]==2
+        assert conn.execute("SELECT sum(planned_micro_rub) FROM offline_campaign_assignments WHERE campaign_id=?",(cid,)).fetchone()[0]==200000
+
+def test_experiment_finance_denominators_and_missing_cost(client,env,variants):
+    h=signin(client,"owner");org=env[1];b=binding(client,h,org)
+    exp=f12.create((client,h),env,variants)
+    a=f12.assign_api((client,h),exp,101)
+    second=f12.assign_api((client,h),exp,102)
+    f12.observe_api((client,h),exp,f12.observation(101,a["assigned_at"]))
+    f12.observe_api((client,h),exp,f12.observation(102,second["assigned_at"],answered=False,converted=False))
+    x=outcome(b,experiment_id=exp["id"],identity=a["identity"])
+    pending=import_result(client,h,org,x)
+    confirm_result(client,h,org,pending)
+    r=report(client,org,experiment_id=exp["id"])
+    t=r["total"]
+    assert t["experiment_assigned"]==2 and t["experiment_answered"]==1
+    assert t["campaign_assigned"]==0 and t["campaign_answered"] is None
+    assert t["confirmed_known_amounts"]==1 and t["revenue_micro_rub"]==500000
+    assert t["cost_micro_rub"] is None and t["planned_seconds"] is None and t["margin_micro_rub"] is None
+    assert t["budget_cap_micro_rub"] is None
+    arm=report(client,org,experiment_id=exp["id"],arm=a["arm"])["total"]
+    assert arm["experiment_assigned"]==sum(v["arm"]==a["arm"] for v in (a,second))
+    assert arm["experiment_answered"]==1 and arm["revenue_micro_rub"]==500000
+    assert r["experiments"][0]["experiment_assigned"]==2
+    assert sum(v["experiment_assigned"] for v in r["arms"])==2
+    report(client,org,404,experiment_id=str(uuid4()))
+    report(client,org,404,experiment_id=exp["id"],arm="missing")
+    with env[0].connection() as conn:
+        ledger=conn.execute("SELECT * FROM offline_financial_attribution WHERE operation_id=?",
+                            (x["operation_id"],)).fetchone()
+        assert ledger["cost_micro_rub"] is None and ledger["margin_micro_rub"] is None
+
+def test_confirmed_non_won_not_revenue_and_reconcile_readback(client,env,published,monkeypatch):
+    h=signin(client,"owner");org=env[1];b=binding(client,h,org)
+    campaign=campaign_fixture(client,h,env,published)
+    attempted=[]
+    def blocked(*args,**kwargs):
+        attempted.append(True)
+        raise AssertionError("network forbidden")
+    monkeypatch.setattr(socket.socket,"connect",blocked)
+    monkeypatch.setattr(socket,"create_connection",blocked)
+    for stage in ("open","lost"):
+        x=import_result(client,h,org,outcome(b,campaign,stage=stage))
+        confirm_result(client,h,org,x)
+    t=report(client,org,campaign_id=campaign["id"])["total"]
+    assert t["confirmed_outcomes"]==2 and t["confirmed_won"]==0
+    assert t["revenue_micro_rub"] is None and t["margin_micro_rub"] is None
+    read=post(client,h,org,op(b,"reconcile",{"deal_id":"D1"}),path="/reconcile")
+    assert read["status"]=="applied" and read["readback"]["found"]
+    assert read["readback"]["record"]["stage"] in {"open","lost"}
+    assert report(client,org,campaign_id=campaign["id"])["total"]==t
+    assert not attempted
