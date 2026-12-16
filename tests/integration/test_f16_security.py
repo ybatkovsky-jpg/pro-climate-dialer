@@ -220,7 +220,7 @@ def test_object_idor_scenario_and_recording(env):
         envelope(c.get(P+"/audio/assets/"+str(uuid4())+"/original"),404,"not_found")
 
 
-def mutation_cases(env):
+def mutation_cases(env, *, keys=None, templates=False):
     """Schema-valid inputs for every non-login mutation; no provider invocation."""
     from datetime import date, timedelta
     from tests.integration.test_f06_knowledge import card
@@ -237,6 +237,7 @@ def mutation_cases(env):
     key={"scenario_id":g.scenario_id,"version_id":version,"profile_id":profile,
          "item_id":uid,"job_id":uid,"asset_id":uid,"campaign_id":uid,
          "experiment_id":uid,"pid":uid,"oid":uid}
+    key.update(keys or {})
     cas={"expected_revision":g.revision,"expected_digest":dg}
     graph=g.model_dump(mode="json")
     graph["revision"]+=1
@@ -314,7 +315,7 @@ def mutation_cases(env):
             kwargs["content"]=b"synthetic"
         else:
             kwargs["json"]=cases[path]
-        yield method,path.format(**key),kwargs
+        yield method,path if templates else path.format(**key),kwargs
 
 
 def test_all_mutations_reject_missing_wrong_and_foreign_csrf(env):
@@ -400,3 +401,180 @@ def test_api_upload_limits_and_path_probes(env):
         with TestClient(create_app(db),base_url="https://localhost") as second:
             signin(second,"second")
             envelope(second.get(P+"/audio/assets/"+asset+"/original"),404,"not_found")
+
+
+# Reuse real F07/F10/F12 data, never insert fabricated publication or asset
+# rows. One isolated fixture per role keeps permitted mutations independent.
+from tests.integration.test_f09_duplex import ready
+from tests.integration.test_f10_simulation import published
+from tests.integration.test_f12_experiments import variants
+
+
+@pytest.fixture
+def matrix_data(env, published, variants):
+    from tests.integration import test_f06_knowledge as f06, test_f11_campaigns as f11
+    from tests.integration import test_f12_experiments as f12, test_f14_proposals as f14
+    from tests.integration import test_f15_crm as f15
+    from tests.integration.test_f13_experience import collect, event
+    from voice_studio import repositories as repo
+    db,org,ids,profile,version=env
+    _,g,m=published
+    with TestClient(create_app(db),base_url="https://localhost") as c:
+        h=signin(c,"owner")
+        k=f06.create(c,h,org,f06.card(ids["owner"]))
+        kv=f06.submit(c,h,k)
+        draft,job_body=f06.scenario(c,h,org,profile)
+        job=f11.expect(c.post(P+"/generation/jobs",headers=h,json=job_body),201)
+        campaign=f11.create((c,h),env,published)
+        contact=f11.basis(identity=f15.PHONE)
+        f11.import_rows((c,h),campaign,[contact])
+        f11.run((c,h),campaign,f11.request(campaign,"assign"))
+        exp=f12.create((c,h),env,variants)
+        assignment=f12.assign_api((c,h),exp,101)
+        ev=collect((c,h),org,[event(kind="unknown_question")])["items"][0]
+        proposal=f14.body(g,version,[ev["id"]],base_manifest_digest=m["digest"])
+        p=f14.create(c,h,org,proposal)
+        b=f15.binding(c,h,org)
+        outcome=f15.import_result(c,h,org,f15.outcome(b,campaign))
+    with db.connection(write=True) as conn:
+        asset=dict(conn.execute("""SELECT r.asset_id,r.assignment_id,a.utterance_id
+            FROM recording_originals r JOIN recording_assignments a
+            ON a.org_id=r.org_id AND a.id=r.assignment_id
+            WHERE r.org_id=? AND a.version_id=? AND a.dictor_id=? LIMIT 1""",
+            (org,version,ids["dictor"])).fetchone())
+        v=repo.scoped_version(conn,ids["owner"],version)
+        current=repo.get_draft(conn,repo.scoped_scenario(conn,ids["owner"],g.scenario_id))
+        # Fixture setup must not consume the matrix's production rate budget.
+        # Rate thresholds are independently exercised by the dedicated test.
+        conn.execute("DELETE FROM rate_limits")
+    return dict(keys=dict(scenario_id=g.scenario_id,version_id=version,profile_id=profile,
+            item_id=k["id"],job_id=job["id"],asset_id=asset["asset_id"],campaign_id=campaign["id"],
+            experiment_id=exp["id"],pid=p["id"],oid=outcome["operation_id"]),
+        k=k,kv=kv,job=job,job_body=job_body,campaign=campaign,exp=exp,assignment=assignment,
+        proposal=proposal,p=p,b=b,outcome=outcome,asset=asset,v=v,current=current,m=m,contact=contact)
+
+
+@pytest.mark.parametrize("role",["owner","admin","manager","dictor","foreign"])
+def test_rbac_route_matrix(env,matrix_data,role,record_property):
+    """Every registered method/path, real scoped IDs, exact denied statuses.
+
+    Allowed business-state conflicts are explicit, not treated as 2xx.
+    Session routes have no organization scope. Foreign is an owner of a
+    different organization. Owner/admin cannot upload as another recorder.
+    """
+    from tests.integration import test_f11_campaigns as f11, test_f12_experiments as f12
+    from tests.integration import test_f15_crm as f15
+    from tests.integration.test_f13_experience import event
+    from tests.integration.test_f07_recording import wav
+    db,org,ids,_,_=env
+    d=matrix_data
+    keys=d["keys"]
+    raw={(m,p):kw for m,p,kw in mutation_cases(env,keys=keys,templates=True)}
+    # Exact per-route business payloads. Stale CAS inputs deliberately leave
+    # published graphs/consent untouched and still exercise authorization.
+    stale={"expected_revision":1,"expected_digest":"a"*64}
+    patch=d["current"].model_dump(mode="json")
+    patch["revision"]+=1
+    overrides={
+        "/scenarios/{scenario_id}/draft":{"expected_revision":1,"graph":patch},
+        "/knowledge/items/{item_id}/draft":{"expected_revision":999,"card":d["k"]["card"]},
+        "/knowledge/items/{item_id}/versions":stale,
+        "/knowledge/versions/{version_id}/approve":{"expected_digest":d["kv"]["digest"]},
+        "/generation/jobs":d["job_body"]|{"idempotency_key":str(uuid4())},
+        "/generation/jobs/{job_id}/apply":stale|{"alternative_id":"A"},
+        "/recording/profiles/{profile_id}/revoke":{"expected_version":1},
+        "/campaigns":{"org_id":org,"version_id":keys["version_id"],"graph_digest":d["m"]["graph_digest"],
+             "manifest_digest":d["m"]["digest"],"draft":f11.draft()},
+        "/campaigns/{campaign_id}/contacts/import":{"contacts":[d["contact"]]},
+        "/campaigns/{campaign_id}/runs":f11.request(d["campaign"]),
+        "/experiments":{"org_id":org,"design":d["exp"]["design"]},
+        "/experiments/{experiment_id}/assign":{"identity":d["assignment"]["identity"],"stratum":"north"},
+        "/experiments/{experiment_id}/observe":f12.observation(101,d["assignment"]["assigned_at"]),
+        "/experience/events":{"org_id":org,"source":"manual_import","events":[
+            event()]},
+        "/proposals":{"org_id":org,"proposal":d["proposal"]},
+        "/proposals/{pid}/draft":stale|{"proposal":d["proposal"]},
+        "/proposals/{pid}/submit":{"expected_revision":d["p"]["revision"],"expected_digest":d["p"]["digest"]},
+        "/proposals/{pid}/approve":{"expected_digest":"a"*64},
+        "/proposals/{pid}/reject":{"expected_digest":"a"*64,"reason":"Synthetic"},
+        "/crm/operations":{"org_id":org,"operation":f15.op(d["b"])},
+        "/crm/reconcile":{"org_id":org,"operation":f15.op(d["b"],"reconcile",{"deal_id":"D1"})},
+        "/crm/outcomes":{"org_id":org,"outcome":d["outcome"]["payload"]},
+        "/crm/outcomes/{oid}/confirm":{"org_id":org,"expected_digest":d["outcome"]["digest"]},
+    }
+    # For version approval the knowledge version and scenario version IDs
+    # are distinct. Route paths use the correct concrete object.
+    conflicts={
+        "/scenarios/{scenario_id}/draft","/scenarios/{scenario_id}/versions",
+        "/versions/{version_id}/approve","/knowledge/items/{item_id}/draft",
+        "/knowledge/items/{item_id}/versions","/generation/jobs/{job_id}/apply",
+        "/recording/profiles/{profile_id}/consent","/recording/profiles/{profile_id}/revoke",
+        "/versions/{version_id}/publish-offline","/campaigns/{campaign_id}/draft",
+        "/proposals/{pid}/draft","/proposals/{pid}/approve","/proposals/{pid}/reject",
+    }
+    results=[]
+    with TestClient(create_app(db),base_url="https://localhost") as c:
+        h=signin(c,role)
+        # Read before mutations. Rotate/logout last; login already exercised.
+        ordered=sorted(ROUTES,key=lambda row: 3 if row[1]=="/auth/logout" else 2 if row[1]=="/auth/rotate" else 0 if row[0]=="GET" else 1)
+        for method,path,policy,scope in ordered:
+            if path=="/auth/login":
+                results.append((method,path,200,"fixture signin"))
+                continue
+            mapped=keys|({"version_id":d["kv"]["id"]} if path.startswith("/knowledge/versions/") else {})
+            url=P+path.format(**mapped)
+            kwargs={"params":{"org_id":org}} if scope=="O" or path in ("/recording/assignments","/crm/operations/{oid}","/recording/profiles/{profile_id}/consent") else {}
+            if method=="GET":
+                if path=="/generation/jobs":kwargs["params"]={"scenario_id":d["job"]["scenario_id"]}
+                if path=="/audio/assets":kwargs["params"]={"assignment_id":d["asset"]["assignment_id"]}
+                if path=="/recording/versions/{version_id}/audio":kwargs["params"]={"utterance_id":d["asset"]["utterance_id"]}
+            else:
+                kwargs=raw[(method,path)].copy()
+                if path in overrides:kwargs["json"]=overrides[path]
+                if path=="/audio/assets":
+                    kwargs={"params":{"assignment_id":d["asset"]["assignment_id"],"idempotency_key":str(uuid4())},"content":wav()}
+            r=c.request(method,url,headers=h,**kwargs)
+            if role=="foreign" and scope not in ("P","S"):
+                envelope(r,404,"not_found")
+            elif policy in ROLES and role not in ROLES[policy]:
+                envelope(r,403,"forbidden")
+            elif path=="/audio/assets" and method=="POST" and role in ("owner","admin"):
+                envelope(r,404,"not_found")
+            elif method!="GET" and path in conflicts:
+                assert r.status_code==409,(role,method,path,r.text)
+                assert r.json()["code"] in ("revision_conflict","digest_conflict","invalid_state")
+            else:
+                assert 200<=r.status_code<300,(role,method,path,r.text)
+            results.append((method,path,r.status_code,r.json().get("code") if r.status_code>=400 else "allowed"))
+            if path=="/auth/rotate":h={"x-csrf-token":c.cookies.get(CSRF_COOKIE)}
+    assert len(results)==96
+    record_property("rbac_matrix",str(results))
+
+
+def test_error_envelopes_do_not_echo_sensitive_inputs(env,caplog):
+    from voice_studio import auth
+    db,org,ids,_,version=env
+    marker="F16_PRIVATE_SENTINEL_TOKEN"
+    with TestClient(create_app(db),base_url="https://localhost") as c:
+        h=signin(c,"owner")
+        cases=[
+            (c.get(P+"/health",headers={"Host":marker+".invalid"}),400,"invalid_request"),
+            (c.post(P+"/scenarios",json={"org_id":org,"name":marker}),403,"csrf_failed"),
+            (c.get(P+"/missing-"+marker),404,"not_found"),
+            (c.put(P+"/health",json={"marker":marker}),405,"method_not_allowed"),
+            (c.post(P+"/versions/"+version+"/approve",headers=h,json={"expected_digest":"0"*64}),409,"digest_conflict"),
+            (c.post(P+"/scenarios",headers={**h,"content-length":"1048577"},content=marker),413,"body_too_large"),
+            (c.post(P+"/scenarios",headers=h,json={"org_id":marker,"name":marker}),422,"invalid_request"),
+        ]
+        for _ in range(60):
+            try:auth.rate_mutation(db,{"user_id":ids["owner"]},str(uuid4()))
+            except Exception as exc:
+                assert getattr(exc,"status_code",None)==429
+                break
+        cases.append((c.post(P+"/scenarios",headers=h,json={"org_id":org,"name":marker}),429,"rate_limited"))
+        with TestClient(create_app(db),base_url="https://localhost") as anon:
+            cases.append((anon.get(P+"/me"),401,"unauthenticated"))
+        for r,status,code in cases:
+            envelope(r,status,code)
+            assert marker not in r.text and "Traceback" not in r.text
+        assert marker not in caplog.text
