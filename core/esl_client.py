@@ -15,7 +15,7 @@ to event handlers and API callers via asyncio.Queue.
 Constraints:
   - MAX_CONCURRENT_CALLS = 1 (1 CPU / 1 GB RAM)
   - Telphin SIP trunk on port 5080
-  - CallerID: 74212929876
+  - CallerID: configured via CALLER_ID
 """
 
 import asyncio
@@ -39,7 +39,7 @@ ESL_PORT = int(os.getenv("ESL_PORT", "8021"))
 ESL_PASSWORD = os.getenv("ESL_PASSWORD", "")
 
 SIP_PROFILE = os.getenv("SIP_PROFILE", "telphin_out")
-CALLER_ID = os.getenv("CALLER_ID", "74212929876")
+CALLER_ID = os.getenv("CALLER_ID", "")
 CALLER_ID_NAME = os.getenv("CALLER_ID_NAME", "ProKlimat")
 
 MAX_CONCURRENT_CALLS = int(os.getenv("MAX_CONCURRENT_CALLS", "1"))
