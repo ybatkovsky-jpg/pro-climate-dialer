@@ -19,8 +19,18 @@ class LoginRequest(StrictModel):
 
 
 def authenticated(store, request, *, mutation=False):
-    with store.connection() as conn:
-        user = auth.principal(conn, request, mutation=mutation)
+    try:
+        with store.connection() as conn:
+            user = auth.principal(conn, request, mutation=mutation)
+    except HTTPException as exc:
+        if mutation and exc.status_code == 403 and exc.detail == "csrf_failed":
+            # Record denial independently of the rejected business transaction.
+            # Never persist header/cookie values, body, origin or tokens.
+            with store.connection(write=True) as conn:
+                user = auth.principal(conn, request)
+                auth.audit(conn, request.state.request_id, "csrf", "denied",
+                           actor_id=user["user_id"])
+        raise
     if mutation:
         auth.rate_mutation(store, user, request.state.request_id)
     return user
