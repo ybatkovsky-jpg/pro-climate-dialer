@@ -8,11 +8,16 @@ import middleware.api as api
 import middleware.auth as auth
 import middleware.queue as queue_module
 import core.call_handler as call_module
+import core.esl_client as esl_module
 from core.esl_client import esl_client
 from core.call_handler import CallState
 from core.realtime_client import YandexRealtimeClient
 from middleware.models import Deal, DealStatus
 from middleware.queue import CallQueue, QueueItem, QueueItemStatus
+
+
+# Explicit synthetic caller for the mocked SIP transport only.
+TEST_CALLER_ID = "79000000002"
 
 
 @pytest.fixture
@@ -48,6 +53,9 @@ def harness(monkeypatch, isolated_repos, crm_transport):
     monkeypatch.setattr(api, "call_queue", queue)
     monkeypatch.setattr(api, "bitrix_client", crm_transport.client)
     monkeypatch.setattr(auth, "API_KEY", "offline-test-key")
+    # start_call imports CALLER_ID locally from core.esl_client on each request.
+    monkeypatch.setattr(esl_module, "CALLER_ID", TEST_CALLER_ID)
+    monkeypatch.setenv("CALLER_ID", TEST_CALLER_ID)
     monkeypatch.setattr(call_module, "_active_handler", None)
     async def acknowledged(**kwargs):
         return kwargs["session_uuid"]
@@ -77,8 +85,7 @@ async def start_simulated_call(api_client, harness, repos, monkeypatch, *, phone
     assert response.json()["call_id"] == handler.call_id
     assert handler.metrics.phone == phone
     assert handler.metrics.deal_id == deal_id
-    from core.esl_client import CALLER_ID
-    originate.assert_awaited_once_with(destination=phone, caller_id=CALLER_ID,
+    originate.assert_awaited_once_with(destination=phone, caller_id=TEST_CALLER_ID,
                                       variables={"AI_Call": "1", "AI_Scenario": "cold_call"},
                                       session_uuid=handler.call_id)
     handler.metrics.started_at = time.time()
@@ -341,6 +348,7 @@ async def test_real_esl_originate_contract_at_api(
     assert record.outcome == outcome
     assert record.answered_at == 0
     assert "origination_uuid=" + record.call_id in send.call_args.args[0]
+    assert "origination_caller_id_number=" + TEST_CALLER_ID + "," in send.call_args.args[0]
     assert call_module.get_active_handler() is None
 
 
