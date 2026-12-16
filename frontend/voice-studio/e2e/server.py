@@ -57,6 +57,14 @@ with tempfile.TemporaryDirectory(prefix="studio-f03-") as directory:
             user = str(uuid4())
             db.execute("INSERT INTO users VALUES(?,?,?,1)",(user,login,encoded))
             db.execute("INSERT INTO memberships VALUES(?,?,?,1)",(proposal_org,user,role))
+        # F15 fake CRM and financial fixtures have no shared queues with F03-F14.
+        finance_org = str(uuid4())
+        db.execute("INSERT INTO organizations VALUES(?,?)",(finance_org,"Учебная компания F15"))
+        for login, role in (("studio-finance-owner","owner"),("studio-finance-manager","manager"),
+                            ("studio-finance-dictor","dictor"),("studio-finance-admin","admin")):
+            user = str(uuid4())
+            db.execute("INSERT INTO users VALUES(?,?,?,1)",(user,login,encoded))
+            db.execute("INSERT INTO memberships VALUES(?,?,?,1)",(finance_org,user,role))
         for login, role in (("studio-admin","admin"),("studio-manager","manager"),("studio-dictor","dictor"),
                             ("studio-expiry","owner"),("studio-network","owner"),
                             ("studio-visual","owner"),("studio-errors","owner"),
