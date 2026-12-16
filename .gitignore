@@ -52,3 +52,23 @@ private/
 *.sqlite-shm
 .env.*
 !.env.example
+
+# F16: prevent accidental staging of private Studio and audit artifacts.
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.backup
+*.db.audio/
+*.original
+*.pcm
+*.pcm.tmp
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+f16-audit/
