@@ -29,6 +29,7 @@ test('keyboard login, session rotation and logout against real API',async({page,
 });
 test('roles and organization selector',async({page})=>{
   await login(page,'studio-dictor');
+  await expect(page.getByRole('button',{name:'Интеграции с системой учёта',exact:true})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'Студия записи',exact:true})).toBeVisible();
   await expect(page.getByRole('button',{name:'Финансы',exact:true})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'Кампании',exact:true})).toHaveCount(0);
@@ -38,12 +39,28 @@ test('roles and organization selector',async({page})=>{
   await page.getByRole('button',{name:'Выйти',exact:true}).click();
   await login(page,'studio-manager');
   await expect(page.getByRole('button',{name:'Кампании',exact:true})).toBeVisible();
-  await expect(page.getByRole('button',{name:'Финансы',exact:true})).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'Финансы',exact:true})).toBeVisible();
+  await expect(page.getByRole('button',{name:'Интеграции с системой учёта',exact:true})).toBeVisible();
+  const org=await page.getByLabel('Организация',{exact:true}).inputValue();
+  await page.getByRole('button',{name:'Интеграции с системой учёта',exact:true}).click();
+  await expect(page.getByText('Только чтение. Управление и подтверждение доступны владельцу и администратору.',{exact:true})).toBeVisible();
+  for(const name of ['Создать привязку','Выполнить чтение','Выполнить fake-операцию','Импортировать результат'])
+    await expect(page.getByRole('button',{name,exact:true})).toHaveCount(0);
+  await expect(page.getByRole('button',{name:/^Подтвердить результат/})).toHaveCount(0);
+  const csrf=await page.evaluate(()=>document.cookie.split(';').map(x=>x.trim()).find(x=>x.startsWith('__Host-studio-csrf='))!.split('=')[1]);
+  const binding={id:await page.evaluate(()=>crypto.randomUUID()),portal:'synthetic-auth',external_org:'fixture'};
+  const denied=await page.request.post('/studio/api/v1/crm/bindings',{headers:{'X-CSRF-Token':csrf},data:{org_id:org,binding}});
+  expect(denied.status(),await denied.text()).toBe(403);
+  await page.getByRole('button',{name:'Финансы',exact:true}).click();
+  await expect(page.getByRole('region',{name:'Итоговый финансовый отчёт',exact:true})).toBeVisible();
   await page.getByRole('button',{name:'Выйти',exact:true}).click();
   await login(page,'studio-admin');
+  await expect(page.getByRole('button',{name:'Интеграции с системой учёта',exact:true})).toBeVisible();
   await expect(page.getByRole('button',{name:'Финансы',exact:true})).toBeVisible();
   await page.getByRole('button',{name:'Выйти',exact:true}).click();
   await login(page,'studio-owner');
+  await expect(page.getByRole('button',{name:'Финансы',exact:true})).toBeVisible();
+  await expect(page.getByRole('button',{name:'Интеграции с системой учёта',exact:true})).toBeVisible();
   await page.getByLabel('Организация',{exact:true}).selectOption({label:'Вторая учебная компания'});
   await expect(page.getByRole('heading',{name:'Рабочий стол',exact:true})).toBeVisible();
   await expect(page.locator('.topbar')).toContainText('Вторая учебная компания');
