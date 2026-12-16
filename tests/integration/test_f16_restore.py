@@ -215,3 +215,178 @@ def test_experience_replay_conflict_and_atomic_gap_repair(env,published,monkeypa
         assert replay.status_code==201,replay.text
         assert replay.json()["created"]==0
         assert replay.json()["items"]==repaired.json()["items"]
+
+
+def race_transactions(db, actions):
+    """Independent DB instances contend for the real SQLite writer lock."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from fastapi import HTTPException
+    gate=Barrier(len(actions))
+    def worker(action):
+        independent=StudioDB(db.path,protected=db.protected)
+        gate.wait(timeout=15)
+        try:
+            with independent.connection(write=True) as conn:
+                return 200,action(conn)
+        except HTTPException as exc:
+            return exc.status_code,exc.detail
+    with ThreadPoolExecutor(max_workers=len(actions)) as pool:
+        return list(pool.map(worker,actions))
+
+
+def test_publish_transaction_rollback_race_and_replay(env,ready,monkeypatch):
+    from uuid import uuid4
+    from voice_studio import publication,auth
+    from voice_studio.pcm_assets import PCMStore
+    db,_,m,_=ready
+    _,org,ids,_,version=env
+    original_audit=auth.audit
+    def fail_audit(conn,rid,action,*args,**kwargs):
+        original_audit(conn,rid,action,*args,**kwargs)
+        if action=="publish_offline":
+            raise sqlite3.OperationalError("synthetic post-insert failure")
+    def publish(conn,actor,digest=m["digest"]):
+        return publication.publish(conn,actor,version,m["graph_digest"],digest,PCMStore(db),str(uuid4()))
+    with monkeypatch.context() as mp:
+        mp.setattr(auth,"audit",fail_audit)
+        with pytest.raises(sqlite3.OperationalError):
+            with db.connection(write=True) as conn:
+                publish(conn,ids["owner"])
+    with db.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM offline_publications").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM audit_log WHERE action='publish_offline'").fetchone()[0]==0
+    results=race_transactions(db,[
+        lambda conn:publish(conn,ids["owner"]),
+        lambda conn:publish(conn,ids["admin"]),
+        lambda conn:publish(conn,ids["admin"],"0"*64)])
+    # Exact same digest replays successfully; conflicting digest is rejected.
+    assert sorted(code for code,_ in results)==[200,200,409]
+    winners=[value for code,value in results if code==200]
+    assert winners[0]==winners[1] and winners[0]["manifest"]==m
+    assert [value for code,value in results if code==409]==["digest_conflict"]
+    with db.connection(write=True) as conn:
+        assert publish(conn,ids["owner"])==winners[0]
+        assert conn.execute("SELECT count(*) FROM offline_publications").fetchone()[0]==1
+        assert conn.execute("SELECT count(*) FROM audit_log WHERE action='publish_offline'").fetchone()[0]==1
+        assert conn.execute("PRAGMA foreign_key_check").fetchall()==[]
+
+
+def test_concurrent_proposal_and_campaign_contracts(env,published):
+    from uuid import uuid4
+    from voice_studio import proposals as p,campaigns as ca
+    from voice_studio.pcm_assets import PCMStore
+    from tests.integration import test_f11_campaigns as f11,test_f14_proposals as f14
+    from tests.integration.test_f13_experience import collect,event
+    db,org,ids,_,version=env
+    _,g,m=published
+    # Proposal/campaign are independent entities; use real publication pins.
+    with TestClient(create_app(db),base_url="https://localhost") as c:
+        h=signin(c,"owner")
+        ev=collect((c,h),org,[event(kind="unknown_question",version_id=version,
+            graph_digest=m["graph_digest"],manifest_digest=m["digest"])])["items"][0]
+        base=f14.body(g,version,[ev["id"]],base_manifest_digest=m["digest"])
+        proposal=f14.create(c,h,org,base)
+        campaign=f11.create((c,h),env,published)
+        f11.import_rows((c,h),campaign,[f11.basis()])
+    def patch_proposal(conn,role,title):
+        return p.edit(conn,ids[role],proposal["id"],proposal["revision"],proposal["digest"],
+                      p.Proposal.model_validate(base|{"title":title}),str(uuid4()))
+    results=race_transactions(db,[lambda c:patch_proposal(c,"owner","Race A"),
+                                 lambda c:patch_proposal(c,"admin","Race B")])
+    assert sorted(code for code,_ in results)==[200,409]
+    assert [v for code,v in results if code==409]==["revision_conflict"]
+    edited=next(v for code,v in results if code==200)
+    assert edited["revision"]==proposal["revision"]+1
+    def submit(conn,role):
+        return p.submit(conn,ids[role],edited["id"],edited["revision"],edited["digest"],str(uuid4()))
+    results=race_transactions(db,[lambda c:submit(c,"owner"),lambda c:submit(c,"admin")])
+    assert results[0]==results[1] and results[0][0]==200
+    submitted=results[0][1]
+    assert submitted["status"]=="submitted"
+    def decide(conn,role,approve):
+        return p.decide(conn,ids[role],submitted["id"],submitted["digest"],str(uuid4()),
+                        approve=approve,reason=None if approve else "Synthetic opposing decision")
+    # Competing decisions (approve/reject) have exactly one winner.
+    results=race_transactions(db,[lambda c:decide(c,"owner",True),lambda c:decide(c,"admin",False)])
+    assert sorted(code for code,_ in results)==[200,409]
+    terminal=next(v for code,v in results if code==200)
+    assert terminal["status"] in ("approved","rejected")
+    assert [v for code,v in results if code==409]==["invalid_state"]
+    with db.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM scenario_versions").fetchone()[0]==1+int(terminal["status"]=="approved")
+        assert conn.execute("SELECT count(*) FROM audit_log WHERE entity_id=? AND action IN ('proposal_approve','proposal_reject')",
+                            (proposal["id"],)).fetchone()[0]==1
+        assert conn.execute("SELECT count(*) FROM audit_log WHERE entity_id=? AND action='proposal_submit'",
+                            (proposal["id"],)).fetchone()[0]==1
+        assert conn.execute("SELECT count(*) FROM offline_publications").fetchone()[0]==1
+    def patch_campaign(conn,role,name):
+        return ca.patch(conn,ids[role],campaign["id"],campaign["revision"],campaign["draft_digest"],
+                        ca.Draft.model_validate(f11.draft(name=name)),str(uuid4()))
+    results=race_transactions(db,[lambda c:patch_campaign(c,"owner","Race A"),
+                                 lambda c:patch_campaign(c,"admin","Race B")])
+    assert sorted(code for code,_ in results)==[200,409]
+    assert [v for code,v in results if code==409]==["revision_conflict"]
+    updated=next(v for code,v in results if code==200)
+    request=ca.RunRequest.model_validate(f11.request(updated,"assign"))
+    def assign(conn,role):
+        return ca.execute(conn,ids[role],updated["id"],request,PCMStore(db),str(uuid4()))
+    results=race_transactions(db,[lambda c:assign(c,"owner"),lambda c:assign(c,"admin")])
+    assert results[0]==results[1] and results[0][0]==200
+    with db.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM offline_campaign_runs WHERE campaign_id=?",
+                            (campaign["id"],)).fetchone()[0]==1
+        assert conn.execute("SELECT count(*) FROM offline_campaign_assignments WHERE campaign_id=?",
+                            (campaign["id"],)).fetchone()[0]==1
+        assert conn.execute("PRAGMA foreign_key_check").fetchall()==[]
+    # Experiment enrollment has no revision/PATCH API: its CAS equivalent
+    # is the immutable identity/stratum key. Covered in a separate slice.
+
+
+def test_crm_unknown_restart_replay_and_confirmation_once(env,published,monkeypatch):
+    from voice_studio import crm
+    from tests.integration import test_f15_crm as f15
+    db,org,_,_,_=env
+    calls=[]
+    def uncertain(self,conn,org,op):
+        calls.append(op.operation_id)
+        return "applied",{"operation_id":"wrong"}
+    with TestClient(create_app(db),base_url="https://localhost") as c:
+        h=signin(c,"owner")
+        b=f15.binding(c,h,org)
+        campaign=f15.campaign_fixture(c,h,env,published)
+        outcome=f15.outcome(b,campaign,source="fake")
+        fields={k:outcome[k] for k in ("identity","deal_id","stage","amount_micro_rub")}
+        operation=f15.op(b,"stage_result",fields,operation_id=outcome["operation_id"])
+        with monkeypatch.context() as mp:
+            mp.setattr(crm.FakeCrmAdapter,"execute",uncertain)
+            pending=f15.post(c,h,org,operation)
+            assert pending["status"]=="unknown"
+    # New app instance, same durable DB. No second adapter mutation.
+    with TestClient(create_app(db),base_url="https://localhost") as c:
+        h=signin(c,"owner")
+        with monkeypatch.context() as mp:
+            mp.setattr(crm.FakeCrmAdapter,"execute",uncertain)
+            assert f15.post(c,h,org,operation)==pending
+            f15.post(c,h,org,operation|{"fields":fields|{"amount_micro_rub":1}},409)
+            assert f15.recover(c,h,org,operation,"retry")["status"]=="unknown"
+            f15.import_result(c,h,org,outcome,409)
+            assert calls==[operation["operation_id"]]
+            mp.setattr(crm.FakeCrmAdapter,"readback",lambda self,conn,org,op:
+                       {"operation_id":op.operation_id,"simulated":True,"fields":op.fields})
+            applied=f15.recover(c,h,org,operation)
+            assert applied["status"]=="applied"
+            assert f15.post(c,h,org,operation)==applied
+            assert calls==[operation["operation_id"]]
+        imported=f15.import_result(c,h,org,outcome)
+        assert f15.import_result(c,h,org,outcome)==imported
+        confirmed=f15.confirm_result(c,h,org,imported)
+        assert confirmed["status"]=="confirmed"
+        assert f15.confirm_result(c,h,org,imported)==confirmed
+        assert f15.import_result(c,h,org,outcome)==confirmed
+        total=f15.report(c,org)["total"]
+        assert total["revenue_micro_rub"]==500000 and total["cost_micro_rub"]==200000
+    with db.connection() as conn:
+        for table in ("offline_crm_operations","offline_crm_outcomes","offline_crm_confirmations","offline_financial_attribution"):
+            assert conn.execute("SELECT count(*) FROM "+table).fetchone()[0]==1
+        assert conn.execute("PRAGMA foreign_key_check").fetchall()==[]
