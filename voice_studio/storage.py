@@ -479,7 +479,67 @@ PROPOSAL_SCHEMA = (
          AND NOT EXISTS(SELECT 1 FROM offline_publications p WHERE p.org_id=n.org_id AND p.version_id=n.id))
        BEGIN SELECT RAISE(ABORT,'invalid proposal result'); END""",
 )
-MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA, GENERATION_SCHEMA, KNOWLEDGE_SCHEMA, RECORDING_SCHEMA, PCM_SCHEMA, PUBLICATION_SCHEMA, CAMPAIGN_SCHEMA, EXPERIMENT_SCHEMA, EXPERIENCE_SCHEMA, PROPOSAL_SCHEMA)
+CRM_SCHEMA = (
+    """CREATE TABLE offline_crm_bindings (
+       org_id TEXT NOT NULL REFERENCES organizations(id), id TEXT NOT NULL,
+       portal TEXT NOT NULL, external_org TEXT NOT NULL, created_by TEXT NOT NULL REFERENCES users(id),
+       created_at INTEGER NOT NULL, PRIMARY KEY(org_id,id), UNIQUE(org_id,portal,external_org))""",
+    """CREATE TABLE offline_crm_operations (
+       org_id TEXT NOT NULL, operation_id TEXT NOT NULL, binding_id TEXT NOT NULL,
+       kind TEXT NOT NULL CHECK(kind IN ('read_contact','read_deal','stage_result','deliver_recording','reconcile')),
+       input_json TEXT NOT NULL, input_digest TEXT NOT NULL CHECK(length(input_digest)=64),
+       actor_id TEXT NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL,
+       PRIMARY KEY(org_id,operation_id), FOREIGN KEY(org_id,binding_id) REFERENCES offline_crm_bindings(org_id,id))""",
+    """CREATE TABLE offline_crm_attempts (
+       org_id TEXT NOT NULL, operation_id TEXT NOT NULL, seq INTEGER NOT NULL CHECK(seq>=1),
+       status TEXT NOT NULL CHECK(status IN ('pending','applied','unknown','failed')),
+       readback_json TEXT, actor_id TEXT NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL,
+       PRIMARY KEY(org_id,operation_id,seq),
+       FOREIGN KEY(org_id,operation_id) REFERENCES offline_crm_operations(org_id,operation_id))""",
+    """CREATE TABLE offline_crm_outcomes (
+       org_id TEXT NOT NULL, operation_id TEXT NOT NULL, binding_id TEXT NOT NULL,
+       deal_id TEXT NOT NULL, stage TEXT NOT NULL, amount_micro_rub INTEGER CHECK(amount_micro_rub>=0),
+       identity TEXT NOT NULL, session_id TEXT, campaign_id TEXT, experiment_id TEXT,
+       source TEXT NOT NULL CHECK(source IN ('fake','manual_import')),
+       status TEXT NOT NULL CHECK(status IN ('pending','confirmed')),
+       payload_json TEXT NOT NULL, digest TEXT NOT NULL CHECK(length(digest)=64),
+       occurred_at INTEGER NOT NULL, actor_id TEXT NOT NULL REFERENCES users(id),
+       created_at INTEGER NOT NULL, PRIMARY KEY(org_id,operation_id),
+       FOREIGN KEY(org_id,operation_id) REFERENCES offline_crm_operations(org_id,operation_id),
+       FOREIGN KEY(org_id,binding_id) REFERENCES offline_crm_bindings(org_id,id),
+       FOREIGN KEY(org_id,campaign_id,identity) REFERENCES offline_campaign_assignments(org_id,campaign_id,identity),
+       FOREIGN KEY(org_id,experiment_id,identity) REFERENCES offline_experiment_assignments(org_id,experiment_id,identity))""",
+    """CREATE TABLE offline_crm_confirmations (
+       org_id TEXT NOT NULL, operation_id TEXT NOT NULL, digest TEXT NOT NULL CHECK(length(digest)=64),
+       actor_id TEXT NOT NULL REFERENCES users(id), confirmed_at INTEGER NOT NULL,
+       PRIMARY KEY(org_id,operation_id),
+       FOREIGN KEY(org_id,operation_id) REFERENCES offline_crm_outcomes(org_id,operation_id))""",
+    """CREATE TABLE offline_financial_attribution (
+       org_id TEXT NOT NULL, operation_id TEXT NOT NULL, binding_id TEXT NOT NULL, deal_id TEXT NOT NULL,
+       campaign_id TEXT, experiment_id TEXT, identity TEXT NOT NULL,
+       planned_seconds INTEGER CHECK(planned_seconds>=0), cost_micro_rub INTEGER CHECK(cost_micro_rub>=0),
+       revenue_micro_rub INTEGER CHECK(revenue_micro_rub>=0),
+       margin_micro_rub INTEGER, created_at INTEGER NOT NULL,
+       PRIMARY KEY(org_id,operation_id), UNIQUE(org_id,binding_id,deal_id),
+       FOREIGN KEY(org_id,operation_id) REFERENCES offline_crm_confirmations(org_id,operation_id),
+       FOREIGN KEY(org_id,campaign_id,identity) REFERENCES offline_campaign_assignments(org_id,campaign_id,identity),
+       FOREIGN KEY(org_id,experiment_id,identity) REFERENCES offline_experiment_assignments(org_id,experiment_id,identity),
+       CHECK((cost_micro_rub IS NULL OR revenue_micro_rub IS NULL) AND margin_micro_rub IS NULL
+          OR cost_micro_rub IS NOT NULL AND revenue_micro_rub IS NOT NULL
+             AND margin_micro_rub=revenue_micro_rub-cost_micro_rub))""",
+    "CREATE INDEX offline_crm_operations_scope ON offline_crm_operations(org_id,created_at,operation_id)",
+    "CREATE INDEX offline_crm_outcomes_scope ON offline_crm_outcomes(org_id,binding_id,deal_id,occurred_at)",
+    "CREATE INDEX offline_finance_campaign ON offline_financial_attribution(org_id,campaign_id,identity)",
+    "CREATE INDEX offline_finance_experiment ON offline_financial_attribution(org_id,experiment_id,identity)",
+    *tuple(
+        f"CREATE TRIGGER {table}_{action.lower()} BEFORE {action} ON {table} "
+        "BEGIN SELECT RAISE(ABORT,'immutable offline CRM record'); END"
+        for table in ("offline_crm_bindings","offline_crm_operations","offline_crm_attempts",
+                      "offline_crm_outcomes","offline_crm_confirmations","offline_financial_attribution")
+        for action in ("UPDATE","DELETE")
+    ),
+)
+MIGRATIONS = (BASE_SCHEMA, AUTH_SCHEMA, GRAPH_SCHEMA, GENERATION_SCHEMA, KNOWLEDGE_SCHEMA, RECORDING_SCHEMA, PCM_SCHEMA, PUBLICATION_SCHEMA, CAMPAIGN_SCHEMA, EXPERIMENT_SCHEMA, EXPERIENCE_SCHEMA, PROPOSAL_SCHEMA, CRM_SCHEMA)
 LEDGER = """CREATE TABLE studio_migrations (version INTEGER PRIMARY KEY,
     checksum TEXT NOT NULL, applied_at TEXT NOT NULL)"""
 SIDECARS = ("", "-wal", "-shm", "-journal")
