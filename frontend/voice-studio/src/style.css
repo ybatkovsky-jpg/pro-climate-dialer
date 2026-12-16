@@ -25,8 +25,8 @@ h3,h4{margin:0}.graph-editor{min-width:0}.graph-fields{border:0;padding:0;margin
 button{max-width:100%;overflow-wrap:anywhere}
 fieldset{min-width:0;max-width:100%}
 .table-scroll{min-width:0;max-width:100%;overflow-x:auto}
-.table-scroll table{border-collapse:collapse;width:100%;font-size:.88rem}
-.table-scroll th,.table-scroll td{padding:9px 10px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
+.table-scroll table{border-collapse:collapse;width:100%;min-width:720px;font-size:.88rem;overflow-wrap:normal;word-break:normal}
+.table-scroll th,.table-scroll td{min-width:92px;overflow-wrap:normal;word-break:normal;padding:9px 10px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
 .table-scroll th{color:var(--ink);background:#f3f6fa}
 .table-scroll:focus-visible{outline-offset:2px}
 @media(max-width:480px){

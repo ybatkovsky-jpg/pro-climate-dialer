@@ -73,7 +73,20 @@ for(const device of [{name:'desktop',width:1440,height:900},{name:'mobile',width
     await expect(menu.getByRole('button',{name:label,exact:true})).toHaveAttribute('aria-current','page');
     await expect(main.getByRole('alert')).toHaveCount(0);
     if(slug==='experience'){
-     await expect(main.getByRole('table',{name:'Показатели базы опыта',exact:true})).toBeVisible();
+     const table=main.getByRole('table',{name:'Показатели базы опыта',exact:true});
+     await expect(table).toBeVisible();
+     expect((await table.boundingBox())!.width,'readable table width').toBeGreaterThanOrEqual(720);
+     const region=main.getByRole('region',{name:'Показатели базы опыта — прокрутка',exact:true});
+     await expect(region).toHaveAttribute('tabindex','0');
+     if(device.name==='mobile'){
+      const sizes=await region.evaluate(el=>({visible:el.clientWidth,content:el.scrollWidth}));
+      expect(sizes.content).toBeGreaterThan(sizes.visible);
+      await region.focus();await expect(region).toBeFocused();
+      await page.keyboard.press('ArrowRight');
+      await expect.poll(()=>region.evaluate(el=>el.scrollLeft)).toBeGreaterThan(0);
+      await region.evaluate(el=>{el.scrollLeft=0});
+      await main.focus();
+     }
     }
     await capture(page,info,device.name+'-'+slug);
    }
