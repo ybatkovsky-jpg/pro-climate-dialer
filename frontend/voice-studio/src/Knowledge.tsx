@@ -1,7 +1,7 @@
 import {useEffect,useRef,useState,type FormEvent} from 'react';
 import {api,ApiError,type Organization,type Me} from './api';
 import {Problem} from './Problem';
-import {type Corpus,type Kind,type Category,type Evidence,type KnowledgeCard,type KnowledgeItem,type KnowledgeVersion,corpora,kinds,categories,evidences,reviews,fields,newCard} from './knowledge';
+import {type Corpus,type Kind,type Category,type Evidence,type KnowledgeCard,type KnowledgeItem,type KnowledgeVersion,corpora,kinds,categories,evidences,reviews,fields,newCard} from './knowledgeTypes';
 
 function Select({label,value,options,onChange,disabled=false,all=false}:{label:string;value:string;options:Record<string,string>;onChange:(v:string)=>void;disabled?:boolean;all?:boolean}){
  return <label className="field">{label}<select aria-label={label} value={value} disabled={disabled} onChange={e=>onChange(e.target.value)}>{all&&<option value="">Все</option>}{Object.entries(options).map(([v,name])=><option key={v} value={v}>{name}</option>)}</select></label>

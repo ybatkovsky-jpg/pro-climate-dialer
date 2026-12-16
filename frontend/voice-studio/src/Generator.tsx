@@ -1,7 +1,7 @@
 import {useEffect,useRef,useState,type FormEvent} from 'react';
 import {api,ApiError,type Organization} from './api';
 import {Problem} from './Problem';
-import {type KnowledgeVersion,kinds as knowledgeKinds} from './knowledge';
+import {type KnowledgeVersion,kinds as knowledgeKinds} from './knowledgeTypes';
 import {type Draft,type Graph,type Profile,kinds,outcomes,edges,textFor} from './graph';
 
 type Brief={goal:string;product:string;facts:string;tone:'business'|'friendly'|'expert';constraints:string};

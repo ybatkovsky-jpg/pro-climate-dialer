@@ -24,6 +24,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Reject case-insensitive tracked path and module collisions
+        working-directory: .
+        run: |
+          python -m unittest tests.unit.test_case_collisions
+          python scripts/check_case_collisions.py
       - name: Install Studio browser test dependencies
         run: |
           python -m pip install -r ../../requirements-test.txt
