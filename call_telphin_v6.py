@@ -7,6 +7,7 @@ raise RuntimeError("Legacy telephony route disabled; use middleware ESL or autho
 Instead of Local → Dial → U(macro), we originate the PJSIP channel
 directly in Stasis. This gives ARI full control of the audio path.
 """
+import os
 import sys, requests
 
 ARI_HOST = "127.0.0.1"
@@ -15,7 +16,7 @@ ARI_USER = "ai-user"
 ARI_PASS = ""
 APP_NAME = "ai-sales-agent"
 
-TELPHIN_CALLER_ID = "74212929876"
+TELPHIN_CALLER_ID = os.getenv("TELPHIN_CALLER_ID", "")
 TELPHIN_ENDPOINT = "endpoint-telphin"
 
 def normalize_phone(phone):
@@ -93,8 +94,8 @@ def originate_local(phone: str, scenario="warm-call"):
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         print(f"Usage: {sys.argv[0]} <phone_number> [scenario]")
-        print(f"Example: {sys.argv[0]} 89141539616")
-        print(f"         {sys.argv[0]} 89141539616 b2c")
+        print(f"Example: {sys.argv[0]} <authorized-test-number>")
+        print(f"         {sys.argv[0]} <authorized-test-number> b2c")
         sys.exit(1)
     
     phone = sys.argv[1]

@@ -83,7 +83,7 @@ REALTIME_VAD_SILENCE_MS = 700  # v8.2: Reduced from 1200ms to 700ms for faster r
 
 # SIP settings
 SIP_PROFILE = "telphin"
-CALLER_ID = "74212929876"
+CALLER_ID = os.getenv("CALLER_ID", "")
 # No default destination: staging calls require an explicit internal test number.
 
 # Directories
@@ -1127,6 +1127,7 @@ def main():
         parser.error("--call requires --confirm-internal-test")
     try:
         from core.secret_config import require_secret
+        require_secret("CALLER_ID", CALLER_ID)
         require_secret("ESL_PASSWORD", ESL_PASSWORD)
         require_secret("YANDEX_API_KEY (or YC_REALTIME_API_KEY)", YANDEX_API_KEY)
         require_secret("YC_API_KEY (SpeechKit TTS)", SPEECHKIT_TTS_API_KEY)

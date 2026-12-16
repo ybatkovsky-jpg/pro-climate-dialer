@@ -3,6 +3,7 @@
 raise RuntimeError("Legacy telephony route disabled; use middleware ESL or authorized v8 staging")
 
 """Originate outbound call via Telphin through ARI Stasis app"""
+import os
 import sys, requests
 
 ARI_HOST = "127.0.0.1"
@@ -24,7 +25,7 @@ def normalize_phone(phone):
         return "+7" + phone
     return phone
 
-def originate(phone: str, caller_id="74212929876"):
+def originate(phone: str, caller_id=os.getenv("CALLER_ID", "")):
     """Originate call via Telphin trunk with ARI Stasis"""
     # Normalize the number for the dialplan
     raw_phone = phone.strip()
@@ -52,7 +53,7 @@ def originate(phone: str, caller_id="74212929876"):
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         print(f"Usage: {sys.argv[0]} <phone_number>")
-        print(f"Example: {sys.argv[0]} 89141539616")
+        print(f"Example: {sys.argv[0]} <authorized-test-number>")
         sys.exit(1)
     originate(sys.argv[1])
 

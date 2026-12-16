@@ -72,3 +72,6 @@ private/
 id_rsa
 id_ed25519
 f16-audit/
+
+# F16: suffixed editor backups
+*.bak.*

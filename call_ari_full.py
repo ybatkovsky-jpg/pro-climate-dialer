@@ -4,6 +4,7 @@ raise RuntimeError("Legacy Asterisk/ARI/AMI route disabled; use middleware ESL")
 
 """Originate outbound call via ARI (full ARI control)
 Both channels enter Stasis - ARI can play audio on any channel."""
+import os
 import sys, requests, time, json
 
 ARI_HOST = "127.0.0.1"
@@ -24,7 +25,7 @@ def normalize_phone(phone):
         return "+7" + phone
     return phone
 
-def originate_ari(phone, caller_id="74212929876", scenario="warm-call"):
+def originate_ari(phone, caller_id=os.getenv("CALLER_ID", ""), scenario="warm-call"):
     """Originate call fully via ARI - both channels in Stasis"""
     normalized = normalize_phone(phone)
     

@@ -16,7 +16,7 @@ freeswitch:
   esl_port: 8021
   # ESL_PASSWORD is supplied only through the environment.
   sip_gateway: "telphin"
-  caller_id: "74212929876"
+  caller_id: ""
 
 yandex:
   api_key: "${YANDEX_API_KEY}"

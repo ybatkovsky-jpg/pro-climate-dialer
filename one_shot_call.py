@@ -15,8 +15,8 @@ ESL_HOST = "127.0.0.1"
 ESL_PORT = 8021
 ESL_PASSWORD = ""
 SIP_PROFILE = "telphin"
-CALLER_ID = "74212929876"
-TARGET_PHONE = "89145481115"
+CALLER_ID = os.getenv("CALLER_ID", "")
+TARGET_PHONE = os.getenv("TARGET_PHONE", "")
 
 SOUNDS_DIR = Path("/opt/freeswitch/sounds/custom")
 SOUNDS_DIR.mkdir(parents=True, exist_ok=True)

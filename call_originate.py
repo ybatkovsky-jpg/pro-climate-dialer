@@ -3,6 +3,7 @@
 raise RuntimeError("Legacy Asterisk/ARI/AMI route disabled; use middleware ESL")
 
 """Originate outbound call via ARI REST API"""
+import os
 import sys, json, requests
 
 ARI_HOST = "127.0.0.1"
@@ -11,7 +12,7 @@ ARI_USER = "ai-user"
 ARI_PASS = ""
 APP_NAME = "ai-sales-agent"
 
-def originate(phone: str, caller_id="74212929876"):
+def originate(phone: str, caller_id=os.getenv("CALLER_ID", "")):
     """Originate a call to phone number via Telphin"""
     url = f"http://{ARI_HOST}:{ARI_PORT}/ari/channels"
     params = {
@@ -33,6 +34,6 @@ def originate(phone: str, caller_id="74212929876"):
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         print(f"Usage: {sys.argv[0]} <phone_number>")
-        print(f"Example: {sys.argv[0]} 89145481115")
+        print(f"Example: {sys.argv[0]} <authorized-test-number>")
         sys.exit(1)
     originate(sys.argv[1])

@@ -184,7 +184,7 @@ class ARIClient:
     async def hangup_channel(self, channel_id):
         return await self.api_delete(f"/channels/{channel_id}")
 
-    async def originate(self, endpoint, caller_id="74212929876", timeout=30):
+    async def originate(self, endpoint, caller_id=os.getenv("CALLER_ID", ""), timeout=30):
         """Originate an outbound call via ARI"""
         return await self.api_post(
             "/channels",

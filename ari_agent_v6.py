@@ -49,7 +49,7 @@ LLM_API_URL = os.getenv("LLM_API_URL", "https://openrouter.ai/api/v1/chat/comple
 LLM_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
 LLM_MODEL = os.getenv("LLM_MODEL", "openai/gpt-4o-mini")
 
-TELPHIN_CALLER_ID = os.getenv("TELPHIN_CALLER_ID", "74212929876")
+TELPHIN_CALLER_ID = os.getenv("TELPHIN_CALLER_ID", "")
 TELPHIN_ENDPOINT = os.getenv("TELPHIN_ENDPOINT", "endpoint-telphin")
 
 SOUNDS_DIR = "/var/lib/asterisk/sounds/custom"

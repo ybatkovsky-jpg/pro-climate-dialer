@@ -3,6 +3,7 @@
 raise RuntimeError("Legacy Asterisk/ARI/AMI route disabled; use middleware ESL")
 
 """Originate outbound AI call via ARI — works with Telphin and Novofon"""
+import os
 import sys, requests, re
 
 ARI_HOST = "127.0.0.1"
@@ -34,12 +35,12 @@ def originate(phone: str, trunk: str = "telphin", caller_id: str = None):
     if trunk == "telphin":
         context = "outbound-ai-ari"
         if not caller_id:
-            caller_id = "74212929876"
+            caller_id = os.getenv("CALLER_ID", "")
         endpoint_name = "endpoint-telphin"
     elif trunk == "novofon":
         context = "novofon-outbound-ari"
         if not caller_id:
-            caller_id = "74212401488"
+            caller_id = os.getenv("CALLER_ID", "")
         endpoint_name = "endpoint-novofon"
     else:
         print(f"Unknown trunk: {trunk}")
@@ -69,8 +70,8 @@ def originate(phone: str, trunk: str = "telphin", caller_id: str = None):
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         print(f"Usage: {sys.argv[0]} <phone_number> [telphin|novofon]")
-        print(f"Example: {sys.argv[0]} 89141539616 telphin")
-        print(f"Example: {sys.argv[0]} 89141539616 novofon")
+        print(f"Example: {sys.argv[0]} <authorized-test-number> telphin")
+        print(f"Example: {sys.argv[0]} <authorized-test-number> novofon")
         sys.exit(1)
     
     phone = sys.argv[1]

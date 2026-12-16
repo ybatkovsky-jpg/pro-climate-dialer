@@ -3,6 +3,7 @@
 raise RuntimeError("Legacy Asterisk/ARI/AMI route disabled; use middleware ESL")
 
 """Originate outbound call via AMI - PJSIP enters Stasis AFTER answer."""
+import os
 import sys, socket, time
 
 AMI_HOST = "127.0.0.1"
@@ -41,7 +42,7 @@ def originate(phone, scenario="warm-call"):
         f"Channel: PJSIP/{normalized}@endpoint-telphin\r\n"
         f"Application: Stasis\r\n"
         f"Data: ai-sales-agent,{scenario},outbound-answer\r\n"
-        f"Callerid: 74212929876\r\n"
+        f"Callerid: {os.getenv('CALLER_ID', '')}\r\n"
         f"Timeout: 30000\r\n"
         f"Async: true\r\n"
         f"\r\n"
