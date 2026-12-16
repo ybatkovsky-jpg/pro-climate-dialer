@@ -368,7 +368,7 @@ def test_v8_v9_migration(tmp_path):
         assert [tuple(x) for x in backup.execute("SELECT version,checksum FROM studio_migrations ORDER BY version")]==baseline10
     with current.connection() as conn:
         baseline11=[tuple(x) for x in conn.execute("SELECT version,checksum FROM studio_migrations ORDER BY version")]
-    newest=StudioDB(path,protected=protected)
+    newest=StudioDB(path,protected=protected,migrations=MIGRATIONS[:12])
     newest.initialize()
     newest.initialize()
     with newest.connection() as conn:
@@ -385,4 +385,24 @@ def test_v8_v9_migration(tmp_path):
     with sqlite3.connect(backups11[0]) as backup:
         assert backup.execute("PRAGMA user_version").fetchone()[0]==11
         assert [tuple(x) for x in backup.execute("SELECT version,checksum FROM studio_migrations ORDER BY version")]==baseline11
+    with newest.connection() as conn:
+        baseline12=[tuple(x) for x in conn.execute("SELECT version,checksum FROM studio_migrations ORDER BY version")]
+    crm=StudioDB(path,protected=protected)
+    crm.initialize()
+    crm.initialize()
+    with crm.connection() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0]==13
+        checksums=[tuple(x) for x in conn.execute("SELECT version,checksum FROM studio_migrations ORDER BY version")]
+        assert len(checksums)==13 and checksums[:12]==baseline12
+        assert conn.execute("SELECT id FROM organizations").fetchone()[0]==org
+        assert conn.execute("SELECT id FROM users").fetchone()[0]==owner
+        for table in ("offline_crm_bindings","offline_crm_operations","offline_crm_attempts",
+                      "offline_crm_outcomes","offline_crm_confirmations","offline_financial_attribution"):
+            assert conn.execute("SELECT count(*) FROM "+table).fetchone()[0]==0
+        assert conn.execute("PRAGMA foreign_key_check").fetchall()==[]
+    backups12=list(root.glob("state.db.v12.*.backup"))
+    assert len(backups12)==1
+    with sqlite3.connect(backups12[0]) as backup:
+        assert backup.execute("PRAGMA user_version").fetchone()[0]==12
+        assert [tuple(x) for x in backup.execute("SELECT version,checksum FROM studio_migrations ORDER BY version")]==baseline12
     assert all(not p.exists() for p in protected)
