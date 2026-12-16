@@ -57,6 +57,13 @@ with tempfile.TemporaryDirectory(prefix="studio-f03-") as directory:
             user = str(uuid4())
             db.execute("INSERT INTO users VALUES(?,?,?,1)",(user,login,encoded))
             db.execute("INSERT INTO memberships VALUES(?,?,?,1)",(proposal_org,user,role))
+        # F16 screen audit uses a fresh, empty synthetic organization.
+        audit_org = str(uuid4())
+        db.execute("INSERT INTO organizations VALUES(?,?)",(audit_org,"Учебная компания F16"))
+        for login in ("studio-audit-desktop","studio-audit-mobile"):
+            user = str(uuid4())
+            db.execute("INSERT INTO users VALUES(?,?,?,1)",(user,login,encoded))
+            db.execute("INSERT INTO memberships VALUES(?,?,?,1)",(audit_org,user,"owner"))
         # F15 fake CRM and financial fixtures have no shared queues with F03-F14.
         finance_org = str(uuid4())
         db.execute("INSERT INTO organizations VALUES(?,?)",(finance_org,"Учебная компания F15"))
