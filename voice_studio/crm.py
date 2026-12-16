@@ -318,3 +318,122 @@ def confirm(conn,actor,org,oid,expected_digest,rid):
              seconds,cost,revenue,revenue-cost if revenue is not None and cost is not None else None,now))
     audit(conn,rid,actor,org,"crm_outcome_confirm",oid)
     return outcome_view(conn,row)
+
+
+class FinanceFilters(StrictModel):
+    campaign_id: UUIDText | None = None
+    experiment_id: UUIDText | None = None
+    arm: Token | None = None
+    from_at: int | None = Field(default=None,ge=0,le=4102444800)
+    to_at: int | None = Field(default=None,ge=0,le=4102444800)
+    @model_validator(mode="after")
+    def ordered(self):
+        if self.arm and not self.experiment_id:
+            raise ValueError("experiment required for arm")
+        if self.from_at is not None and self.to_at is not None and self.from_at>self.to_at:
+            raise ValueError("invalid period")
+        return self
+
+def finance(conn,actor,org,f):
+    auth.membership(conn,actor,org,roles=READERS)
+    def scoped(table,id):
+        if id and not conn.execute("SELECT 1 FROM "+table+" WHERE org_id=? AND id=?",(org,id)).fetchone():
+            fail(404,"not_found")
+    scoped("offline_campaigns",f.campaign_id)
+    scoped("offline_experiments",f.experiment_id)
+    if f.arm and not conn.execute("SELECT 1 FROM offline_experiment_arms WHERE org_id=? AND experiment_id=? AND arm=?",
+                                  (org,f.experiment_id,f.arm)).fetchone():
+        fail(404,"not_found")
+    def period(t):
+        return (f.from_at is None or t>=f.from_at) and (f.to_at is None or t<=f.to_at)
+    campaigns={}
+    for c in conn.execute("SELECT * FROM offline_campaigns WHERE org_id=?",(org,)):
+        if f.campaign_id and c["id"]!=f.campaign_id:continue
+        campaigns[c["id"]]=json.loads(c["draft_json"])["budget_micro_rub"]
+    ca={}
+    for a in conn.execute("""SELECT a.*,r.evaluated_at,c.version_id FROM offline_campaign_assignments a
+        JOIN offline_campaign_runs r ON r.org_id=a.org_id AND r.id=a.run_id
+        JOIN offline_campaigns c ON c.org_id=a.org_id AND c.id=a.campaign_id WHERE a.org_id=?""",(org,)):
+        if a["campaign_id"] in campaigns and period(a["evaluated_at"]):
+            ca[(a["campaign_id"],a["identity"])]=dict(a)
+    ea={}
+    for a in conn.execute("""SELECT a.*,v.version_id,o.answered,o.observed_at,e.design_json
+        FROM offline_experiment_assignments a
+        JOIN offline_experiment_arms v ON v.org_id=a.org_id AND v.experiment_id=a.experiment_id AND v.arm=a.arm
+        JOIN offline_experiments e ON e.org_id=a.org_id AND e.id=a.experiment_id
+        LEFT JOIN offline_experiment_observations o ON o.org_id=a.org_id
+          AND o.experiment_id=a.experiment_id AND o.identity=a.identity WHERE a.org_id=?""",(org,)):
+        if f.experiment_id and a["experiment_id"]!=f.experiment_id:continue
+        if f.arm and a["arm"]!=f.arm:continue
+        if not period(a["assigned_at"]):continue
+        d=dict(a)
+        d["answered_in_window"]=bool(a["answered"] and a["observed_at"]<=a["assigned_at"]+json.loads(a["design_json"])["window_seconds"]
+                                      and (f.to_at is None or a["observed_at"]<=f.to_at))
+        ea[(a["experiment_id"],a["identity"])]=d
+    # Link only explicit confirmed attribution records, never infer a causal
+    # campaign/experiment relationship from matching phone numbers alone.
+    outcomes=[]
+    for o in conn.execute("""SELECT o.*,c.confirmed_at,l.cost_micro_rub,l.revenue_micro_rub
+        FROM offline_crm_outcomes o JOIN offline_crm_confirmations c
+          ON c.org_id=o.org_id AND c.operation_id=o.operation_id
+        LEFT JOIN offline_financial_attribution l ON l.org_id=o.org_id AND l.operation_id=o.operation_id
+        WHERE o.org_id=?""",(org,)):
+        if not period(o["occurred_at"]):continue
+        if f.to_at is not None and o["confirmed_at"]>f.to_at:continue
+        ck=(o["campaign_id"],o["identity"]);ek=(o["experiment_id"],o["identity"])
+        if f.campaign_id and ck not in ca:continue
+        if (f.experiment_id or f.arm) and ek not in ea:continue
+        if o["campaign_id"] and ck not in ca:continue
+        if o["experiment_id"] and ek not in ea:continue
+        outcomes.append(dict(o))
+    if f.experiment_id:
+        linked={ (o["campaign_id"],o["identity"]) for o in outcomes if o["campaign_id"] }
+        ca={k:v for k,v in ca.items() if k in linked}
+    if f.campaign_id:
+        linked={ (o["experiment_id"],o["identity"]) for o in outcomes if o["experiment_id"] }
+        ea={k:v for k,v in ea.items() if k in linked}
+    def summarize(cunits,eunits,records,cap=None):
+        won=[o for o in records if o["stage"]=="won"]
+        known=[o for o in won if o["revenue_micro_rub"] is not None]
+        unknown=len(won)-len(known)
+        cost=sum(ca[k]["planned_micro_rub"] for k in cunits) if cunits else None
+        seconds=sum(ca[k]["planned_seconds"] for k in cunits) if cunits else None
+        revenue=sum(o["revenue_micro_rub"] for o in known) if known else None
+        # A partial known revenue total is not the full revenue or margin.
+        complete=bool(known) and not unknown
+        cost_complete=bool(cunits) and all((o["campaign_id"],o["identity"]) in cunits for o in won)
+        return {"campaign_assigned":len(cunits),"campaign_answered":None,
+                "experiment_assigned":len(eunits),"experiment_answered":sum(ea[k]["answered_in_window"] for k in eunits),
+                "confirmed_outcomes":len(records),"confirmed_won":len(won),
+                "confirmed_known_amounts":len(known),"confirmed_unknown_amounts":unknown,
+                "planned_seconds":seconds,"cost_micro_rub":cost,"cost_complete":cost_complete,
+                "known_revenue_micro_rub":revenue,"revenue_micro_rub":revenue if complete else None,
+                "margin_micro_rub":revenue-cost if complete and cost_complete else None,
+                "budget_cap_micro_rub":cap,"actual_debit_micro_rub":None,
+                "actual_cash_received_micro_rub":None}
+    by_campaign=[]
+    for cid,cap in campaigns.items():
+        if f.experiment_id and not any(k[0]==cid for k in ca):continue
+        r=[o for o in outcomes if o["campaign_id"]==cid]
+        by_campaign.append({"campaign_id":cid,**summarize({k for k in ca if k[0]==cid},
+              {(o["experiment_id"],o["identity"]) for o in r if (o["experiment_id"],o["identity"]) in ea},r,cap)})
+    by_arm=[]
+    for eid,arm in sorted({(k[0],v["arm"]) for k,v in ea.items()}):
+        units={k for k,v in ea.items() if k[0]==eid and v["arm"]==arm}
+        r=[o for o in outcomes if (o["experiment_id"],o["identity"]) in units]
+        by_arm.append({"experiment_id":eid,"arm":arm,**summarize(
+            {(o["campaign_id"],o["identity"]) for o in r if (o["campaign_id"],o["identity"]) in ca},units,r)})
+    by_experiment=[]
+    for eid in sorted({k[0] for k in ea}):
+        units={k for k in ea if k[0]==eid}
+        r=[o for o in outcomes if (o["experiment_id"],o["identity"]) in units]
+        by_experiment.append({"experiment_id":eid,**summarize(
+            {(o["campaign_id"],o["identity"]) for o in r if (o["campaign_id"],o["identity"]) in ca},units,r)})
+    return {"offline_only":True,"adapter":"fake","currency":"RUB","unit":"micro_rub",
+            "filters":f.model_dump(mode="json"),"total":summarize(set(ca),set(ea),outcomes,
+                    sum(campaigns.values()) if campaigns and not f.experiment_id else None),
+            "campaigns":by_campaign,"experiments":by_experiment,"arms":by_arm,
+            "limitations":["planned cost is not actual debit","budget cap is not expense",
+              "confirmed won outcome is not cash received","unknown amounts are excluded from known revenue",
+              "experiment costs require explicit confirmed campaign linkage; groups are not additive",
+              "period applies to assignment and outcome occurrence; confirmation must be visible by cutoff"]}
