@@ -431,14 +431,24 @@ def matrix_data(env, published, variants):
         f11.run((c,h),campaign,f11.request(campaign,"assign"))
         exp=f12.create((c,h),env,variants)
         assignment=f12.assign_api((c,h),exp,101)
-        # F14 requires evidence to match the immutable published base triple.
-        # All dependencies are function-scoped; each role gets a fresh DB.
+        # F12's variants fixture advances the draft to arm B before this
+        # fixture runs. F14 submit requires that current draft, not arm A.
+        from voice_studio.graph import graph_digest
+        base=next(a for a in variants if a["key"]=="B")
+        with db.connection() as conn:
+            base_row=repo.scoped_version(conn,ids["owner"],base["version_id"])
+            current=repo.get_draft(conn,repo.scoped_scenario(conn,ids["owner"],g.scenario_id))
+            base_graph=repo.verify_version(conn,base_row)
+            assert current.revision==base_graph.revision
+            assert graph_digest(current)==graph_digest(base_graph)==base["graph_digest"]
         ev=collect((c,h),org,[event(kind="unknown_question",segment="north",
-            version_id=version,graph_digest=m["graph_digest"],
-            manifest_digest=m["digest"])])["items"][0]
+            version_id=base["version_id"],graph_digest=base["graph_digest"],
+            manifest_digest=base["manifest_digest"])])["items"][0]
         assert (ev["version_id"],ev["graph_digest"],ev["manifest_digest"]) == (
-            version,m["graph_digest"],m["digest"])
-        proposal=f14.body(g,version,[ev["id"]],base_manifest_digest=m["digest"])
+            base["version_id"],base["graph_digest"],base["manifest_digest"])
+        proposal=f14.body(current,base["version_id"],[ev["id"]],
+                          base_manifest_digest=base["manifest_digest"])
+        assert proposal["base_graph_digest"]==base["graph_digest"]
         p=f14.create(c,h,org,proposal)
         b=f15.binding(c,h,org)
         outcome=f15.import_result(c,h,org,f15.outcome(b,campaign))
@@ -551,6 +561,8 @@ def test_rbac_route_matrix(env,matrix_data,role,record_property):
                 assert r.json()["code"] in ("revision_conflict","digest_conflict","invalid_state")
             else:
                 assert 200<=r.status_code<300,(role,method,path,r.text)
+            if path=="/proposals/{pid}/submit" and role in ("owner","admin","manager"):
+                assert r.json()["status"]=="submitted"
             results.append((method,path,r.status_code,r.json().get("code") if r.status_code>=400 else "allowed"))
             if path=="/auth/rotate":h={"x-csrf-token":c.cookies.get(CSRF_COOKIE)}
     assert len(results)==96
