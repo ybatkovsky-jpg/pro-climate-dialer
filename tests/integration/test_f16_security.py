@@ -218,3 +218,185 @@ def test_object_idor_scenario_and_recording(env):
             envelope(c.get(P+path),404,"not_found")
         envelope(c.post(P+f"/versions/{version}/approve",headers=h,json={"expected_digest":"a"*64}),404,"not_found")
         envelope(c.get(P+"/audio/assets/"+str(uuid4())+"/original"),404,"not_found")
+
+
+def mutation_cases(env):
+    """Schema-valid inputs for every non-login mutation; no provider invocation."""
+    from datetime import date, timedelta
+    from tests.integration.test_f06_knowledge import card
+    from tests.integration import test_f11_campaigns as f11, test_f12_experiments as f12
+    from tests.integration import test_f14_proposals as f14
+    from voice_studio import repositories as repo
+    import time
+    db,org,ids,profile,version=env
+    with db.connection() as conn:
+        v=repo.scoped_version(conn,ids["owner"],version)
+        g=repo.verify_version(conn,v)
+    uid=str(uuid4())
+    dg="a"*64
+    key={"scenario_id":g.scenario_id,"version_id":version,"profile_id":profile,
+         "item_id":uid,"job_id":uid,"asset_id":uid,"campaign_id":uid,
+         "experiment_id":uid,"pid":uid,"oid":uid}
+    cas={"expected_revision":g.revision,"expected_digest":dg}
+    graph=g.model_dump(mode="json")
+    graph["revision"]+=1
+    kb=card(ids["owner"])
+    arms=[dict(key=k,version_id=str(uuid4()),graph_digest=dg,manifest_digest=dg,
+               weight=1,control=k=="A") for k in ("A","B")]
+    proposal=f14.body(g,version,[uid])
+    binding={"id":uid,"portal":"synthetic","external_org":"fixture"}
+    operation=dict(operation_id=uid,binding_id=uid,portal="synthetic",external_org="fixture",
+                   kind="read_deal",fields={"deal_id":"D1"})
+    scope={"org_id":org}
+    cases={
+        "/auth/logout":{}, "/auth/rotate":{},
+        "/voice-profiles":scope|{"label":"F16"},
+        "/scenarios":scope|{"name":"F16"},
+        "/scenarios/{scenario_id}/draft":{"expected_revision":g.revision,"graph":graph},
+        "/scenarios/{scenario_id}/validate":{},
+        "/scenarios/{scenario_id}/versions":cas,
+        "/versions/{version_id}/approve":{"expected_digest":dg},
+        "/knowledge/items":scope|{"card":kb},
+        "/knowledge/items/{item_id}/draft":{"expected_revision":1,"card":kb},
+        "/knowledge/items/{item_id}/validate":{},
+        "/knowledge/items/{item_id}/versions":cas,
+        "/knowledge/versions/{version_id}/approve":{"expected_digest":dg},
+        "/generation/jobs":{"scenario_id":g.scenario_id,"voice_profile_id":profile,
+            "expected_revision":g.revision,"idempotency_key":uid,"brief":{"goal":"Test","product":"Test","tone":"business"}},
+        "/generation/jobs/{job_id}/apply":cas|{"alternative_id":"A"},
+        "/generation/jobs/{job_id}/reject":{},
+        "/recording/profiles/{profile_id}/consent":{"dictor_id":ids["dictor"],"expected_version":1,
+            "reference":"Synthetic consent","signed_on":date.today().isoformat(),
+            "expires_on":(date.today()+timedelta(days=1)).isoformat(),"confirmed":True},
+        "/recording/profiles/{profile_id}/revoke":{"expected_version":1},
+        "/recording/assignments":{"version_id":version,"utterance_id":g.utterances[0].id,"dictor_id":ids["dictor"]},
+        "/audio/assets":None,
+        "/audio/assets/{asset_id}/process":{},
+        "/recording/versions/{version_id}/prepare":{},
+        "/versions/{version_id}/publish-offline":{"expected_digest":dg,"expected_manifest_digest":dg},
+        "/simulations":{"version_id":version,"turns":[]},
+        "/campaigns":scope|{"version_id":version,"graph_digest":dg,"manifest_digest":dg,"draft":f11.draft()},
+        "/campaigns/{campaign_id}/draft":cas|{"draft":f11.draft()},
+        "/campaigns/{campaign_id}/contacts/import":{"contacts":[f11.basis()]},
+        "/campaign-suppressions":scope|{"identity":"+12025550101","reason":"opt_out","evidence_ref":"Synthetic"},
+        "/campaigns/{campaign_id}/runs":cas|{"request_key":uid,"mode":"dry_run"},
+        "/experiments":scope|{"design":f12.design(arms)},
+        "/experiments/{experiment_id}/assign":{"identity":"+12025550101","stratum":"north"},
+        "/experiments/{experiment_id}/observe":f12.observation(101,int(time.time())),
+        "/experiments/{experiment_id}/stop":{"evidence_ref":"Synthetic"},
+        "/experience/events":scope|{"source":"offline_simulation","simulation_id":uid},
+        "/experience/sample":scope|{"seed":"synthetic","limit":1},
+        "/proposals":scope|{"proposal":proposal},
+        "/proposals/{pid}/draft":cas|{"proposal":proposal},
+        "/proposals/{pid}/submit":cas,
+        "/proposals/{pid}/approve":{"expected_digest":dg},
+        "/proposals/{pid}/reject":{"expected_digest":dg,"reason":"Synthetic"},
+        "/crm/bindings":scope|{"binding":binding},
+        "/crm/operations":scope|{"operation":operation},
+        "/crm/operations/{oid}/readback":scope,
+        "/crm/operations/{oid}/retry":scope,
+        "/crm/reconcile":scope|{"operation":operation|{"kind":"reconcile","fields":{"deal_id":"D1"}}},
+        "/crm/outcomes":scope|{"outcome":{"operation_id":uid,"binding_id":uid,"deal_id":"D1",
+             "stage":"won","identity":"+12025550101","campaign_id":uid,"source":"manual_import",
+             "amount_micro_rub":None,"occurred_at":int(time.time())}},
+        "/crm/outcomes/{oid}/confirm":scope|{"expected_digest":dg},
+    }
+    mutations=[(m,p) for m,p,_,_ in ROUTES if m!="GET" and p!="/auth/login"]
+    assert set(cases)=={p for _,p in mutations}
+    for method,path in mutations:
+        params={}
+        if path.startswith("/recording/profiles/"):
+            params={"org_id":org}
+        if path=="/audio/assets":
+            params={"assignment_id":uid,"idempotency_key":str(uuid4())}
+        kwargs={"params":params}
+        if cases[path] is None:
+            kwargs["content"]=b"synthetic"
+        else:
+            kwargs["json"]=cases[path]
+        yield method,path.format(**key),kwargs
+
+
+def test_all_mutations_reject_missing_wrong_and_foreign_csrf(env):
+    db,org,ids,_,_=env
+    with TestClient(create_app(db),base_url="https://localhost") as owner, TestClient(create_app(db),base_url="https://localhost") as other:
+        signin(owner,"owner")
+        foreign=signin(other,"manager")
+        cases=list(mutation_cases(env))
+        request_ids=set()
+        for method,path,kwargs in cases:
+            for headers in ({},{"x-csrf-token":"a"*43},foreign):
+                r=owner.request(method,P+path,headers=headers,**kwargs)
+                envelope(r,403,"csrf_failed")
+                request_ids.add(r.headers["x-request-id"])
+        assert len(request_ids)==len(cases)*3
+        assert owner.get(P+"/me").status_code==200
+        with db.connection() as conn:
+            audits=list(conn.execute("SELECT actor_id,request_id FROM audit_log WHERE action='csrf' AND outcome='denied'"))
+            assert {a["request_id"] for a in audits}==request_ids
+            assert {a["actor_id"] for a in audits}=={ids["owner"]}
+
+
+def test_rate_limits_login_and_mutation_isolation(env):
+    from voice_studio import auth
+    from fastapi import HTTPException
+    db,org,ids,_,_=env
+    # Exercise exact production buckets without repeated password hashing.
+    for i in range(5):
+        auth.rate_login(db,"synthetic-attacker","peer-one",str(uuid4()))
+    with pytest.raises(HTTPException) as exc:
+        auth.rate_login(db,"synthetic-attacker","peer-two",str(uuid4()))
+    assert exc.value.status_code==429
+    # Per-login exhaustion does not exhaust a different login at that peer.
+    auth.rate_login(db,"owner","peer-two",str(uuid4()))
+    for i in range(30):
+        auth.rate_login(db,"synthetic-"+str(i),"peer-exhausted",str(uuid4()))
+    with pytest.raises(HTTPException) as exc:
+        auth.rate_login(db,"owner","peer-exhausted",str(uuid4()))
+    assert exc.value.status_code==429
+    # Shared peer exhaustion is a real residual DoS risk; a different peer works.
+    auth.rate_login(db,"owner","peer-independent",str(uuid4()))
+    for _ in range(60):
+        auth.rate_mutation(db,{"user_id":ids["manager"]},str(uuid4()))
+    with pytest.raises(HTTPException) as exc:
+        auth.rate_mutation(db,{"user_id":ids["manager"]},str(uuid4()))
+    assert exc.value.status_code==429
+    with TestClient(create_app(db),base_url="https://localhost") as c:
+        h=signin(c,"manager")
+        envelope(c.post(P+"/scenarios",headers=h,json={"org_id":org,"name":"F16"}),429,"rate_limited")
+        h=signin(c,"owner")
+        assert c.post(P+"/scenarios",headers=h,json={"org_id":org,"name":"F16"}).status_code==201
+    with db.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM audit_log WHERE outcome='rate_limited'").fetchone()[0]==4
+
+
+def test_api_upload_limits_and_path_probes(env):
+    from voice_studio.audio_formats import MAX_BYTES
+    from tests.integration.test_f07_recording import assign,consent,upload,wav
+    db,org,ids,profile,version=env
+    with TestClient(create_app(db),base_url="https://localhost") as owner, TestClient(create_app(db),base_url="https://localhost") as d:
+        h=signin(owner,"owner");hd=signin(d,"dictor")
+        a=assign(owner,h,version,ids["dictor"])
+        assert consent(owner,h,org,profile,ids["dictor"]).status_code==200
+        envelope(d.post(P+"/audio/assets",params={"assignment_id":a["id"],"idempotency_key":str(uuid4())},
+                    headers={**hd,"content-length":str(MAX_BYTES+1)},content=b"x"),413,"audio_too_large")
+        envelope(upload(d,hd,a["id"],b"<html>not audio</html>",mime="text/html"),422,"audio_invalid")
+        r=upload(d,hd,a["id"],wav());assert r.status_code==201,r.text
+        asset=r.json()["id"]
+        assert d.get(P+"/audio/assets/"+asset+"/original").content==wav()
+        for path in ("/audio/assets/../original","/audio/assets/%2e%2e%2fstate.db/original",
+                     "/audio/assets/%252e%252e%252fstate.db/original","/audio/assets/%2e%2e%5cstate.db/original",
+                     "/audio/assets","/static/","/state.db","/audio/"):
+            if path=="/audio/assets":
+                # Collection requires a valid assignment, not a file directory.
+                envelope(d.get(P+path),422,"invalid_request")
+            else:
+                r=d.get(P+path)
+                assert r.status_code==404,(path,r.status_code)
+        with TestClient(create_app(db),base_url="https://localhost") as other:
+            signin(other,"foreign")
+            for suffix in ("","/original","/pcm","/processing"):
+                envelope(other.get(P+"/audio/assets/"+asset+suffix),404,"not_found")
+        with TestClient(create_app(db),base_url="https://localhost") as second:
+            signin(second,"second")
+            envelope(second.get(P+"/audio/assets/"+asset+"/original"),404,"not_found")
