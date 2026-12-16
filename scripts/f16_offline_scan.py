@@ -24,6 +24,7 @@ PATTERNS = {
         r"(?i)^\s*[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|API_KEY|ACCESS_TOKEN|REFRESH_TOKEN)\s*=\s*([^\s#]{4,})"),
     "email": re.compile(r"(?i)(?<![\w.+-])[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b"),
     "phone": re.compile(r"(?<![\w+])\+[1-9](?:[ ()-]?\d){7,14}(?!\d)"),
+    "phone_ru_bare": re.compile(r"(?<![\w+\d])[78]\d{10}(?!\d)"),
 }
 # Explicitly recognizable synthetic examples are counted separately.
 # Other matches, including test fixtures, need human review.
@@ -51,7 +52,7 @@ def sensitive_path(path):
     name = Path(path).name.lower()
     return (name == ".env" or (name.startswith(".env.") and name != ".env.example")
             or name in {"b24_tokens.json", "id_rsa", "id_ed25519"}
-            or name.endswith((".pem", ".key", ".pfx", ".p12", ".db", ".sqlite", ".sqlite3",
+            or ".bak." in name or name.endswith((".bak", ".backup", ".pem", ".key", ".pfx", ".p12", ".db", ".sqlite", ".sqlite3",
                               ".db-wal", ".db-shm", ".sqlite-wal", ".sqlite-shm"))
             or "private" in Path(path).parts)
 
