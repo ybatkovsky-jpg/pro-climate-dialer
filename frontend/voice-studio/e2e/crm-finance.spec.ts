@@ -109,19 +109,32 @@ test('F15 offline CRM confirmation and finance attribution with real assignments
   const reconcile=await call('Выполнить чтение','/crm/reconcile');
   expect(reconcile.input.fields.read_only).toBe(true);
   await expect(button('Выполнить чтение')).toBeEnabled();
+  await field('Тип операции').selectOption('stage_result');
+  await field('Контакт операции (E.164)').fill(phone);
+  await field('ID сделки операции').fill('D2');
+  await field('Сумма операции, ₽').fill('12,345678');
+  const stageOperation=await call('Выполнить fake-операцию','/crm/operations');
+  expect(stageOperation.input.fields.amount_micro_rub).toBe(12345678);
+  expect(stageOperation.readback.fields.amount_micro_rub).toBe(12345678);
+  await expect(operations).toContainText('"amount_rub": "12,345678 ₽"');
+  await expect(operations).not.toContainText('amount_micro_rub');
   await expect(field('Привязка результата')).toHaveValue(binding.id);
   await field('ID сделки результата').fill('D1');
   await field('Контакт результата (E.164)').fill(phone);
-  await field('Сумма результата, микро-рубли').fill('500000');
+  await field('Сумма результата, ₽').fill('0,0000001');
+  expect(await field('Сумма результата, ₽').evaluate(el=>(el as HTMLInputElement).checkValidity())).toBe(false);
+  await field('Сумма результата, ₽').fill('0,500000');
   await field('Кампания результата').selectOption(campaign.id);
   await button('Текущее время').click();
   const pending=await call('Импортировать результат','/crm/outcomes');
-  expect(pending.status).toBe('pending');
+  expect(pending.status).toBe('pending');expect(pending.amount_micro_rub).toBe(500000);
+  await expect(field('Сумма результата, ₽')).toHaveValue('0,5');
   const before=await get(page,'/crm/finance/report?org_id='+org+'&campaign_id='+campaign.id);
   expect(before.total.cost_micro_rub).toBe(200000);
   expect(before.total.revenue_micro_rub).toBeNull();expect(before.total.margin_micro_rub).toBeNull();
   const outcomes=page.getByRole('region',{name:'Результаты CRM',exact:true});
   await expect(outcomes).toContainText('Ожидает');
+  await expect(outcomes).toContainText('Сумма: 0,5 ₽');
   await expect(button('Подтвердить результат D1')).toBeDisabled();
   await field('Проверены назначение, стадия и сумма').check();
   const confirmed=await call('Подтвердить результат D1','/crm/outcomes/'+pending.operation_id+'/confirm',200);
@@ -136,9 +149,9 @@ test('F15 offline CRM confirmation and finance attribution with real assignments
   await expect(finance).toContainText('Плановая стоимость F11');
   const metric=(label:string)=>finance.locator('dl > div').filter({has:page.getByText(label,{exact:true})}).locator('dd');
   const normalize=(text:string)=>text.replace(/\s/g,'');
-  for(const [label,value] of [['Плановая стоимость F11','200000микро-₽'],
-     ['Выручка подтверждённых сделок','500000микро-₽'],['Расчётная маржа','300000микро-₽'],
-     ['Бюджет — верхний лимит','900000микро-₽'],['Назначенные в кампании','2'],
+  for(const [label,value] of [['Плановая стоимость F11','0,2₽'],
+     ['Выручка подтверждённых сделок','0,5₽'],['Расчётная маржа','0,3₽'],
+     ['Бюджет — верхний лимит','0,9₽'],['Назначенные в кампании','2'],
      ['Ответившие в кампании','Нетданных'],['Подтверждённые известные суммы','1']]){
    await expect(metric(label)).toBeVisible();
    expect(normalize(await metric(label).innerText())).toBe(value);

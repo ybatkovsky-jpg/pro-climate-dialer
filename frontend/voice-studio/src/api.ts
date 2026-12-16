@@ -12,7 +12,7 @@ function csrfCookie(): string | undefined {
   const part = document.cookie.split(';').map(x => x.trim()).find(x => x.startsWith('__Host-studio-csrf='));
   return part?.slice('__Host-studio-csrf='.length);
 }
-export async function api<T>(path: string, init: { method?: string; body?: unknown; signal?: AbortSignal } = {}): Promise<T> {
+export async function api<T>(path: string, init: { method?: string; body?: unknown; signal?: AbortSignal; parseJson?: (raw:string)=>unknown } = {}): Promise<T> {
   if (!path.startsWith('/') || path.startsWith('//')) throw new Error('Invalid API path');
   const method = init.method ?? 'GET';
   const headers = new Headers({ Accept: 'application/json' });
@@ -30,7 +30,7 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
     throw new ApiError(0, 'network');
   }
   let value: unknown;
-  try { value = await response.json(); } catch { throw new ApiError(response.status, 'invalid_response'); }
+  try { value = response.ok&&init.parseJson ? init.parseJson(await response.text()) : await response.json(); } catch { throw new ApiError(response.status, 'invalid_response'); }
   if (!response.ok) {
     const problem = value as { code?: string; request_id?: string; job_id?: string } | null;
     throw new ApiError(response.status, problem?.code ?? 'request_failed', problem?.request_id, problem?.job_id);

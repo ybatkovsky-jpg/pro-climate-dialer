@@ -77,9 +77,16 @@ test('F11 real offline campaigns: CAS, eligibility, assignment, history and role
   await field('Лимит попыток').fill('5');
   await field('Общая длительность, секунд').fill('300');
   await field('Секунд на контакт').fill('30');
-  await field('Бюджет, микро-рубли').fill('1000000');
-  await field('Стоимость контакта, микро-рубли').fill('100000');
+  await field('Бюджет, ₽').fill('0');
+  expect(await field('Бюджет, ₽').evaluate(el=>(el as HTMLInputElement).checkValidity())).toBe(false);
+  await field('Бюджет, ₽').fill('100000001');
+  expect(await field('Бюджет, ₽').evaluate(el=>(el as HTMLInputElement).checkValidity())).toBe(false);
+  await field('Бюджет, ₽').fill('1,000001');
+  await field('Стоимость контакта, ₽').fill('0,1000001');
+  expect(await field('Стоимость контакта, ₽').evaluate(el=>(el as HTMLInputElement).checkValidity())).toBe(false);
+  await field('Стоимость контакта, ₽').fill('0,100001');
   const created=await call('Создать кампанию','/campaigns');
+  expect(created.draft).toMatchObject({budget_micro_rub:1000001,planned_micro_rub_per_contact:100001});
   expect(created.revision).toBe(1);expect(created.manifest_digest).toBe(publication.manifest_digest);
   const base='/campaigns/'+created.id;
   await expect(button('Открыть F11 Учебная кампания')).toBeVisible();
@@ -93,9 +100,12 @@ test('F11 real offline campaigns: CAS, eligibility, assignment, history and role
   page.once('dialog',dialog=>dialog.accept());
   await button('Перечитать черновик').click();
   await expect(field('Название кампании')).toHaveValue(newer.draft.name);
+  await expect(field('Бюджет, ₽')).toHaveValue('1,000001');
+  await expect(field('Стоимость контакта, ₽')).toHaveValue('0,100001');
   await field('Название кампании').fill('F11 Учебная кампания принята');
   const updated=await call('Сохранить черновик',base+'/draft','PATCH',200);
   expect(updated.revision).toBe(3);
+  expect(updated.draft).toMatchObject({budget_micro_rub:1000001,planned_micro_rub_per_contact:100001});
   const now=Math.floor(Date.now()/1000);
   const csv=['identity,basis,evidence_ref,granted_at,expires_at,purpose,scope',
    '+12025550101,explicit_consent,synthetic-a,'+(now-3600)+','+(now+86400)+',consultation,ventilation',
@@ -111,9 +121,11 @@ test('F11 real offline campaigns: CAS, eligibility, assignment, history and role
   await call('Добавить в стоп-лист','/campaign-suppressions','POST',200);
   const dry=await call('Проверить допуск (dry-run)',base+'/runs');
   expect(dry.live_authorized).toBe(false);
+  expect(dry.planned_micro_rub).toBe(100001);
   expect(dry.items.map((x:{reason:string})=>x.reason)).toEqual(['eligible','basis_expired','suppressed','basis_scope_mismatch']);
   const panel=page.getByRole('region',{name:'Результат допуска',exact:true});
   await expect(panel).toContainText('1 допущено · 3 отказано');
+  await expect(panel).toContainText('0,100001 ₽');
   for(const reason of ['eligible','basis_expired','suppressed','basis_scope_mismatch'])await expect(panel).toContainText('('+reason+')');
   await page.screenshot({path:info.outputPath('14-f11-dry-run.png'),fullPage:true});
   await expect(button('Сохранить офлайн-назначения')).toBeDisabled();
@@ -123,6 +135,8 @@ test('F11 real offline campaigns: CAS, eligibility, assignment, history and role
   const assignment=page.getByRole('region',{name:'Офлайн-назначения',exact:true});
   await expect(assignment).toContainText('Неизменяемые записи плана: 1');
   await expect(assignment).toContainText('+12025550101');
+  await expect(assignment).toContainText('0,100001 ₽');
+  expect(assigned.planned_micro_rub).toBe(100001);
   await expect(assignment).not.toContainText('+12025550103');
   await expect(button('Открыть результат '+dry.id)).toBeVisible();
   await expect(button('Открыть результат '+assigned.id)).toBeVisible();
