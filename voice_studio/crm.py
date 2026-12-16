@@ -145,6 +145,7 @@ def validate_binding(conn,org,op):
 
 def execute(conn,actor,org,op,rid,adapter=None):
     auth.membership(conn,actor,org,roles=LEADERS)
+    if isinstance(adapter,LiveCrmAdapter):fail(409,"invalid_state")
     validate_binding(conn,org,op)
     payload=op.model_dump(mode="json")
     d=digest(payload)
@@ -159,8 +160,20 @@ def execute(conn,actor,org,op,rid,adapter=None):
         # Only a synthetic receipt, pinned to an actual local asset and session.
         if not conn.execute("SELECT 1 FROM simulation_runs WHERE org_id=? AND id=?",(org,op.fields["session_id"])).fetchone():
             fail(404,"not_found")
-        # No binary is transferred by F15.
-        fail(409,"invalid_state")
+        # Only a synthetic receipt for a pinned, actually published PCM
+        # asset. No binary transfer, URL or external network access.
+        r=conn.execute("""SELECT p.manifest_json FROM simulation_runs s
+            JOIN offline_publications p ON p.org_id=s.org_id AND p.version_id=s.version_id
+            WHERE s.org_id=? AND s.id=?""",(org,op.fields["session_id"])).fetchone()
+        if not r:fail(404,"not_found")
+        manifest=json.loads(r["manifest_json"])
+        if not any(x["pcm_id"]==op.fields["asset_id"] and x["pcm_sha256"]==op.fields["asset_digest"]
+                   for x in manifest["entries"]):
+            fail(422)
+        if not conn.execute("""SELECT 1 FROM offline_experience_events
+            WHERE org_id=? AND session_id=? AND identity=?""",
+            (org,op.fields["session_id"],op.fields["identity"])).fetchone():
+            fail(404,"not_found")
     conn.execute("INSERT INTO offline_crm_operations VALUES(?,?,?,?,?,?,?,?)",
         (org,op.operation_id,op.binding_id,op.kind,canonical_json(payload),d,actor,int(time.time())))
     append(conn,actor,org,op.operation_id,"pending")
@@ -184,6 +197,7 @@ def recover(conn,actor,org,oid,rid,retry=False,adapter=None):
     row=operation(conn,org,oid)
     op=Operation.model_validate(json.loads(row["input_json"]))
     validate_binding(conn,org,op)
+    if isinstance(adapter,LiveCrmAdapter):fail(409,"invalid_state")
     adapter=adapter or FakeCrmAdapter()
     state=latest(conn,org,oid)["status"]
     if state=="applied":
