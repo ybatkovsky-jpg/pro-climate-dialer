@@ -410,7 +410,7 @@ from tests.integration.test_f10_simulation import published
 from tests.integration.test_f12_experiments import variants
 
 
-@pytest.fixture
+@pytest.fixture(scope="function")
 def matrix_data(env, published, variants):
     from tests.integration import test_f06_knowledge as f06, test_f11_campaigns as f11
     from tests.integration import test_f12_experiments as f12, test_f14_proposals as f14
@@ -431,7 +431,13 @@ def matrix_data(env, published, variants):
         f11.run((c,h),campaign,f11.request(campaign,"assign"))
         exp=f12.create((c,h),env,variants)
         assignment=f12.assign_api((c,h),exp,101)
-        ev=collect((c,h),org,[event(kind="unknown_question")])["items"][0]
+        # F14 requires evidence to match the immutable published base triple.
+        # All dependencies are function-scoped; each role gets a fresh DB.
+        ev=collect((c,h),org,[event(kind="unknown_question",segment="north",
+            version_id=version,graph_digest=m["graph_digest"],
+            manifest_digest=m["digest"])])["items"][0]
+        assert (ev["version_id"],ev["graph_digest"],ev["manifest_digest"]) == (
+            version,m["graph_digest"],m["digest"])
         proposal=f14.body(g,version,[ev["id"]],base_manifest_digest=m["digest"])
         p=f14.create(c,h,org,proposal)
         b=f15.binding(c,h,org)
