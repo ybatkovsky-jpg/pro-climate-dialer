@@ -10,7 +10,7 @@ const headers = {
   'Permissions-Policy': 'camera=(), microphone=(self), geolocation=()',
   'Content-Security-Policy': [
     "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'",
-    "connect-src 'self' ws://localhost:5173 ws://127.0.0.1:5173",
+    "connect-src 'self' ws://localhost:5173 ws://127.0.0.1:5173 blob:",
     "img-src 'self' data: blob:", "media-src 'self' blob:",
     "object-src 'none'", "frame-ancestors 'none'", "base-uri 'none'", "form-action 'self'",
   ].join('; '),
