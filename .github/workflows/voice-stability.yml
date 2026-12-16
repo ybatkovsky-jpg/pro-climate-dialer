@@ -197,6 +197,67 @@ jobs:
       - name: C01 reverse collection order
         run: python -m scripts.test_c01_reverse
 
+  f16-offline-audit:
+    # Candidate report, not a clean bill of health. Manual review remains
+    # mandatory; no registry/advisory network queries, no live credentials.
+    if: github.ref == 'refs/heads/dev/voice-scenario-studio'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Scan tracked files and fetched Git history without emitting values
+        run: python -m scripts.f16_offline_scan --history --out f16-audit/git-scan.json
+      - name: Record offline dependency-audit availability
+        run: |
+          python - <<'PY'
+          import importlib.util
+          import json
+          import subprocess
+          from pathlib import Path
+          report = {
+              "pip_audit": {
+                  "installed": importlib.util.find_spec("pip_audit") is not None,
+                  "status": "not_run",
+                  "reason": "No verified offline advisory database; network audit prohibited in this slice",
+              },
+              "npm_audit": {"mode": "offline_only", "status": "not_run"},
+          }
+          try:
+              p = subprocess.run(
+                  ["npm", "audit", "--offline", "--json", "--package-lock-only", "--ignore-scripts", "--no-fund"],
+                  cwd="frontend/voice-studio", capture_output=True, text=True, timeout=60, check=False,
+              )
+              npm = report["npm_audit"]
+              npm["exit_code"] = p.returncode
+              try:
+                  value = json.loads(p.stdout)
+                  if isinstance(value.get("metadata", {}).get("vulnerabilities"), dict):
+                      npm["status"] = "cached_report_unverified_freshness"
+                      npm["counts"] = value["metadata"]["vulnerabilities"]
+                  else:
+                      npm["status"] = "unavailable_or_inconclusive"
+              except (ValueError, AttributeError):
+                  npm["status"] = "unavailable_or_inconclusive"
+          except (OSError, subprocess.TimeoutExpired):
+              report["npm_audit"]["status"] = "unavailable_or_inconclusive"
+          report["limitation"] = "Neither missing data nor zero cached findings proves current dependency safety."
+          Path("f16-audit").mkdir(exist_ok=True)
+          Path("f16-audit/dependencies.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+          print(json.dumps(report))
+          PY
+      - name: Retain redacted F16 audit evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: f16-offline-audit-${{ github.run_id }}
+          path: f16-audit/
+          if-no-files-found: error
+
   d06-long:
     # Explicit opt-in calibration push also works on the development branch
     # before workflow_dispatch is registered on the default branch.
