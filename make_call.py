@@ -4,11 +4,11 @@ raise RuntimeError("Legacy telephony route disabled; use middleware ESL or autho
 
 """Pro Climate Dialer — Call originate script
 Usage: python3 make_call.py <phone_number> [scenario] [trunk]
-  phone_number: 89141539616 or +79141539616
+  phone_number: explicitly configured authorized test number
   scenario: warm-call (default), b2c, bought
   trunk: telphin (default), novofon
 """
-import sys, requests, re
+import os, sys, requests, re
 
 ARI_HOST = "127.0.0.1"
 ARI_PORT = 8088
@@ -30,10 +30,10 @@ def originate(phone, scenario="warm-call", trunk="telphin"):
     
     if trunk == "telphin":
         context = "agi-outbound-ai"
-        caller_id = "74212929876"
+        caller_id = os.getenv("CALLER_ID", "")
     elif trunk == "novofon":
         context = "novofon-outbound-ai"
-        caller_id = "74212401488"
+        caller_id = os.getenv("CALLER_ID", "")
     else:
         print(f"Unknown trunk: {trunk}")
         return 1

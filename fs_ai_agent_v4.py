@@ -38,8 +38,8 @@ LLM_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
 LLM_MODEL = "openai/gpt-4o-mini"
 
 SIP_PROFILE = "telphin"
-CALLER_ID = "74212929876"
-TARGET_PHONE = os.getenv("TARGET_PHONE", "+79141539616")
+CALLER_ID = os.getenv("CALLER_ID", "")
+TARGET_PHONE = os.getenv("TARGET_PHONE", "")
 
 SOUNDS_DIR = Path("/opt/freeswitch/sounds/custom")
 RECORDINGS_DIR = Path("/opt/freeswitch/recordings")

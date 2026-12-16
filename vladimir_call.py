@@ -85,9 +85,9 @@ async def yandex_tts(text, output_path, voice="alena", emotion="good", speed=0.9
     return True
 
 async def main():
-    PHONE = "89145481115"
-    CALLER_ID = "74212929876"
-    MESSAGE = "Владимир, поздравляю вас с повышением, с этого дня Вы Владыка Ситхов, хммм.. да тут нет ошибки, действительно хуев Владыка, похоже это круче Путина. Сегодня еще отдыхай, завтра с новыми силами в бой!"
+    PHONE = os.getenv("TARGET_PHONE", "")
+    CALLER_ID = os.getenv("CALLER_ID", "")
+    MESSAGE = "Synthetic archived example; no real recipient or personal message."
 
     # Generate TTS first
     wav_path = "/opt/freeswitch/sounds/custom/vladimir_msg.wav"

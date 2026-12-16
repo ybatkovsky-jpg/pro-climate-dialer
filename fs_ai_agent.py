@@ -42,7 +42,7 @@ LLM_MODEL = os.getenv("LLM_MODEL", "openai/gpt-4o-mini")
 
 # Telphin SIP
 SIP_PROFILE = os.getenv("SIP_PROFILE", "telphin")
-CALLER_ID = os.getenv("CALLER_ID", "74212929876")
+CALLER_ID = os.getenv("CALLER_ID", "")
 
 # Paths
 SOUNDS_DIR = "/opt/freeswitch/sounds/custom"

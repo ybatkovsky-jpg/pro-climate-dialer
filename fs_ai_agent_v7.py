@@ -51,8 +51,8 @@ REALTIME_VAD_SILENCE_MS = 600  # Longer silence required before responding
 
 # SIP settings
 SIP_PROFILE = "telphin"
-CALLER_ID = "74212929876"
-TARGET_PHONE = os.getenv("TARGET_PHONE", "+79141539616")
+CALLER_ID = os.getenv("CALLER_ID", "")
+TARGET_PHONE = os.getenv("TARGET_PHONE", "")
 
 # Directories
 SOUNDS_DIR = Path("/opt/freeswitch/sounds/custom")

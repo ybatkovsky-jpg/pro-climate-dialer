@@ -3,7 +3,7 @@
 raise RuntimeError("Legacy Asterisk/ARI/AMI route disabled; use middleware ESL")
 
 """Originate outbound call via Novofon trunk (Asterisk ARI)"""
-import sys, requests
+import os, sys, requests
 
 ARI_HOST = "127.0.0.1"
 ARI_PORT = 8088
@@ -24,7 +24,7 @@ def originate(phone: str):
         "endpoint": f"Local/{phone}@novofon-outbound-ai/n",
         "app": APP_NAME,
         "appArgs": "warm-call,routerai-check",
-        "callerId": "+74212401488",
+        "callerId": os.getenv("CALLER_ID", ""),
         "timeout": 30,
     }
     r = requests.post(url, auth=(ARI_USER, ARI_PASS), params=params)
@@ -39,6 +39,6 @@ def originate(phone: str):
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         print(f"Usage: {sys.argv[0]} <phone_number>")
-        print(f"Example: {sys.argv[0]} 89141539616")
+        print(f"Example: {sys.argv[0]} <authorized-test-number>")
         sys.exit(1)
     originate(sys.argv[1])
