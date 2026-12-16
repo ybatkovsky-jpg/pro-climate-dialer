@@ -513,6 +513,9 @@ def test_rbac_route_matrix(env,matrix_data,role,record_property):
         "/proposals/{pid}/submit":{"expected_revision":d["p"]["revision"],"expected_digest":d["p"]["digest"]},
         "/proposals/{pid}/approve":{"expected_digest":"a"*64},
         "/proposals/{pid}/reject":{"expected_digest":"a"*64,"reason":"Synthetic"},
+        # Exercise admission, not the unique-key conflict already covered by F15.
+        "/crm/bindings":{"org_id":org,"binding":{"id":str(uuid4()),
+            "portal":"synthetic-matrix","external_org":"fixture-matrix"}},
         "/crm/operations":{"org_id":org,"operation":f15.op(d["b"])},
         "/crm/reconcile":{"org_id":org,"operation":f15.op(d["b"],"reconcile",{"deal_id":"D1"})},
         "/crm/outcomes":{"org_id":org,"outcome":d["outcome"]["payload"]},
@@ -561,6 +564,10 @@ def test_rbac_route_matrix(env,matrix_data,role,record_property):
                 assert r.json()["code"] in ("revision_conflict","digest_conflict","invalid_state")
             else:
                 assert 200<=r.status_code<300,(role,method,path,r.text)
+            if path=="/crm/bindings" and method=="POST" and role in ("owner","admin"):
+                assert r.status_code==201
+                assert r.json()["portal"]=="synthetic-matrix"
+                assert r.json()["external_org"]=="fixture-matrix"
             if path=="/proposals/{pid}/submit" and role in ("owner","admin","manager"):
                 assert r.json()["status"]=="submitted"
             results.append((method,path,r.status_code,r.json().get("code") if r.status_code>=400 else "allowed"))
