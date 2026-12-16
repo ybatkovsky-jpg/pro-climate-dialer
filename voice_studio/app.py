@@ -2,6 +2,7 @@
 from contextlib import asynccontextmanager
 import sqlite3
 import logging
+import re
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
@@ -27,6 +28,10 @@ from .audio_formats import MAX_BYTES as MAX_AUDIO_BODY
 
 LOG = logging.getLogger(__name__)
 MAX_BODY = 1024 * 1024
+# API responses never render a document or load external resources. UI CSP is
+# configured separately at the frontend serving boundary.
+API_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+LOCAL_HOST = re.compile(r"(?:localhost|127\.0\.0\.1)(?::[0-9]{1,5})?", re.ASCII)
 ERROR_CODES = {
     "unauthenticated", "invalid_credentials", "csrf_failed", "forbidden",
     "not_found", "rate_limited", "invalid_request", "revision_conflict",
@@ -62,7 +67,10 @@ def create_app(db=None, *, generation_provider=None, generation_timeout=30):
         is_audio = request.method == "POST" and request.url.path == "/studio/api/v1/audio/assets"
         maximum = MAX_AUDIO_BODY if is_audio else MAX_BODY
         lengths = request.headers.getlist("content-length")
-        if (len(lengths) > 1 or request.headers.get("transfer-encoding")
+        hosts = request.headers.getlist("host")
+        if len(hosts) != 1 or not LOCAL_HOST.fullmatch(hosts[0]):
+            response = error(request, 400, "invalid_request")
+        elif (len(lengths) > 1 or request.headers.get("transfer-encoding")
                 or (lengths and (not lengths[0].isascii() or not lengths[0].isdigit()
                                 or len(lengths[0]) > 10))):
             response = error(request, 400, "invalid_request")
@@ -84,6 +92,9 @@ def create_app(db=None, *, generation_provider=None, generation_timeout=30):
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = API_CSP
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
         return response
 
     @app.exception_handler(RequestValidationError)
@@ -94,7 +105,11 @@ def create_app(db=None, *, generation_provider=None, generation_timeout=30):
     async def http_error(request, exc):
         code = exc.detail if isinstance(exc.detail, str) and exc.detail in ERROR_CODES else {
             404: "not_found", 405: "method_not_allowed"}.get(exc.status_code, "request_failed")
-        return error(request, exc.status_code, code)
+        response = error(request, exc.status_code, code)
+        # Preserve protocol metadata without forwarding arbitrary exception headers.
+        if exc.status_code == 405 and exc.headers and "Allow" in exc.headers:
+            response.headers["Allow"] = exc.headers["Allow"]
+        return response
 
     @app.get("/studio/api/v1/health")
     def health():
