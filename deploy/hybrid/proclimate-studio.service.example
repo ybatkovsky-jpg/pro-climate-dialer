@@ -1,0 +1,16 @@
+[Unit]
+Description=Pro Climate Voice Scenario Studio plugin (hybrid)
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/pcl-hybrid
+EnvironmentFile=/opt/pcl-hybrid/.env
+ExecStart=/opt/pcl-hybrid/.venv/bin/python -m plugin_runtime serve studio
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=SSH tunnel from Studio to the voice plugin channel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+# Replace <VOICE_SSH_HOST> with the voice node. Key-based SSH from this host
+# to the voice host must work; PCL_PEERS["voice"] must use the same local port.
+ExecStart=/usr/bin/ssh -N -L 127.0.0.1:28000:127.0.0.1:8000 -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@<VOICE_SSH_HOST>
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

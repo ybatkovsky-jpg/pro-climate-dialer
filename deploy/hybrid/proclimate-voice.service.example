@@ -1,0 +1,19 @@
+[Unit]
+Description=Pro Climate voice plugin (hybrid)
+After=network.target freeswitch.service
+Wants=network.target
+
+[Service]
+Type=simple
+# The current single-operator staging deployment runs as root. Before wider
+# operation, create a dedicated service user with access to ESL, the private
+# state directory and the recording directory.
+User=root
+WorkingDirectory=/opt/ai-caller
+EnvironmentFile=/opt/ai-caller/.env
+ExecStart=/opt/ai-caller/venv/bin/python -m plugin_runtime serve voice
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
