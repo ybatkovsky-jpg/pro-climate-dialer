@@ -19,11 +19,20 @@ from .provider_contract import YANDEX, ProviderFailure, provider_boundary
 from .secret_config import require_secret
 
 
+DEFAULT_INSTRUCTIONS = (
+    "Ты автоматический голосовой помощник компании Про Климат. "
+    "Начни с короткого приветствия, говори по-русски естественно. "
+    "Один вопрос за раз. Уточняй потребность клиента. "
+    "Это испытание: не называй неподтверждённые цены, скидки, наличие, "
+    "не принимай заказы, не обещай звонок. Не произноси служебные теги."
+)
+
+
 class YandexDuplex:
     input_format = output_format = TELEPHONY_PCM
     capabilities = YANDEX
 
-    def __init__(self, folder, key, model, voice):
+    def __init__(self, folder, key, model, voice, instructions=None):
         if not isinstance(folder, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", folder):
             raise ValueError("explicit Yandex folder required")
         try:
@@ -34,11 +43,17 @@ class YandexDuplex:
             raise ValueError("explicit model identifier required")
         if not isinstance(voice, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", voice):
             raise ValueError("explicit compatible voice required")
+        if instructions is not None and (
+            not isinstance(instructions, str) or not instructions.strip()
+            or len(instructions) > 64_000
+        ):
+            raise ValueError("instructions must be 1-64000 characters")
         self.url = "wss://ai.api.cloud.yandex.net/v1/realtime/openai?" + urlencode({
             "model": f"gpt://{folder}/{model}"})
         self._key = key
         self.model = model
         self.voice = voice
+        self.instructions = instructions
 
     def credentials_ready(self):
         try:
@@ -50,13 +65,7 @@ class YandexDuplex:
     def config(self):
         session = {
             "type": "realtime",
-            "instructions": (
-                "Ты автоматический голосовой помощник компании Про Климат. "
-                "Начни с короткого приветствия, говори по-русски естественно. "
-                "Один вопрос за раз. Уточняй потребность клиента. "
-                "Это испытание: не называй неподтверждённые цены, скидки, наличие, "
-                "не принимай заказы, не обещай звонок. Не произноси служебные теги."
-            ),
+            "instructions": self.instructions or DEFAULT_INSTRUCTIONS,
             "output_modalities": ["audio"],
             "audio": {
                 "input": {"format": {"type": "audio/pcm", "rate": 8000},

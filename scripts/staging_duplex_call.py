@@ -46,6 +46,14 @@ async def run(args, *, observation=None):
         raise ValueError('unknown provider profile')
     if mode == 'yandex' and not getattr(args, 'confirm_paid_cloud', False):
         raise ValueError('explicit paid cloud confirmation required')
+    prompt = None
+    prompt_file = getattr(args, 'prompt_file', None)
+    if prompt_file:
+        if mode != 'yandex':
+            raise ValueError('--prompt-file is only supported for --mode yandex')
+        prompt = Path(prompt_file).read_text(encoding='utf-8')
+        if not prompt.strip() or len(prompt) > 64_000:
+            raise ValueError('prompt file must contain 1-64000 characters')
     password = validate_staging_config(os.environ, caller_id=args.caller_id,
                                        gateway=args.gateway, esl_port=args.esl_port)
     if observation is not None:
@@ -68,6 +76,7 @@ async def run(args, *, observation=None):
             os.environ.get("YC_REALTIME_FOLDER_ID") or os.environ.get("YC_FOLDER_ID"),
             os.environ.get("YC_REALTIME_API_KEY"),
             args.yandex_model, args.yandex_voice,
+            instructions=prompt,
         )
     if mode == "local":
         from tone.pipeline import StreamingCTCPipeline
@@ -253,7 +262,10 @@ def main():
     parser.add_argument("--state", required=True)
     add_budget_arguments(parser)
     parser.add_argument("--confirm-internal-test", action="store_true")
-    parser.add_argument("--confirm-commercial-module", action="store_true")
+    module = parser.add_mutually_exclusive_group()
+    module.add_argument("--confirm-commercial-module", action="store_true")
+    module.add_argument("--confirm-community-module", action="store_true",
+                        help="explicitly use the Community Edition of mod_audio_stream")
     parser.add_argument("--mode", choices=["probe", "local", "yandex"], default="probe")
     parser.add_argument("--scenario", choices=["free", "qualification"], default="free",
                         help="local speech benchmark or conservative scripted qualification")
@@ -267,6 +279,7 @@ def main():
     parser.add_argument("--voice", default="vivian")
     parser.add_argument("--yandex-model", help="explicit Realtime model, e.g. speech-realtime-max-tts-live/latest")
     parser.add_argument("--yandex-voice", help="voice compatible with selected Yandex model")
+    parser.add_argument("--prompt-file", help="UTF-8 system prompt file for --mode yandex")
     parser.add_argument("--confirm-paid-cloud", action="store_true", help="authorize paid Yandex session with test audio")
     args = parser.parse_args()
     store = ProviderStateStore(args.state)
@@ -320,8 +333,10 @@ def main():
         args.queue_job = job["job_id"]
         args.budget_period, args.tariff_revision, ceiling = job["budget_hold"]
         args.reserve_rub = format(Decimal(ceiling) / 1000000, "f")
-    if not (args.confirm_internal_test and args.confirm_commercial_module and args.caller_id and args.gateway):
-        parser.error("explicit internal test, licensed commercial module, caller ID and gateway required")
+    if not (args.confirm_internal_test and
+            (args.confirm_commercial_module or args.confirm_community_module) and
+            args.caller_id and args.gateway):
+        parser.error("explicit internal test, module confirmation, caller ID and gateway required")
     if not 1 <= args.esl_port <= 65535:
         parser.error("invalid ESL port")
     if args.catalog and args.scenario != "qualification":

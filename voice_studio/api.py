@@ -217,4 +217,36 @@ def scenario_router(store):
             return repo.approve_version(conn, user["user_id"], path_id(version_id),
                                         body.expected_digest, request.state.request_id)
 
+    @router.get("/versions/{version_id}/prompt")
+    def prompt(version_id: str, request: Request):
+        """Return a deterministic prompt compiled from an approved version."""
+        from .prompt_compiler import compile_prompt
+
+        with store.connection() as conn:
+            user = auth.principal(conn, request)
+            row = repo.scoped_version(conn, user["user_id"], path_id(version_id),
+                                      {"owner", "admin", "manager"})
+            if row["state"] != "text_approved":
+                raise HTTPException(409, "invalid_state")
+            graph = repo.verify_version(conn, row)
+            scenario = repo.scoped_scenario(conn, user["user_id"], row["scenario_id"])
+            payload = compile_prompt(
+                graph,
+                scenario_name=scenario["name"],
+                version=row["version"],
+                expected_digest=row["graph_digest"],
+            )
+            return {
+                "version_id": row["id"],
+                "scenario_id": row["scenario_id"],
+                "scenario_name": scenario["name"],
+                "version": row["version"],
+                "revision": row["draft_revision"],
+                "state": row["state"],
+                "graph_digest": row["graph_digest"],
+                "text_digest": row["text_digest"],
+                "prompt": payload["prompt"],
+                "prompt_sha256": payload["prompt_sha256"],
+            }
+
     return router

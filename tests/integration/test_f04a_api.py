@@ -107,3 +107,28 @@ def test_profiles_and_versions_scoped_and_pending(env):
             hb = signin(b,"dictor")
             assert b.get(url).status_code == 200
             assert b.post(P+"/voice-profiles",headers=hb,json={"org_id":org,"label":"No"}).status_code == 403
+
+
+def test_prompt_export_requires_an_approved_version(env):
+    db, org, owner, other, profile, other_profile = env
+    with TestClient(create_app(db), base_url="https://localhost") as a:
+        headers = signin(a)
+        sid = create(a, org, headers)["id"]
+        draft = patch(a, sid, profile, headers).json()
+        version = snapshot(a, draft, headers).json()
+
+        url = P + f"/versions/{version['id']}/prompt"
+        assert a.get(url).status_code == 409
+        approved = a.post(
+            P + f"/versions/{version['id']}/approve",
+            headers=headers,
+            json={"expected_digest": version["graph_digest"]},
+        )
+        assert approved.status_code == 200
+        response = a.get(url)
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["version_id"] == version["id"]
+        assert payload["state"] == "text_approved"
+        assert payload["prompt_sha256"]
+        assert "Test" in payload["prompt"]
