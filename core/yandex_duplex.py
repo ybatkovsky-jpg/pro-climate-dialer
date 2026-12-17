@@ -159,6 +159,11 @@ class YandexDuplex:
         discard_bytes = 0
         tail = b""
 
+        def clean_media_end(exc):
+            if isinstance(exc, BaseExceptionGroup):
+                return all(clean_media_end(item) for item in exc.exceptions)
+            return getattr(exc, "media_reason", None) == "media_closed"
+
         async def send_input():
             nonlocal input_bytes
             while True:
@@ -247,6 +252,12 @@ class YandexDuplex:
                 group.create_task(send_input())
                 group.create_task(receive_output())
                 group.create_task(watch_playback())
+        except BaseExceptionGroup as exc:
+            # A normal telephone hangup closes the media WebSocket without a
+            # transport failure. The handler still gets the ESL terminal event
+            # and releases the reservation; keep this path quiet.
+            if not clean_media_end(exc):
+                raise
         finally:
             await playback.close()
             # Close paths in the caller stop the media bridge; an actual

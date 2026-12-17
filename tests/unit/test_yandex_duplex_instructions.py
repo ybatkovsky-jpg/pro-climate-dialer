@@ -75,3 +75,30 @@ async def test_configure_waits_for_the_requested_voice_update():
     await provider.configure(ws)
     assert ws.received == 2
     assert ws.sent[0]["type"] == "session.update"
+
+
+async def test_converse_treats_a_normal_media_hangup_as_clean():
+    from core.freeswitch_media import MediaTransportError
+
+    class Media:
+        async def receive(self):
+            raise MediaTransportError("media_closed")
+
+        async def write(self, pcm):
+            raise AssertionError("unexpected audio")
+
+        async def flush(self):
+            raise AssertionError("unexpected flush")
+
+    class WS:
+        async def send_json(self, event):
+            assert event["type"] == "response.create"
+
+        async def receive(self):
+            await asyncio.Event().wait()
+
+    provider = YandexDuplex(
+        "folder", "offline-key", "speech-realtime-max-tts-live/latest", "sofia"
+    )
+    await provider.converse(WS(), Media())
+    assert provider.last_metrics["output_pcm_bytes"] == 0
