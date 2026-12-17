@@ -162,6 +162,12 @@ async def test_late_short_transcript_overrides_router_before_decision():
             "transcript": "Алло!",
         },
         *_speech_events("r2"),
+        # A transcript for the opening turn may arrive late. It must be
+        # discarded when speech for the next turn starts.
+        {
+            "type": "conversation.item.input_audio_transcription.completed",
+            "transcript": "Алло!",
+        },
         {"type": "input_audio_buffer.speech_started"},
         *_route_response_events("r3", "available", "c2"),
         {
