@@ -54,7 +54,7 @@ class YandexDuplex:
 
     def __init__(self, folder, key, model, voice, instructions=None, *,
                  echo_guard=False, end_call_tool=False, tools=None,
-                 vad_silence_ms=400):
+                 vad_silence_ms=400, speed=1.0):
         if not isinstance(folder, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", folder):
             raise ValueError("explicit Yandex folder required")
         try:
@@ -72,6 +72,9 @@ class YandexDuplex:
             raise ValueError("instructions must be 1-64000 characters")
         if type(vad_silence_ms) is not int or not 100 <= vad_silence_ms <= 2000:
             raise ValueError("vad_silence_ms must be 100-2000")
+        if (isinstance(speed, bool) or not isinstance(speed, (int, float))
+                or not 0.5 <= speed <= 2.0):
+            raise ValueError("speed must be 0.5-2.0")
         self.url = "wss://ai.api.cloud.yandex.net/v1/realtime/openai?" + urlencode({
             "model": f"gpt://{folder}/{model}"})
         self._key = key
@@ -82,6 +85,7 @@ class YandexDuplex:
         self.end_call_tool = end_call_tool
         self.tools = tools
         self.vad_silence_ms = vad_silence_ms
+        self.speed = float(speed)
         self.ended_outcome = None
 
     def credentials_ready(self):
@@ -103,7 +107,7 @@ class YandexDuplex:
                                              "threshold": 0.5,
                                              "silence_duration_ms": self.vad_silence_ms}},
                 "output": {"format": {"type": "audio/pcm", "rate": 8000},
-                           "voice": self.voice},
+                           "voice": self.voice, "speed": self.speed},
             },
             "max_output_tokens": 160,
             "tools": (list(self.tools) if self.tools is not None

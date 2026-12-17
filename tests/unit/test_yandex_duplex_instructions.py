@@ -17,6 +17,15 @@ def test_custom_instructions_reach_the_realtime_session():
     assert provider.config()["session"]["instructions"] == "Утверждённый промпт сценария."
 
 
+def test_live_tts_speed_reaches_the_realtime_session():
+    provider = YandexDuplex(
+        "folder", "offline-key", "speech-realtime-max-tts-live/latest", "sofia",
+        instructions="Проверка.",
+        speed=1.1,
+    )
+    assert provider.config()["session"]["audio"]["output"]["speed"] == 1.1
+
+
 def test_absent_instructions_keep_the_default_prompt():
     provider = YandexDuplex(
         "folder", "offline-key", "speech-realtime-max-tts-live/latest", "sofia"

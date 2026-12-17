@@ -47,6 +47,7 @@ class AuroraYandex(YandexDuplex):
             echo_guard=True,
             tools=dialogue.router_tools(),
             vad_silence_ms=700,
+            speed=1.1,
         )
 
     async def converse(self, ws, media):
