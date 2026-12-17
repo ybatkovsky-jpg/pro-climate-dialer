@@ -65,6 +65,36 @@ def test_signed_headers_cover_method_path_body_and_identity():
     assert len(headers["x-pcl-signature"]) == 64
 
 
+def test_rpc_cli_builds_client_from_env(monkeypatch):
+    import argparse
+    from plugin_runtime import __main__ as cli
+
+    seen = {}
+
+    class FakeClient:
+        @classmethod
+        def from_env(cls, plugin):
+            seen["caller_plugin"] = plugin
+            return cls()
+
+        async def rpc(self, plugin, method, params, *, peer=None, request_id=None):
+            seen.update(plugin=plugin, method=method, params=params, peer=peer)
+            return {"pong": True}
+
+    monkeypatch.setattr(cli, "ChannelClient", FakeClient)
+    args = argparse.Namespace(
+        peer="voice", plugin="voice", method="ping", params="{}"
+    )
+    assert cli._rpc(args) == 0
+    assert seen == {
+        "caller_plugin": "cli",
+        "plugin": "voice",
+        "method": "ping",
+        "params": {},
+        "peer": "voice",
+    }
+
+
 @pytest.mark.asyncio
 async def test_channel_rpc_and_info_round_trip():
     app = _build_app()

@@ -8,7 +8,7 @@ import sys
 
 from .client import ChannelClient
 from .config import config_path_from_env, load_plugins_config
-from .protocol import ChannelRemoteError, parse_peers_env
+from .protocol import ChannelRemoteError
 from .runner import serve_plugin, serve_profile
 
 
@@ -26,11 +26,7 @@ def _list(config_path: str | None) -> int:
 
 def _rpc(args: argparse.Namespace) -> int:
     try:
-        config = ChannelClient.from_env("cli")
-        peers = parse_peers_env()
-        if args.peer.startswith(("http://", "https://")):
-            peers[args.peer] = args.peer.rstrip("/")
-        client = ChannelClient(config, peers)
+        client = ChannelClient.from_env("cli")
         params = json.loads(args.params)
         if not isinstance(params, dict):
             raise ValueError("--params must be a JSON object")
