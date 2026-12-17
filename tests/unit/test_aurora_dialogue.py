@@ -191,6 +191,28 @@ def test_transcript_detects_objections_and_hard_stop():
     assert dialogue.classify_transcript("Откуда у вас мой номер?") == "number_source"
 
 
+def test_transcript_handles_negated_availability_and_goodbye():
+    dialogue = AuroraDialogue()
+    dialogue.handle_route("start")
+    assert dialogue.classify_transcript("Мне не удобно сейчас.") == "busy"
+    assert dialogue.classify_transcript("Так себе, но минутка есть.") == "mood_negative_available"
+    assert dialogue.classify_transcript("Так себе, если честно.") == "mood_negative"
+    assert dialogue.classify_transcript("Все политики одинаковые.") == "all_parties_same"
+    assert dialogue.classify_transcript("Удалите меня из списка.") == "do_not_call"
+    assert dialogue.classify_transcript("До свидания.") == "goodbye"
+    action = dialogue.handle_route("goodbye")
+    assert action.terminal and action.outcome == "completed"
+
+
+def test_low_mood_with_available_time_still_continues_the_scenario():
+    dialogue = AuroraDialogue()
+    dialogue.handle_route("start")
+    action = dialogue.handle_route("mood_negative_available")
+    assert MOOD_NEGATIVE in action.text
+    assert PARTY_INTRO in action.text
+    assert dialogue.stage == "interest"
+
+
 def test_acknowledgments_are_not_added_to_greeting_or_unknown():
     dialogue = AuroraDialogue()
     greeting = dialogue.handle_route("start")

@@ -193,6 +193,7 @@ INTENT_DESCRIPTIONS = {
     "can_interrupt_mood_negative": "Говорит, что настроение неважное, и одновременно спрашивает, можно ли его перебивать.",
     "mood_positive": "Говорит, что настроение хорошее, бодрое, отличное.",
     "mood_negative": "Говорит, что настроение плохое, так себе, неважное.",
+    "mood_negative_available": "Говорит, что настроение неважное, но минутка для разговора есть.",
     "discuss": "Хочет обсудить, подискутировать, поговорить, готов к беседе.",
     "program_question": "Задаёт общий вопрос о коммунизме, капитализме, идеологии или программе партии.",
     "unknown": "Ответ неясный, уклончивый или не относится ни к одному варианту.",
@@ -209,7 +210,8 @@ ALLOWED = {
     "startup": ("start", "do_not_call", "unknown"),
     "availability": ("available", "busy", "can_interrupt",
                      "can_interrupt_mood_negative", "mood_positive",
-                     "mood_negative", "discuss", "program_question", "goodbye",
+                     "mood_negative", "mood_negative_available", "discuss",
+                     "program_question", "goodbye",
                      "do_not_call", *OBJECTION_INTENTS, "unknown"),
     "interest": ("interested", "not_interested", "discuss", "program_question",
                  "can_interrupt", "can_interrupt_mood_negative", "goodbye",
@@ -365,6 +367,9 @@ class AuroraDialogue:
             return SpeechAction(PROGRAM_QUESTION)
 
         if self.stage == "availability":
+            if intent == "mood_negative_available":
+                self.stage = "interest"
+                return SpeechAction(f"{MOOD_NEGATIVE} {PARTY_INTRO}")
             if intent == "available":
                 self.stage = "interest"
                 return SpeechAction(PARTY_INTRO)
@@ -425,7 +430,8 @@ class AuroraDialogue:
 
         if any(phrase in text for phrase in (
             "больше не звон", "не звоните", "не надо звон", "не звонить",
-            "уберите мой номер", "удалите мой номер", "исключите",
+            "уберите мой номер", "удалите мой номер", "удалите меня",
+            "исключите", "не хочу больше звонков",
         )):
             return "do_not_call"
         if self.stage == "startup":
@@ -455,6 +461,11 @@ class AuroraDialogue:
                 or ("программ" in text and any(phrase in text for phrase in (
                     "расскаж", "подроб", "вопрос")))):
             return "program_question"
+        if any(phrase in text for phrase in (
+                "до свидания", "до встречи", "всего доброго",
+                "всего хорошего", "прощайте", "прощай",
+        )) or text in ("пока", "ну пока", "давай пока", "пока пока"):
+            return "goodbye"
 
         if "не интересуюсь политикой" in text or (
                 "политик" in text and "не интерес" in text):
@@ -467,7 +478,7 @@ class AuroraDialogue:
         if ("ссср" in text or "советский союз" in text) and any(
                 phrase in text for phrase in ("развал", "распал", "прекратил")):
             return "ussr_collapsed"
-        if ("партии" in text and "одинаков" in text):
+        if (("партии" in text or "политики" in text) and "одинаков" in text):
             return "all_parties_same"
         if "предпринимател" in text:
             return "entrepreneur"
@@ -490,7 +501,8 @@ class AuroraDialogue:
             return "revolution_question"
 
         negative = any(phrase in text for phrase in (
-            "не интерес", "не хочу", "не надо", "неудобно", "не сейчас",
+            "не интерес", "не хочу", "не надо", "неудобно", "не удобно",
+            "не очень удобно", "не сейчас",
             "занят", "не могу", "не готов", "не буду", "нет времени",
         ))
         bare_no = self._has_word(text, "нет")
@@ -501,6 +513,17 @@ class AuroraDialogue:
         )) or self._has_word(text, "да")
 
         if self.stage == "availability":
+            explicit_time = (
+                any(phrase in text for phrase in (
+                    "есть минутка", "минутка есть", "найдется минутка",
+                    "слушаю", "удобно"
+                ))
+                or self._has_word(text, "да")
+            )
+            if explicit_time and not negative and not bare_no:
+                if any(phrase in text for phrase in ("так себе", "не очень", "плох")):
+                    return "mood_negative_available"
+                return "available"
             if any(phrase in text for phrase in ("так себе", "не очень", "плох")):
                 return "mood_negative"
             if not negative and not bare_no and any(
@@ -529,7 +552,7 @@ class AuroraDialogue:
         if intent in ("start", "unknown", "do_not_call", "goodbye", "mood_positive",
                       "mood_negative", "can_interrupt", "robot", "prank", "busy",
                       "no_time", "not_interested", "not_interested_politics",
-                      "can_interrupt_mood_negative"):
+                      "can_interrupt_mood_negative", "mood_negative_available"):
             return ""
         if intent == "available":
             pool = ("Отлично!", "Ага, поняла!", "Очень хорошо!")
