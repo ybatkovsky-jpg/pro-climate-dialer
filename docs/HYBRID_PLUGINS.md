@@ -239,7 +239,9 @@ Yandex Realtime и старые YAML-сценарии из `config/scenarios`. �
 | `DIALER_BUDGET_PERIOD`, `DIALER_TARIFF_REVISION`, `DIALER_RESERVE_RUB` | обязательные параметры бюджета, которые передаются старому агенту |
 
 Старый агент также требует в окружении `CALLER_ID`, `ESL_PASSWORD`,
-`YC_REALTIME_*`/`YC_API_KEY` и рабочий SIP-профиль FreeSWITCH. Каталог
+`YC_REALTIME_*`/`YC_API_KEY`, модель Realtime API (по умолчанию
+`speech-realtime-max-tts-live`; переопределяется `YANDEX_REALTIME_MODEL`) и
+рабочий SIP-профиль FreeSWITCH. Каталог
 состояния должен быть приватным (`0700` для каталога, `0600` для файла);
 адаптер инициализирует состояние сам. Приватную директорию и права
 проверяет существующий `private_storage`, поэтому неверные права приведут

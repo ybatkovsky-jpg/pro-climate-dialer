@@ -76,7 +76,10 @@ SPEECHKIT_TTS_API_KEY = os.getenv("YC_API_KEY", os.getenv("YANDEX_API_KEY", ""))
 SPEECHKIT_TTS_FOLDER_ID = os.getenv("YC_FOLDER_ID", os.getenv("YANDEX_FOLDER_ID", ""))
 
 # Realtime API settings
-REALTIME_MODEL = "speech-realtime-250923"
+# Yandex retired the 2025/2026-05 models; the current accessible model is
+# speech-realtime-max-tts-live. Keep the old behavior configurable for an
+# explicitly approved fallback/rollback.
+REALTIME_MODEL = os.getenv("YANDEX_REALTIME_MODEL", "speech-realtime-max-tts-live")
 REALTIME_VOICE = "jane"
 REALTIME_ROLE = ""  # Deprecated: Yandex Realtime API no longer supports role/emotion parameter
 REALTIME_RATE = 8000  # 8kHz for telephony
