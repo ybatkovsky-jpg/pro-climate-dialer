@@ -36,6 +36,12 @@ def _route_events(response_id, transcript, model_intent, call_id):
             "type": "conversation.item.input_audio_transcription.completed",
             "transcript": transcript,
         },
+        *_route_response_events(response_id, model_intent, call_id),
+    ]
+
+
+def _route_response_events(response_id, model_intent, call_id):
+    return [
         {"type": "response.created", "response": {"id": response_id}},
         {
             "type": "response.function_call_arguments.done",
@@ -145,3 +151,46 @@ async def test_converse_uses_transcript_hints_acknowledgments_and_finishes():
         "Поняла вас." in text and "До свидания!" in text
         for text in instructions
     )
+
+
+async def test_late_short_transcript_overrides_router_before_decision():
+    events = [
+        {"type": "input_audio_buffer.speech_started"},
+        *_route_response_events("r1", "start", "c1"),
+        {
+            "type": "conversation.item.input_audio_transcription.completed",
+            "transcript": "Алло!",
+        },
+        *_speech_events("r2"),
+        {"type": "input_audio_buffer.speech_started"},
+        *_route_response_events("r3", "available", "c2"),
+        {
+            "type": "conversation.item.input_audio_transcription.completed",
+            "transcript": "Нет.",
+        },
+        *_speech_events("r4"),
+    ]
+
+    ws = _WS(events)
+    controller = AuroraYandex(
+        "folder", "offline-key",
+        "speech-realtime-max-tts-live/latest", "sofia",
+        dialogue=AuroraDialogue(),
+    )
+    await controller.converse(ws, _Media())
+
+    assert controller.ended_outcome == "busy"
+    assert controller.last_metrics["route_intents"] == ["start", "busy"]
+    trace = controller.last_metrics["route_trace"]
+    assert trace[1]["model_intent"] == "available"
+    assert trace[1]["transcript"] == "Нет."
+    assert trace[1]["transcript_hint"] == "busy"
+    assert trace[1]["used_intent"] == "busy"
+
+    instructions = [
+        event["session"]["instructions"]
+        for event in ws.sent
+        if event["type"] == "session.update"
+    ]
+    assert any("Не буду отвлекать" in text for text in instructions)
+    assert not any("Коммунистическая партия" in text for text in instructions)

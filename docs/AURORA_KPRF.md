@@ -16,6 +16,8 @@ The controller is deterministic, but it is not a fixed script:
 
 * a caller «да» or «интересно» is recognised from the ASR transcript as a
   fallback for known router weaknesses;
+* a short answer can trigger the router before its transcript is published; the
+  controller waits briefly for the transcript before applying that fallback;
 * objections use the prepared answers from the approved scenario;
 * meta questions such as «Тебя можно перебивать?», «Я хочу подискутировать» and
   «Чем коммунизм лучше капитализма?» have explicit branches;
@@ -88,6 +90,10 @@ Relevant offline tests:
   transcript override, acknowledgements, final farewell and terminal outcome;
 * `tests/unit/test_yandex_duplex_instructions.py` — provider config, VAD,
   voice and speed.
+
+Call metrics include a `route_trace` with the router intent, transcript hint,
+used intent and transcript readiness, plus the assistant transcripts Yandex
+returned. The staging log is private; do not publish it.
 
 A staged live call still requires a consented test number. Recordings and
 transcripts from test calls belong in local private artifacts, outside Git.

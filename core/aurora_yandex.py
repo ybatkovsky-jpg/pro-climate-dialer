@@ -65,11 +65,13 @@ class AuroraYandex(YandexDuplex):
         user_transcripts = 0
         assistant_transcripts = 0
         route_intents = []
+        route_trace = []
         current_response = None
         route_call = None
         speech_action = None
         audio_tail = b""
         last_user_transcript = ""
+        assistant_texts = []
 
         async def send_input():
             nonlocal input_bytes, dropped_input_bytes, mode, listen_after
@@ -92,6 +94,7 @@ class AuroraYandex(YandexDuplex):
             nonlocal user_transcripts, assistant_transcripts
             nonlocal current_response, route_call, speech_action, audio_tail
             nonlocal last_user_transcript
+            transcript_ready = False
             while True:
                 event = await self.event(ws)
                 kind = event["type"]
@@ -99,6 +102,9 @@ class AuroraYandex(YandexDuplex):
                     continue
                 if kind == "input_audio_buffer.speech_started":
                     # Half-duplex: input is gated during scripted speech.
+                    # A new utterance must not reuse the previous ASR result.
+                    last_user_transcript = ""
+                    transcript_ready = False
                     continue
                 if kind == "response.created":
                     identifier = event.get("response", {}).get("id")
@@ -138,10 +144,12 @@ class AuroraYandex(YandexDuplex):
                     if isinstance(event.get("transcript"), str):
                         user_transcripts += 1
                         last_user_transcript = event["transcript"]
+                        transcript_ready = True
                     continue
                 if kind == "response.output_audio_transcript.done":
                     if isinstance(event.get("transcript"), str):
                         assistant_transcripts += 1
+                        assistant_texts.append(event["transcript"])
                     continue
                 if kind == "response.output_audio.delta":
                     if (mode == "speak" and current_response is not None
@@ -165,14 +173,50 @@ class AuroraYandex(YandexDuplex):
                         raise ConnectionError("Yandex response did not complete")
                     current_response = None
                     if mode == "listen":
-                        intent = route_call["intent"] if route_call else "unknown"
+                        if not transcript_ready:
+                            # A short word such as «нет» can reach the router
+                            # before its ASR transcript is published. Wait for
+                            # that transcript briefly instead of trusting a
+                            # stale/unclassified route decision.
+                            deadline = loop.time() + 0.9
+                            while not transcript_ready:
+                                remaining = deadline - loop.time()
+                                if remaining <= 0:
+                                    break
+                                try:
+                                    wait_event = await asyncio.wait_for(
+                                        self.event(ws), remaining
+                                    )
+                                except asyncio.TimeoutError:
+                                    break
+                                wait_kind = wait_event.get("type")
+                                if wait_kind == "input_audio_buffer.speech_started":
+                                    last_user_transcript = ""
+                                    transcript_ready = False
+                                elif wait_kind == (
+                                    "conversation.item.input_audio_transcription.completed"
+                                ):
+                                    if isinstance(wait_event.get("transcript"), str):
+                                        user_transcripts += 1
+                                        last_user_transcript = wait_event["transcript"]
+                                        transcript_ready = True
+                        model_intent = route_call["intent"] if route_call else "unknown"
                         transcript_intent = (
                             self.dialogue.classify_transcript(last_user_transcript)
-                            if last_user_transcript else None
+                            if transcript_ready and last_user_transcript else None
                         )
+                        intent = model_intent
                         if transcript_intent is not None:
                             intent = transcript_intent
+                        route_trace.append({
+                            "transcript": last_user_transcript,
+                            "transcript_ready": transcript_ready,
+                            "model_intent": model_intent,
+                            "transcript_hint": transcript_intent,
+                            "used_intent": intent,
+                        })
                         last_user_transcript = ""
+                        transcript_ready = False
                         call_id = route_call.get("call_id") if route_call else ""
                         if call_id:
                             await asyncio.wait_for(ws.send_json({
@@ -263,8 +307,10 @@ class AuroraYandex(YandexDuplex):
                 "output_pcm_bytes": output_bytes,
                 "responses": responses,
                 "route_intents": route_intents,
+                "route_trace": route_trace,
                 "user_transcripts": user_transcripts,
                 "assistant_transcripts": assistant_transcripts,
+                "assistant_texts": assistant_texts,
                 "ended_outcome": self.ended_outcome,
                 "opt_out": self.last_opt_out,
                 "playback": playback.metrics_summary(),
