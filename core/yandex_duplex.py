@@ -53,7 +53,8 @@ class YandexDuplex:
     capabilities = YANDEX
 
     def __init__(self, folder, key, model, voice, instructions=None, *,
-                 echo_guard=False, end_call_tool=False):
+                 echo_guard=False, end_call_tool=False, tools=None,
+                 vad_silence_ms=400):
         if not isinstance(folder, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", folder):
             raise ValueError("explicit Yandex folder required")
         try:
@@ -69,6 +70,8 @@ class YandexDuplex:
             or len(instructions) > 64_000
         ):
             raise ValueError("instructions must be 1-64000 characters")
+        if type(vad_silence_ms) is not int or not 100 <= vad_silence_ms <= 2000:
+            raise ValueError("vad_silence_ms must be 100-2000")
         self.url = "wss://ai.api.cloud.yandex.net/v1/realtime/openai?" + urlencode({
             "model": f"gpt://{folder}/{model}"})
         self._key = key
@@ -77,6 +80,8 @@ class YandexDuplex:
         self.instructions = instructions
         self.echo_guard = echo_guard
         self.end_call_tool = end_call_tool
+        self.tools = tools
+        self.vad_silence_ms = vad_silence_ms
         self.ended_outcome = None
 
     def credentials_ready(self):
@@ -95,12 +100,14 @@ class YandexDuplex:
                 "input": {"format": {"type": "audio/pcm", "rate": 8000},
                           "languages": ["ru-RU"],
                           "turn_detection": {"type": "server_vad",
-                                             "threshold": 0.5, "silence_duration_ms": 400}},
+                                             "threshold": 0.5,
+                                             "silence_duration_ms": self.vad_silence_ms}},
                 "output": {"format": {"type": "audio/pcm", "rate": 8000},
                            "voice": self.voice},
             },
             "max_output_tokens": 160,
-            "tools": [END_CALL_TOOL] if self.end_call_tool else [],
+            "tools": (list(self.tools) if self.tools is not None
+                      else ([END_CALL_TOOL] if self.end_call_tool else [])),
         }
         if self.model.split("/")[0] == "speech-realtime-max-tts-live":
             session["reasoning"] = {"effort": "none"}

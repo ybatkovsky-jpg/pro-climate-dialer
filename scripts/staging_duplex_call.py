@@ -71,15 +71,26 @@ async def run(args, *, observation=None):
     yandex = None
     yandex_ws = None
     if mode == "yandex":
-        from core.yandex_duplex import YandexDuplex
-        yandex = YandexDuplex(
-            os.environ.get("YC_REALTIME_FOLDER_ID") or os.environ.get("YC_FOLDER_ID"),
-            os.environ.get("YC_REALTIME_API_KEY"),
-            args.yandex_model, args.yandex_voice,
-            instructions=prompt,
-            echo_guard=True,
-            end_call_tool=bool(prompt),
-        )
+        folder = os.environ.get("YC_REALTIME_FOLDER_ID") or os.environ.get("YC_FOLDER_ID")
+        if getattr(args, "dialogue", "prompt") == "aurora":
+            from core.aurora_dialogue import AuroraDialogue
+            from core.aurora_yandex import AuroraYandex
+            yandex = AuroraYandex(
+                folder,
+                os.environ.get("YC_REALTIME_API_KEY"),
+                args.yandex_model, args.yandex_voice,
+                dialogue=AuroraDialogue(number_source=getattr(args, "number_source", "") or ""),
+            )
+        else:
+            from core.yandex_duplex import YandexDuplex
+            yandex = YandexDuplex(
+                folder,
+                os.environ.get("YC_REALTIME_API_KEY"),
+                args.yandex_model, args.yandex_voice,
+                instructions=prompt,
+                echo_guard=True,
+                end_call_tool=bool(prompt),
+            )
     if mode == "local":
         from tone.pipeline import StreamingCTCPipeline
         from core.tone_streaming import ToneStreamingSTT
@@ -291,6 +302,10 @@ def main():
     parser.add_argument("--yandex-model", help="explicit Realtime model, e.g. speech-realtime-max-tts-live/latest")
     parser.add_argument("--yandex-voice", help="voice compatible with selected Yandex model")
     parser.add_argument("--prompt-file", help="UTF-8 system prompt file for --mode yandex")
+    parser.add_argument("--dialogue", choices=["prompt", "aurora"], default="prompt",
+                        help="yandex dialogue controller; aurora uses deterministic stages")
+    parser.add_argument("--number-source",
+                        help="truthful answer to 'where did you get my number?' for --dialogue aurora")
     parser.add_argument("--confirm-paid-cloud", action="store_true", help="authorize paid Yandex session with test audio")
     args = parser.parse_args()
     store = ProviderStateStore(args.state)
@@ -356,6 +371,8 @@ def main():
         parser.error("qualification is only wired for the local profile")
     if args.mode == "yandex" and not all((args.yandex_model, args.yandex_voice, args.confirm_paid_cloud)):
         parser.error("Yandex requires explicit model, compatible voice and --confirm-paid-cloud")
+    if args.dialogue == "aurora" and args.prompt_file:
+        parser.error("--prompt-file cannot be combined with --dialogue aurora")
     if args.mode == "local" and not all((args.tone_dir, args.llm_model, args.tts_model)):
         parser.error("local mode requires all three installed models")
     try:
