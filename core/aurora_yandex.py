@@ -212,12 +212,15 @@ class AuroraYandex(YandexDuplex):
                             raise ValueError("truncated Yandex PCM sample")
                         playback.submit(audio_tail)
                         audio_tail = b""
-                    while playback.pending_bytes > 0:
-                        await asyncio.sleep(0.02)
-                    await asyncio.sleep(0.3)
                     if speech_action is not None and speech_action.terminal:
+                        while playback.pending_bytes > 0:
+                            await asyncio.sleep(0.02)
+                        await asyncio.sleep(0.25)
                         self.ended_outcome = speech_action.outcome
                         raise _DialogueFinished(speech_action.outcome)
+                    # Let Yandex learn the next router instructions while the
+                    # final scripted audio is still draining. This shortens the
+                    # deaf window before the caller's answer can be accepted.
                     await asyncio.wait_for(ws.send_json({
                         "type": "session.update",
                         "session": {
@@ -226,9 +229,11 @@ class AuroraYandex(YandexDuplex):
                             "tools": self.dialogue.router_tools(),
                         },
                     }), 2)
-                    await asyncio.sleep(0.2)
+                    while playback.pending_bytes > 0:
+                        await asyncio.sleep(0.02)
+                    await asyncio.sleep(0.25)
                     mode = "listen"
-                    listen_after = loop.time() + 0.25
+                    listen_after = loop.time()
                     speech_action = None
                     route_call = None
                     continue
