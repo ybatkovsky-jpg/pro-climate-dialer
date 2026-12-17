@@ -42,8 +42,10 @@ from pathlib import Path
 from dotenv import load_dotenv
 import aiohttp
 
+PROJECT_ROOT = Path(__file__).resolve().parent
+
 # v8: Add scenario engine and humanizer to path
-sys.path.insert(0, '/opt/ai-caller')
+sys.path.insert(0, str(PROJECT_ROOT))
 from core.legacy_media import PCMFrameBuffer, ResponseMailbox
 from core.legacy_esl import LegacyESLClient
 from core.legacy_call_session import run_one_call
@@ -55,7 +57,7 @@ from scenarios.poap import POAPScenario
 from humanizer.humanizer import Humanizer
 from humanizer.presets import HumanizerConfig
 
-load_dotenv("/opt/ai-caller/.env")
+load_dotenv(PROJECT_ROOT / ".env")
 
 # --- Config ---
 ESL_HOST = "127.0.0.1"
@@ -1085,7 +1087,9 @@ class CallHandler:
 # ============================================================
 # Explicit isolated staging session (not an unattended dialer)
 # ============================================================
-async def run_agent(phone, state_path, budget_hold):
+async def run_agent(phone, state_path, budget_hold, scenario="cold_call"):
+    if not isinstance(scenario, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scenario):
+        raise ValueError("invalid scenario name")
     from core.recording_validation import require_private_directory
     require_private_directory(RECORDINGS_DIR, create=True)
     store = ProviderStateStore(state_path)
@@ -1096,7 +1100,9 @@ async def run_agent(phone, state_path, budget_hold):
         await esl.subscribe_events()
         session_uuid = await run_one_call(
             esl, store, phone, CALLER_ID, SIP_PROFILE,
-            lambda uuid: CallHandler(esl, uuid, caller_number=phone),
+            lambda uuid: CallHandler(
+                esl, uuid, caller_number=phone, call_data={"scenario": scenario}
+            ),
             timeout_s=180, budget_hold=budget_hold,
         )
         log.info("[STAGING] Confirmed terminal session %s", session_uuid[:8])
@@ -1113,6 +1119,8 @@ def main():
     actions.add_argument("--call", metavar="PHONE", help="explicit authorized internal test number")
     parser.add_argument("--state", required=True, help="dedicated local SQLite file")
     parser.add_argument("--confirm-internal-test", action="store_true")
+    parser.add_argument("--scenario", default="cold_call",
+                        help="legacy YAML scenario name (default: cold_call)")
     add_budget_arguments(parser)
     args = parser.parse_args()
     store = ProviderStateStore(args.state)
@@ -1125,6 +1133,8 @@ def main():
         return
     if not args.confirm_internal_test:
         parser.error("--call requires --confirm-internal-test")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.scenario):
+        parser.error("--scenario must match [A-Za-z0-9_-]{1,64}")
     try:
         from core.secret_config import require_secret
         require_secret("CALLER_ID", CALLER_ID)
@@ -1135,7 +1145,7 @@ def main():
     except (ValueError, RuntimeError) as exc:
         parser.error(str(exc))
     try:
-        asyncio.run(run_agent(args.call, args.state, budget_hold))
+        asyncio.run(run_agent(args.call, args.state, budget_hold, args.scenario))
     except KeyboardInterrupt:
         log.warning("Interrupted; reconcile the durable reservation before any new call")
         raise SystemExit(2) from None

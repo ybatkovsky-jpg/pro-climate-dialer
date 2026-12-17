@@ -13,7 +13,7 @@ plugins:
 
   voice:
     app: "plugins.voice:create_app"
-    description: "Voice and telephony core: middleware API, ESL, Yandex Realtime"
+    description: "Voice/telephony core: middleware API, ESL, legacy v8 call adapter, Yandex Realtime"
     host_env: APP_HOST
     host: 127.0.0.1
     port_env: APP_PORT
