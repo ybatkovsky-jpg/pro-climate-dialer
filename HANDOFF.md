@@ -62,6 +62,19 @@ Do not simply return to the earlier prompt-only dialogue: it ignored branches
 and was unreliable. Improvisation does not solve the audio problem either —
 the bot still cannot hear a caller who talks over it (no barge-in/AEC yet).
 
+### Feasibility probe (text-only, same Yandex model)
+
+Two exploratory prompts (a debate question and a refusal) were run with the
+same Yandex model in text-only mode, explicit allowed theses and explicit
+rules. The wording and discussion were much more alive than the prepared
+script. But the model still violated constraints: in a follow-up about why
+capitalism is not eternal it introduced an argument about «кризисы
+перепроизводства» that was not in the approved list, and on a normal refusal
+it offered to end the conversation instead of continuing gently. Therefore
+pure LLM improvisation is not safe yet; it needs code-enforced facts,
+post-generation checks and code-controlled transitions. This supports the
+hybrid approach above rather than simply giving the model the full prompt.
+
 ## Useful files
 
 - `core/aurora_dialogue.py`, `core/aurora_yandex.py`
