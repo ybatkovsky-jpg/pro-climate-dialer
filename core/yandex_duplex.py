@@ -173,7 +173,10 @@ class YandexDuplex:
 
     async def converse(self, ws, media):
         """One session; provider VAD interrupts audio, not inbound capture."""
-        playback = AudioPlayback(media.write, max_bytes=128000, timeout=2)
+        # A single LiveTTS response can be much longer than the 8 s that fit
+        # into 128 KB of 8 kHz PCM; the provider streams it faster than
+        # real-time playback, so keep enough headroom for a full reply.
+        playback = AudioPlayback(media.write, max_bytes=512000, timeout=2)
         playback.start()
         self.ended_outcome = None
         active_id = None
