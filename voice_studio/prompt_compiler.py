@@ -32,6 +32,7 @@ INTENT_LABELS = {
     "question": "у клиента есть вопрос",
     "callback": "клиент просит перезвонить",
     "call_later": "клиент просит перезвонить позже",
+    "area_provided": "клиент явно назвал числом площадь помещения",
     "busy": "клиенту неудобно говорить",
     "no_time": "клиенту неудобно говорить",
     "expensive": "клиент считает предложение дорогим",
@@ -148,6 +149,12 @@ def compile_prompt(graph: Graph, *, scenario_name: str, version: int,
         "ответе, затем дождись ответа."
     )
     lines.append(
+        "Если ответ клиента уклончивый или не содержит запрошенных данных "
+        "(например, «ну, блин», «не знаю»), не считай вопрос отвеченным и не "
+        "переходи к завершению: используй предусмотренный сценарием резервный "
+        "переход и уточни вопрос."
+    )
+    lines.append(
         f"Лимиты сценария: не более {limits.max_turns} реплик, не дольше "
         f"{limits.max_duration_s} секунд, не более {limits.max_node_visits} "
         "посещений одного шага."
@@ -185,7 +192,9 @@ def compile_prompt(graph: Graph, *, scenario_name: str, version: int,
                     for item in sorted(node.captures, key=lambda c: (c.field, c.type))
                 )
                 lines.append(
-                    f"  - По возможности уточни и учти в контексте разговора поля: {captures}."
+                    f"  - Поля {captures} должны быть явно названы клиентом. Пока они "
+                    "не названы, не переходи по маршруту, который требует их заполнения; "
+                    "используй резервный переход и уточни вопрос."
                 )
         elif isinstance(node, End):
             label = OUTCOME_LABELS.get(node.outcome, node.outcome)

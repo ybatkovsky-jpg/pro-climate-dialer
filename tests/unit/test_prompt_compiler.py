@@ -58,6 +58,8 @@ def test_prompt_contains_flow_routes_limits_and_capture():
     assert "end_call" in prompt
     assert "outcome=`completed`" in prompt
     assert "Не пропускай шаги" in prompt
+    assert "ну, блин" in prompt
+    assert "Поля area (number) должны быть явно названы" in prompt
     assert compiled["graph_digest"] == "a" * 64
     assert len(compiled["prompt_sha256"]) == 64
 
