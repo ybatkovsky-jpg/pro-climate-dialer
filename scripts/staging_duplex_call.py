@@ -22,6 +22,7 @@ from core.telephony_contract import validate_staging_config
 from core.recording_validation import require_private_directory, prepare_recording, recording_ack
 from core.staging_budget_args import add_budget_arguments, budget_from_args
 from core.provider_contract import validate_profile, failure_reason, ProviderFailure
+from core.do_not_call import add_number, is_blocked
 
 
 async def audio_probe(media):
@@ -46,6 +47,12 @@ async def run(args, *, observation=None):
         raise ValueError('unknown provider profile')
     if mode == 'yandex' and not getattr(args, 'confirm_paid_cloud', False):
         raise ValueError('explicit paid cloud confirmation required')
+    do_not_call_file = Path(
+        getattr(args, 'do_not_call_file', None)
+        or Path(args.state).with_suffix('.do-not-call.json')
+    )
+    if getattr(args, "call", None) and is_blocked(do_not_call_file, args.call):
+        raise RuntimeError('number is in the do-not-call list')
     prompt = None
     prompt_file = getattr(args, 'prompt_file', None)
     if prompt_file:
@@ -168,6 +175,10 @@ async def run(args, *, observation=None):
                         print(json.dumps(getattr(yandex, "last_metrics", {}),
                                          ensure_ascii=False), flush=True)
                     if yandex.ended_outcome:
+                        if getattr(yandex, "last_opt_out", False):
+                            await asyncio.to_thread(
+                                add_number, do_not_call_file, args.call
+                            )
                         await asyncio.sleep(0.2)
                         reply = await esl.api(f"uuid_kill {self.uuid}")
                         if not reply.strip().startswith("+OK"):
@@ -306,6 +317,8 @@ def main():
                         help="yandex dialogue controller; aurora uses deterministic stages")
     parser.add_argument("--number-source",
                         help="truthful answer to 'where did you get my number?' for --dialogue aurora")
+    parser.add_argument("--do-not-call-file",
+                        help="private JSON suppression list; defaults to <state>.do-not-call.json")
     parser.add_argument("--confirm-paid-cloud", action="store_true", help="authorize paid Yandex session with test audio")
     args = parser.parse_args()
     store = ProviderStateStore(args.state)
