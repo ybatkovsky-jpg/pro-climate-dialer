@@ -142,6 +142,12 @@ def compile_prompt(graph: Graph, *, scenario_name: str, version: int,
         "используй резервный переход. Не повторяй один и тот же вопрос бесконечно."
     )
     lines.append(
+        "Не пропускай шаги и не задавай два вопроса подряд. После каждого вопроса "
+        "остановись и дождись ответа клиента. Если текущий шаг — утверждение, а "
+        "следующий — вопрос, произнеси утверждение и задай этот вопрос в одном "
+        "ответе, затем дождись ответа."
+    )
+    lines.append(
         f"Лимиты сценария: не более {limits.max_turns} реплик, не дольше "
         f"{limits.max_duration_s} секунд, не более {limits.max_node_visits} "
         "посещений одного шага."
@@ -187,7 +193,8 @@ def compile_prompt(graph: Graph, *, scenario_name: str, version: int,
             suffix = f" Скажи: «{text}»." if text else ""
             lines.append(
                 f"- `{node.id}` — заверши разговор с результатом `{node.outcome}` "
-                f"({label}).{suffix}"
+                f"({label}).{suffix} После финальной фразы вызови `end_call` "
+                f"с outcome=`{node.outcome}`."
             )
         else:  # pragma: no cover - the strict Graph union prevents this
             raise ValueError("unknown scenario node type")
@@ -212,6 +219,10 @@ def compile_prompt(graph: Graph, *, scenario_name: str, version: int,
     lines.append(
         "Если клиент не хочет продолжать разговор, не спорь и заверши его по "
         "соответствующему шагу сценария."
+    )
+    lines.append(
+        "Для завершения звонка используй инструмент `end_call(outcome)`. Вызывай "
+        "его только после финальной фразы завершающего шага сценария."
     )
     prompt = "\n".join(lines).strip() + "\n"
     return {

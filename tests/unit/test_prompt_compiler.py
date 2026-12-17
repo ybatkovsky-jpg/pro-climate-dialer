@@ -55,6 +55,9 @@ def test_prompt_contains_flow_routes_limits_and_capture():
     assert "не дольше 90 секунд" in prompt
     assert "opt_out" not in prompt  # internal labels are not exposed
     assert "больше не звонить" in prompt
+    assert "end_call" in prompt
+    assert "outcome=`completed`" in prompt
+    assert "Не пропускай шаги" in prompt
     assert compiled["graph_digest"] == "a" * 64
     assert len(compiled["prompt_sha256"]) == 64
 

@@ -37,6 +37,19 @@ def test_instructions_length_limit():
         )
 
 
+def test_end_call_tool_is_opt_in():
+    provider = YandexDuplex(
+        "folder", "offline-key", "speech-realtime-max-tts-live/latest", "sofia"
+    )
+    assert provider.config()["session"]["tools"] == []
+    provider = YandexDuplex(
+        "folder", "offline-key", "speech-realtime-max-tts-live/latest", "sofia",
+        end_call_tool=True,
+    )
+    tools = provider.config()["session"]["tools"]
+    assert tools[0]["name"] == "end_call"
+
+
 class _FakeWS:
     def __init__(self, events):
         self.incoming = asyncio.Queue()
@@ -102,3 +115,45 @@ async def test_converse_treats_a_normal_media_hangup_as_clean():
     )
     await provider.converse(WS(), Media())
     assert provider.last_metrics["output_pcm_bytes"] == 0
+
+
+async def test_end_call_tool_finishes_conversation_after_playback():
+    class Media:
+        async def receive(self):
+            await asyncio.Event().wait()
+
+        async def write(self, pcm):
+            raise AssertionError("unexpected audio")
+
+        async def flush(self):
+            raise AssertionError("unexpected flush")
+
+    class WS:
+        def __init__(self):
+            self.incoming = asyncio.Queue()
+            for event in [
+                {"type": "response.created", "response": {"id": "r1"}},
+                {"type": "response.function_call_arguments.done",
+                 "name": "end_call", "arguments": json.dumps({"outcome": "completed"})},
+                {"type": "response.output_item.done",
+                 "item": {"type": "function_call", "name": "end_call",
+                          "arguments": json.dumps({"outcome": "completed"})}},
+                {"type": "response.done",
+                 "response": {"id": "r1", "status": "completed"}},
+            ]:
+                self.incoming.put_nowait(event)
+
+        async def send_json(self, event):
+            assert event["type"] == "response.create"
+
+        async def receive(self):
+            event = await self.incoming.get()
+            return SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps(event))
+
+    provider = YandexDuplex(
+        "folder", "offline-key", "speech-realtime-max-tts-live/latest", "sofia",
+        end_call_tool=True,
+    )
+    await provider.converse(WS(), Media())
+    assert provider.ended_outcome == "completed"
+    assert provider.last_metrics["ended_outcome"] == "completed"

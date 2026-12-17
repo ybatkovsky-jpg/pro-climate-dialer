@@ -27,12 +27,33 @@ DEFAULT_INSTRUCTIONS = (
     "не принимай заказы, не обещай звонок. Не произноси служебные теги."
 )
 
+END_CALL_TOOL = {
+    "type": "function",
+    "name": "end_call",
+    "description": "Завершить телефонный звонок после финальной фразы сценария.",
+    "parameters": {
+        "type": "object",
+        "properties": {"outcome": {"type": "string"}},
+        "required": ["outcome"],
+        "additionalProperties": False,
+    },
+}
+
+
+class EndCallRequested(Exception):
+    """Internal signal: the model finished the scenario and asked to hang up."""
+
+    def __init__(self, outcome):
+        self.outcome = outcome
+        super().__init__(outcome)
+
 
 class YandexDuplex:
     input_format = output_format = TELEPHONY_PCM
     capabilities = YANDEX
 
-    def __init__(self, folder, key, model, voice, instructions=None):
+    def __init__(self, folder, key, model, voice, instructions=None, *,
+                 echo_guard=False, end_call_tool=False):
         if not isinstance(folder, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", folder):
             raise ValueError("explicit Yandex folder required")
         try:
@@ -54,6 +75,9 @@ class YandexDuplex:
         self.model = model
         self.voice = voice
         self.instructions = instructions
+        self.echo_guard = echo_guard
+        self.end_call_tool = end_call_tool
+        self.ended_outcome = None
 
     def credentials_ready(self):
         try:
@@ -76,7 +100,7 @@ class YandexDuplex:
                            "voice": self.voice},
             },
             "max_output_tokens": 160,
-            "tools": [],
+            "tools": [END_CALL_TOOL] if self.end_call_tool else [],
         }
         if self.model.split("/")[0] == "speech-realtime-max-tts-live":
             session["reasoning"] = {"effort": "none"}
@@ -151,25 +175,57 @@ class YandexDuplex:
         """One session; provider VAD interrupts audio, not inbound capture."""
         playback = AudioPlayback(media.write, max_bytes=128000, timeout=2)
         playback.start()
+        self.ended_outcome = None
         active_id = None
         interrupted = 0
         responses = 0
         input_bytes = 0
         output_bytes = 0
         discard_bytes = 0
+        dropped_input_bytes = 0
+        user_transcripts = 0
+        assistant_transcripts = 0
         tail = b""
+        end_outcome = None
+        ending = False
+        last_busy = 0.0
 
         def clean_media_end(exc):
             if isinstance(exc, BaseExceptionGroup):
                 return all(clean_media_end(item) for item in exc.exceptions)
             return getattr(exc, "media_reason", None) == "media_closed"
 
+        def find_end_call(exc):
+            if isinstance(exc, BaseExceptionGroup):
+                for item in exc.exceptions:
+                    found = find_end_call(item)
+                    if found is not None:
+                        return found
+                return None
+            return exc if isinstance(exc, EndCallRequested) else None
+
         async def send_input():
-            nonlocal input_bytes
+            nonlocal input_bytes, dropped_input_bytes, last_busy, ending
+            loop = asyncio.get_running_loop()
             while True:
                 pcm = await media.receive()
                 if not isinstance(pcm, bytes) or len(pcm) != 320:
                     raise ValueError("invalid telephone PCM frame")
+                if ending:
+                    dropped_input_bytes += len(pcm)
+                    continue
+                if self.echo_guard:
+                    now = loop.time()
+                    busy = active_id is not None or playback.pending_bytes > 0
+                    if busy:
+                        last_busy = now
+                    if busy:
+                        dropped_input_bytes += len(pcm)
+                        continue
+                    # Acoustic echo often outlives the last played frame.
+                    if now < last_busy + 0.25:
+                        dropped_input_bytes += len(pcm)
+                        continue
                 await asyncio.wait_for(ws.send_json({
                     "type": "input_audio_buffer.append",
                     "audio": base64.b64encode(pcm).decode("ascii"),
@@ -188,6 +244,7 @@ class YandexDuplex:
 
         async def receive_output():
             nonlocal active_id, responses, output_bytes, discard_bytes, tail
+            nonlocal end_outcome, ending, user_transcripts, assistant_transcripts
             while True:
                 event = await self.event(ws)
                 kind = event["type"]
@@ -231,13 +288,43 @@ class YandexDuplex:
                                 playback.submit(tail)
                             tail = b""
                             active_id = None
+                            if end_outcome is not None:
+                                while playback.pending_bytes > 0:
+                                    await asyncio.sleep(0.02)
+                                await asyncio.sleep(0.25)
+                                raise EndCallRequested(end_outcome)
                         else:
                             raise ValueError("unknown Yandex terminal status")
-                elif kind.startswith("response.function_call") or kind.startswith("response.mcp_call"):
+                elif kind == "conversation.item.input_audio_transcription.completed":
+                    if isinstance(event.get("transcript"), str):
+                        user_transcripts += 1
+                elif kind == "response.output_audio_transcript.done":
+                    if isinstance(event.get("transcript"), str):
+                        assistant_transcripts += 1
+                elif kind == "response.function_call_arguments.done":
+                    if not self.end_call_tool or event.get("name") != "end_call":
+                        raise ValueError("tools are not enabled in staging")
+                    try:
+                        arguments = json.loads(event.get("arguments") or "{}")
+                    except (TypeError, ValueError):
+                        raise ValueError("invalid end_call arguments") from None
+                    outcome = arguments.get("outcome") if isinstance(arguments, dict) else None
+                    if not isinstance(outcome, str) or not outcome.strip() or len(outcome) > 64:
+                        raise ValueError("invalid end_call outcome")
+                    end_outcome = outcome.strip()
+                    ending = True
+                elif kind == "response.function_call_arguments.delta":
+                    if not self.end_call_tool:
+                        raise ValueError("tools are not enabled in staging")
+                    # The complete arguments arrive in ...arguments.done.
+                elif kind.startswith("response.mcp_call"):
                     raise ValueError("tools are not enabled in staging")
                 elif kind == "response.output_item.done":
-                    if event.get("item", {}).get("type") in ("function_call", "mcp_call"):
-                        raise ValueError("tools are not enabled in staging")
+                    item = event.get("item", {})
+                    if item.get("type") in ("function_call", "mcp_call"):
+                        if not (self.end_call_tool and item.get("type") == "function_call"
+                                and item.get("name") == "end_call"):
+                            raise ValueError("tools are not enabled in staging")
 
         async def watch_playback():
             while True:
@@ -252,12 +339,19 @@ class YandexDuplex:
                 group.create_task(send_input())
                 group.create_task(receive_output())
                 group.create_task(watch_playback())
+        except EndCallRequested as exc:
+            self.ended_outcome = exc.outcome
         except BaseExceptionGroup as exc:
             # A normal telephone hangup closes the media WebSocket without a
             # transport failure. The handler still gets the ESL terminal event
             # and releases the reservation; keep this path quiet.
-            if not clean_media_end(exc):
-                raise
+            if clean_media_end(exc):
+                pass
+            else:
+                end_request = find_end_call(exc)
+                if end_request is None:
+                    raise
+                self.ended_outcome = end_request.outcome
         finally:
             await playback.close()
             # Close paths in the caller stop the media bridge; an actual
@@ -265,5 +359,9 @@ class YandexDuplex:
             self.last_metrics = {
                 "input_pcm_bytes": input_bytes, "output_pcm_bytes": output_bytes,
                 "discarded_provider_bytes": discard_bytes, "responses": responses,
-                "interruptions": interrupted, "playback": playback.metrics_summary(),
+                "interruptions": interrupted, "echo_guard_dropped_bytes": dropped_input_bytes,
+                "user_transcripts": user_transcripts,
+                "assistant_transcripts": assistant_transcripts,
+                "ended_outcome": self.ended_outcome,
+                "playback": playback.metrics_summary(),
             }

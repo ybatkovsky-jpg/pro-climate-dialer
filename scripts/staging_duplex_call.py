@@ -77,6 +77,8 @@ async def run(args, *, observation=None):
             os.environ.get("YC_REALTIME_API_KEY"),
             args.yandex_model, args.yandex_voice,
             instructions=prompt,
+            echo_guard=True,
+            end_call_tool=bool(prompt),
         )
     if mode == "local":
         from tone.pipeline import StreamingCTCPipeline
@@ -154,6 +156,13 @@ async def run(args, *, observation=None):
                     finally:
                         print(json.dumps(getattr(yandex, "last_metrics", {}),
                                          ensure_ascii=False), flush=True)
+                    if yandex.ended_outcome:
+                        await asyncio.sleep(0.2)
+                        reply = await esl.api(f"uuid_kill {self.uuid}")
+                        if not reply.strip().startswith("+OK"):
+                            raise ConnectionError("hangup not acknowledged")
+                        self.terminal = True
+                        self.media.mark_terminal()
                 else:
                     await self.media.listen()
                     await self.media.start()
