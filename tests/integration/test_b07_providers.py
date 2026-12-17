@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -15,6 +16,7 @@ from core.qwen_omni_tts import QwenOmniStreamingTTS
 from core.yandex_duplex import YandexDuplex
 from core.provider_selector import ProviderSelector, VoiceProfile, Readiness
 from core.provider_state_store import ProviderStateStore
+from core.do_not_call import add_number
 from core.voice_budget import VoiceBudget, BudgetExceeded
 from scripts import staging_duplex_call as stage
 
@@ -156,6 +158,18 @@ async def test_real_entry_missing_key_never_connects(tmp_path,monkeypatch):
     with pytest.raises(ProviderFailure) as caught:
         await stage.run(cfg)
     assert caught.value.reason=="missing_key"
+    esl.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_suppressed_number_is_blocked_before_esl_or_cloud(tmp_path,monkeypatch):
+    cfg = args(tmp_path, monkeypatch)
+    suppression = Path(cfg.state).with_suffix(".do-not-call.json")
+    add_number(suppression, cfg.call)
+    esl = MagicMock()
+    monkeypatch.setattr(stage, "LegacyESLClient", esl)
+    with pytest.raises(RuntimeError, match="do-not-call"):
+        await stage.run(cfg)
     esl.assert_not_called()
 
 
