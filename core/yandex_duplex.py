@@ -111,12 +111,30 @@ class YandexDuplex:
                 event = await self.event(ws)
                 if event["type"] == "session.updated":
                     session = event["session"]
+                    audio = session.get("audio")
+                    if not isinstance(audio, dict):
+                        raise ValueError("Yandex did not confirm telephone PCM format")
                     for direction in ("input", "output"):
-                        fmt = session["audio"][direction]["format"]
-                        if fmt.get("type") != "audio/pcm" or fmt.get("rate") != 8000:
+                        part = audio.get(direction)
+                        fmt = part.get("format") if isinstance(part, dict) else None
+                        if not isinstance(fmt, dict) or fmt.get("type") != "audio/pcm":
                             raise ValueError("Yandex did not confirm telephone PCM format")
-                    if session.get("output_modalities") != ["audio"]:
+                        # Yandex applies the requested 8 kHz rate but currently
+                        # reports rate=null in session.updated. An explicit
+                        # non-telephone rate is still rejected.
+                        rate = fmt.get("rate")
+                        if rate is not None and rate != 8000:
+                            raise ValueError("Yandex did not confirm telephone PCM format")
+                    modalities = session.get("output_modalities")
+                    if not isinstance(modalities, list) or "audio" not in modalities:
                         raise ValueError("Yandex did not confirm audio output")
+                    # Yandex sends an initial session.updated with the default
+                    # voice before the update with the requested voice.
+                    # Do not start audio on the default configuration.
+                    output = audio.get("output")
+                    voice = output.get("voice") if isinstance(output, dict) else None
+                    if isinstance(voice, str) and voice.lower() != self.voice.lower():
+                        continue
                     return
 
     @asynccontextmanager

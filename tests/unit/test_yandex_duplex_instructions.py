@@ -1,4 +1,9 @@
 """YandexDuplex accepts an approved system prompt."""
+import asyncio
+import json
+from types import SimpleNamespace
+
+import aiohttp
 import pytest
 
 from core.yandex_duplex import DEFAULT_INSTRUCTIONS, YandexDuplex
@@ -30,3 +35,43 @@ def test_instructions_length_limit():
         YandexDuplex(
             "folder", "offline-key", "model", "sofia", instructions="x" * 64001
         )
+
+
+class _FakeWS:
+    def __init__(self, events):
+        self.incoming = asyncio.Queue()
+        for event in events:
+            self.incoming.put_nowait(event)
+        self.sent = []
+        self.received = 0
+
+    async def receive(self):
+        self.received += 1
+        event = await self.incoming.get()
+        return SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps(event))
+
+    async def send_json(self, event):
+        self.sent.append(event)
+
+
+async def test_configure_waits_for_the_requested_voice_update():
+    provider = YandexDuplex(
+        "folder", "offline-key", "speech-realtime-max-tts-live/latest",
+        "sofia", instructions="Утверждённый промпт.",
+    )
+    default_session = provider.config()["session"]
+    default_session["audio"]["input"]["format"]["rate"] = None
+    default_session["audio"]["output"]["format"]["rate"] = None
+    default_session["audio"]["output"]["voice"] = "denis"
+    default_session["output_modalities"] = ["text", "audio"]
+    desired_session = provider.config()["session"]
+    desired_session["audio"]["input"]["format"]["rate"] = None
+    desired_session["audio"]["output"]["format"]["rate"] = None
+    desired_session["output_modalities"] = ["text", "audio"]
+    ws = _FakeWS([
+        {"type": "session.updated", "session": default_session},
+        {"type": "session.updated", "session": desired_session},
+    ])
+    await provider.configure(ws)
+    assert ws.received == 2
+    assert ws.sent[0]["type"] == "session.update"
