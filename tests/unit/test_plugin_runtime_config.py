@@ -23,6 +23,25 @@ def test_declared_app_factories_are_importable():
         assert callable(getattr(module, attribute)), name
 
 
+def test_plugin_app_factories_build_without_channel(tmp_path, monkeypatch):
+    monkeypatch.setenv("STUDIO_DB_PATH", str(tmp_path / "studio.db"))
+    monkeypatch.setenv("STUDIO_STAGING_STATE_PATH", str(tmp_path / "staging.db"))
+    monkeypatch.setenv("STATE", str(tmp_path / "state.db"))
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "unused.db"))
+    monkeypatch.setenv("STUDIO_GENERATION_PROVIDER", "mock")
+    monkeypatch.setenv("STUDIO_ALLOW_EXTERNAL_GENERATION", "0")
+    monkeypatch.delenv("PCL_NODE_ID", raising=False)
+    monkeypatch.delenv("PCL_CHANNEL_SECRET", raising=False)
+
+    from plugins.studio import create_app as create_studio_app
+    from plugins.voice import create_app as create_voice_app
+
+    studio = create_studio_app()
+    voice = create_voice_app()
+    assert studio is not None
+    assert voice is not None
+
+
 def test_unknown_profile_and_plugin_are_rejected():
     config = load_plugins_config()
     with pytest.raises(ValueError):
