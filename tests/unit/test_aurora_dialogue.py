@@ -1,6 +1,7 @@
 """Deterministic dialogue controller for the Aurora/KPRF scenario."""
 from core.aurora_dialogue import (
     CAN_INTERRUPT,
+    CAN_INTERRUPT_MOOD_NEGATIVE,
     CONTACTS,
     DISCUSS,
     FAREWELL,
@@ -138,7 +139,7 @@ def test_transcript_hints_cover_short_answers_and_meta_questions():
     dialogue2.handle_route("start")
     assert dialogue2.classify_transcript(
         "Так себе, Аврора. Тебя можно перебивать?"
-    ) == "can_interrupt"
+    ) == "can_interrupt_mood_negative"
     assert dialogue2.classify_transcript(
         "Чем коммунизм лучше, чем капитализм?"
     ) == "program_question"
@@ -168,6 +169,15 @@ def test_transcript_mood_is_acknowledged_then_availability_is_repeated():
     assert dialogue.classify_transcript("Так себе, если честно.") == "mood_negative"
     action = dialogue.handle_route("mood_negative")
     assert MOOD_NEGATIVE in action.text
+    assert "минутка" in action.text
+    assert dialogue.stage == "availability"
+
+
+def test_mood_negative_and_interrupt_are_handled_together():
+    dialogue = AuroraDialogue()
+    dialogue.handle_route("start")
+    action = dialogue.handle_route("can_interrupt_mood_negative")
+    assert CAN_INTERRUPT_MOOD_NEGATIVE in action.text
     assert "минутка" in action.text
     assert dialogue.stage == "availability"
 

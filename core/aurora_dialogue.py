@@ -86,6 +86,11 @@ CAN_INTERRUPT = (
     "Понимаю, товарищ! Я стараюсь не перебивать и дожидаюсь ответа. Говорите, я слушаю."
 )
 
+CAN_INTERRUPT_MOOD_NEGATIVE = (
+    "Понимаю, что настроение не самое бодрое, товарищ. Надеюсь, дальше день "
+    "станет лучше! Я стараюсь не перебивать и дожидаюсь ответа. Говорите, я слушаю."
+)
+
 MOOD_POSITIVE = "Я рада это слышать, товарищ!"
 MOOD_NEGATIVE = "Понимаю, товарищ. Надеюсь, дальше день станет немного лучше!"
 DISCUSS = "Конечно, товарищ! С удовольствием обсудим."
@@ -185,6 +190,7 @@ INTENT_DESCRIPTIONS = {
     "what_to_do": "Спрашивает, что ему придётся делать в партии.",
     "revolution_question": "Спрашивает, хотят ли коммунисты совершить революцию.",
     "can_interrupt": "Спрашивает, можно ли его перебивать, как бот реагирует на перебивание.",
+    "can_interrupt_mood_negative": "Говорит, что настроение неважное, и одновременно спрашивает, можно ли его перебивать.",
     "mood_positive": "Говорит, что настроение хорошее, бодрое, отличное.",
     "mood_negative": "Говорит, что настроение плохое, так себе, неважное.",
     "discuss": "Хочет обсудить, подискутировать, поговорить, готов к беседе.",
@@ -201,14 +207,17 @@ OBJECTION_INTENTS = (
 
 ALLOWED = {
     "startup": ("start", "do_not_call", "unknown"),
-    "availability": ("available", "busy", "can_interrupt", "mood_positive",
+    "availability": ("available", "busy", "can_interrupt",
+                     "can_interrupt_mood_negative", "mood_positive",
                      "mood_negative", "discuss", "program_question", "goodbye",
                      "do_not_call", *OBJECTION_INTENTS, "unknown"),
     "interest": ("interested", "not_interested", "discuss", "program_question",
-                 "can_interrupt", "goodbye", "do_not_call", *OBJECTION_INTENTS,
+                 "can_interrupt", "can_interrupt_mood_negative", "goodbye",
+                 "do_not_call", *OBJECTION_INTENTS,
                  "unknown"),
     "contact_offer": ("contacts_yes", "contacts_no", "discuss", "program_question",
-                      "can_interrupt", "goodbye", "do_not_call", *OBJECTION_INTENTS,
+                      "can_interrupt", "can_interrupt_mood_negative", "goodbye",
+                      "do_not_call", *OBJECTION_INTENTS,
                       "unknown"),
 }
 
@@ -337,6 +346,9 @@ class AuroraDialogue:
         if intent == "goodbye":
             self.stage = "ended"
             return SpeechAction(FAREWELL, terminal=True, outcome="completed")
+        if intent == "can_interrupt_mood_negative":
+            question = QUESTIONS.get(self.stage, "")
+            return SpeechAction(f"{CAN_INTERRUPT_MOOD_NEGATIVE} {question}".strip())
         if intent == "can_interrupt":
             question = QUESTIONS.get(self.stage, "")
             return SpeechAction(f"{CAN_INTERRUPT} {question}".strip())
@@ -421,6 +433,9 @@ class AuroraDialogue:
             # follows. A do-not-call request was handled above.
             return "start"
         if "перебив" in text:
+            if any(phrase in text for phrase in (
+                    "так себе", "не очень", "плох", "неважн")):
+                return "can_interrupt_mood_negative"
             return "can_interrupt"
         if any(phrase in text for phrase in (
             "ты робот", "вы робот", "ты бот", "вы бот",
@@ -513,7 +528,8 @@ class AuroraDialogue:
         """A short, human-sounding lead-in for the next scripted reply."""
         if intent in ("start", "unknown", "do_not_call", "goodbye", "mood_positive",
                       "mood_negative", "can_interrupt", "robot", "prank", "busy",
-                      "no_time", "not_interested", "not_interested_politics"):
+                      "no_time", "not_interested", "not_interested_politics",
+                      "can_interrupt_mood_negative"):
             return ""
         if intent == "available":
             pool = ("Отлично!", "Ага, поняла!", "Очень хорошо!")
