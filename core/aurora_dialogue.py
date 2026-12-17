@@ -7,6 +7,7 @@ scripted line selected by this controller. This keeps hard rules such as
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 
@@ -79,6 +80,19 @@ ROLE_STYLE = (
 DO_NOT_CALL = (
     "Уважаю ваше решение. Передаю запрос на исключение вашего номера из списка "
     "обзвона. Всего доброго!"
+)
+
+CAN_INTERRUPT = (
+    "Понимаю, товарищ! Я стараюсь не перебивать и дожидаюсь ответа. Говорите, я слушаю."
+)
+
+MOOD_POSITIVE = "Я рада это слышать, товарищ!"
+MOOD_NEGATIVE = "Понимаю, товарищ. Надеюсь, дальше день станет немного лучше!"
+DISCUSS = "Конечно, товарищ! С удовольствием обсудим."
+PROGRAM_QUESTION = (
+    "Это большой и важный вопрос, товарищ! Наша позиция подробно изложена в "
+    "программе партии на официальном сайте kprf.ru. Хотите, я дам официальные "
+    "контакты регионального отделения?"
 )
 
 NO_TIME = (
@@ -170,6 +184,11 @@ INTENT_DESCRIPTIONS = {
     "dues_question": "Спрашивает, сколько стоят членские взносы.",
     "what_to_do": "Спрашивает, что ему придётся делать в партии.",
     "revolution_question": "Спрашивает, хотят ли коммунисты совершить революцию.",
+    "can_interrupt": "Спрашивает, можно ли его перебивать, как бот реагирует на перебивание.",
+    "mood_positive": "Говорит, что настроение хорошее, бодрое, отличное.",
+    "mood_negative": "Говорит, что настроение плохое, так себе, неважное.",
+    "discuss": "Хочет обсудить, подискутировать, поговорить, готов к беседе.",
+    "program_question": "Задаёт общий вопрос о коммунизме, капитализме, идеологии или программе партии.",
     "unknown": "Ответ неясный, уклончивый или не относится ни к одному варианту.",
 }
 
@@ -182,11 +201,15 @@ OBJECTION_INTENTS = (
 
 ALLOWED = {
     "startup": ("start", "do_not_call", "unknown"),
-    "availability": ("available", "busy", "goodbye", "do_not_call", *OBJECTION_INTENTS, "unknown"),
-    "interest": ("interested", "not_interested", "goodbye", "do_not_call",
-                 *OBJECTION_INTENTS, "unknown"),
-    "contact_offer": ("contacts_yes", "contacts_no", "goodbye", "do_not_call",
-                      *OBJECTION_INTENTS, "unknown"),
+    "availability": ("available", "busy", "can_interrupt", "mood_positive",
+                     "mood_negative", "discuss", "program_question", "goodbye",
+                     "do_not_call", *OBJECTION_INTENTS, "unknown"),
+    "interest": ("interested", "not_interested", "discuss", "program_question",
+                 "can_interrupt", "goodbye", "do_not_call", *OBJECTION_INTENTS,
+                 "unknown"),
+    "contact_offer": ("contacts_yes", "contacts_no", "discuss", "program_question",
+                      "can_interrupt", "goodbye", "do_not_call", *OBJECTION_INTENTS,
+                      "unknown"),
 }
 
 STAGE_TEXT = {
@@ -314,11 +337,29 @@ class AuroraDialogue:
         if intent == "goodbye":
             self.stage = "ended"
             return SpeechAction(FAREWELL, terminal=True, outcome="completed")
+        if intent == "can_interrupt":
+            question = QUESTIONS.get(self.stage, "")
+            return SpeechAction(f"{CAN_INTERRUPT} {question}".strip())
+        if intent == "discuss":
+            if self.stage == "availability":
+                self.stage = "interest"
+                return SpeechAction(PARTY_INTRO)
+            if self.stage == "interest":
+                return SpeechAction(f"{DISCUSS} {INTEREST_QUESTION}")
+            if self.stage == "contact_offer":
+                return SpeechAction(f"{DISCUSS} {CONTACT_QUESTION}")
+        if intent == "program_question":
+            self.stage = "contact_offer"
+            return SpeechAction(PROGRAM_QUESTION)
 
         if self.stage == "availability":
             if intent == "available":
                 self.stage = "interest"
                 return SpeechAction(PARTY_INTRO)
+            if intent == "mood_positive":
+                return SpeechAction(f"{MOOD_POSITIVE} {AVAILABILITY_QUESTION}")
+            if intent == "mood_negative":
+                return SpeechAction(f"{MOOD_NEGATIVE} {AVAILABILITY_QUESTION}")
             if intent in OBJECTION_INTENTS:
                 return self._objection(intent)
             return SpeechAction(f"Простите, товарищ, я не совсем поняла. {AVAILABILITY_QUESTION}")
@@ -350,3 +391,146 @@ class AuroraDialogue:
 
         self.stage = "ended"
         return SpeechAction(FAREWELL, terminal=True, outcome="completed")
+
+    @staticmethod
+    def _has_word(text: str, word: str) -> bool:
+        return re.search(rf"(?<!\w){re.escape(word)}(?!\w)", text) is not None
+
+    def classify_transcript(self, transcript: str) -> str | None:
+        """High-confidence intent hints from the ASR text.
+
+        The speech-to-speech route tool is useful for paraphrased objections,
+        but it misses very short answers such as «да» and several meta
+        questions. Clear phrases are classified here; the model remains the
+        fallback for everything not covered.
+        """
+        if not isinstance(transcript, str):
+            return None
+        text = transcript.lower().replace("ё", "е")
+        text = " ".join(re.sub(r"[^a-zа-я0-9 ]+", " ", text).split())
+        if not text:
+            return None
+
+        if any(phrase in text for phrase in (
+            "больше не звон", "не звоните", "не надо звон", "не звонить",
+            "уберите мой номер", "удалите мой номер", "исключите",
+        )):
+            return "do_not_call"
+        if self.stage == "startup":
+            # The first sound is the callee answering the call; the greeting
+            # follows. A do-not-call request was handled above.
+            return "start"
+        if "перебив" in text:
+            return "can_interrupt"
+        if any(phrase in text for phrase in (
+            "ты робот", "вы робот", "ты бот", "вы бот",
+            "искусственный интеллект",
+        )):
+            return "robot"
+        if "розыгрыш" in text or "прикол" in text:
+            return "prank"
+        if "откуда" in text and ("номер" in text or "телефон" in text):
+            return "number_source"
+        if any(phrase in text for phrase in (
+            "подискут", "дискут", "обсуд", "поговор", "побесед",
+        )) and not any(phrase in text for phrase in ("не хочу", "не буду")):
+            return "discuss"
+        if (("коммунизм" in text and any(phrase in text for phrase in (
+                "капитализм", "чем лучше", "почему", "лучше")))
+                or ("программ" in text and any(phrase in text for phrase in (
+                    "расскаж", "подроб", "вопрос")))):
+            return "program_question"
+
+        if "не интересуюсь политикой" in text or (
+                "политик" in text and "не интерес" in text):
+            return "not_interested_politics"
+        if "утоп" in text:
+            return "utopia"
+        if "капитализм" in text and any(
+                phrase in text for phrase in ("устраивает", "нравится")):
+            return "capitalism_ok"
+        if ("ссср" in text or "советский союз" in text) and any(
+                phrase in text for phrase in ("развал", "распал", "прекратил")):
+            return "ussr_collapsed"
+        if ("партии" in text and "одинаков" in text):
+            return "all_parties_same"
+        if "предпринимател" in text:
+            return "entrepreneur"
+        if "не доверяю политик" in text:
+            return "distrust_politicians"
+        if "нет времени" in text or "некогда" in text:
+            return "no_time"
+        if "поздно вступать" in text or "уже поздно" in text:
+            return "too_late"
+        if "взнос" in text:
+            return "dues_question"
+        if "платить" in text and any(
+                phrase in text for phrase in ("за это", "член", "будут")):
+            return "pay_question"
+        if any(phrase in text for phrase in (
+                "придется делать", "что мне делать", "обязанност",
+                "что нужно делать")):
+            return "what_to_do"
+        if "революц" in text:
+            return "revolution_question"
+
+        negative = any(phrase in text for phrase in (
+            "не интерес", "не хочу", "не надо", "неудобно", "не сейчас",
+            "занят", "не могу", "не готов", "не буду", "нет времени",
+        ))
+        bare_no = self._has_word(text, "нет")
+        positive = any(phrase in text for phrase in (
+            "интересно", "расскаж", "давай", "хочу", "конечно", "согласен",
+            "согласна", "удобно", "есть минутка", "найдется минутка",
+            "слушаю", "бодро", "хорошо", "отлично",
+        )) or self._has_word(text, "да")
+
+        if self.stage == "availability":
+            if any(phrase in text for phrase in ("так себе", "не очень", "плох")):
+                return "mood_negative"
+            if not negative and not bare_no and any(
+                    phrase in text for phrase in ("хорошо", "отлично", "бодро")):
+                return "mood_positive"
+            if negative or (bare_no and not positive):
+                return "busy"
+            if positive or any(phrase in text for phrase in (
+                    "есть минутка", "найдется минутка", "слушаю")):
+                return "available"
+        elif self.stage == "interest":
+            if negative or (bare_no and not positive):
+                return "not_interested"
+            if positive:
+                return "interested"
+        elif self.stage == "contact_offer":
+            if negative or (bare_no and not positive):
+                return "contacts_no"
+            if positive or any(phrase in text for phrase in (
+                    "скидывай", "пришли", "дайте", "контакты")):
+                return "contacts_yes"
+        return None
+
+    def acknowledgment(self, intent: str, action: SpeechAction) -> str:
+        """A short, human-sounding lead-in for the next scripted reply."""
+        if intent in ("start", "unknown", "do_not_call", "goodbye", "mood_positive",
+                      "mood_negative", "can_interrupt", "robot", "prank", "busy",
+                      "no_time", "not_interested", "not_interested_politics"):
+            return ""
+        if intent == "available":
+            pool = ("Отлично!", "Ага, поняла!", "Очень хорошо!")
+        elif intent == "interested":
+            pool = ("Очень хорошо, я вас поняла!", "Ага, поняла!", "Да-да, слышу вас!")
+        elif intent == "contacts_yes":
+            pool = ("Да-да, конечно!", "Хорошо, сейчас подскажу!", "Конечно!")
+        elif intent == "contacts_no":
+            pool = ("Поняла вас.",)
+        elif intent == "discuss":
+            pool = ("Очень хорошо!", "Да-да, конечно!", "Ага, поняла!")
+        elif intent == "program_question":
+            pool = ("Хорошо, я вас поняла.", "Ага, понимаю.", "Так, поняла.")
+        elif intent == "number_source":
+            pool = ("Конечно, объясню.", "Да-да, конечно.")
+        elif intent in OBJECTION_INTENTS:
+            pool = ("Ага, понимаю.", "Поняла вас.", "Да-да, слышу вас.")
+        else:
+            return ""
+        return pool[self.turns % len(pool)]

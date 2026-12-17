@@ -1,12 +1,16 @@
 """Deterministic dialogue controller for the Aurora/KPRF scenario."""
 from core.aurora_dialogue import (
+    CAN_INTERRUPT,
     CONTACTS,
+    DISCUSS,
     FAREWELL,
     GREETING,
     INTERESTED,
+    MOOD_NEGATIVE,
     NO_TIME,
     PARTY_INTRO,
     POLITICS_NO,
+    PROGRAM_QUESTION,
     AuroraDialogue,
 )
 
@@ -117,3 +121,69 @@ def test_goodbye_uses_stage_five_farewell():
     assert action.text == FAREWELL
     assert action.terminal
     assert dialogue.stage == "ended"
+
+
+def test_transcript_hints_cover_short_answers_and_meta_questions():
+    dialogue = AuroraDialogue()
+    dialogue.handle_route("start")
+    assert dialogue.classify_transcript("Да, удобно, слушаю вас.") == "available"
+    dialogue.handle_route("available")
+    assert dialogue.classify_transcript(
+        "Да, очень интересно. Давайте нам подробную информацию."
+    ) == "interested"
+    dialogue.handle_route("interested")
+    assert dialogue.classify_transcript("Нет.") == "contacts_no"
+
+    dialogue2 = AuroraDialogue()
+    dialogue2.handle_route("start")
+    assert dialogue2.classify_transcript(
+        "Так себе, Аврора. Тебя можно перебивать?"
+    ) == "can_interrupt"
+    assert dialogue2.classify_transcript(
+        "Чем коммунизм лучше, чем капитализм?"
+    ) == "program_question"
+
+
+def test_transcript_meta_intents_get_non_terminal_answers():
+    dialogue = AuroraDialogue()
+    dialogue.handle_route("start")
+    action = dialogue.handle_route("can_interrupt")
+    assert CAN_INTERRUPT in action.text
+    assert "минутка" in action.text
+    assert dialogue.stage == "availability"
+
+    dialogue.handle_route("available")
+    action = dialogue.handle_route("discuss")
+    assert DISCUSS in action.text
+    assert dialogue.stage == "interest"
+
+    action = dialogue.handle_route("program_question")
+    assert PROGRAM_QUESTION in action.text
+    assert dialogue.stage == "contact_offer"
+
+
+def test_transcript_mood_is_acknowledged_then_availability_is_repeated():
+    dialogue = AuroraDialogue()
+    dialogue.handle_route("start")
+    assert dialogue.classify_transcript("Так себе, если честно.") == "mood_negative"
+    action = dialogue.handle_route("mood_negative")
+    assert MOOD_NEGATIVE in action.text
+    assert "минутка" in action.text
+    assert dialogue.stage == "availability"
+
+
+def test_transcript_detects_objections_and_hard_stop():
+    dialogue = AuroraDialogue()
+    dialogue.handle_route("start")
+    assert dialogue.classify_transcript("Больше мне не звоните.") == "do_not_call"
+    assert dialogue.classify_transcript("Вы робот?") == "robot"
+    assert dialogue.classify_transcript("Сколько стоят членские взносы?") == "dues_question"
+    assert dialogue.classify_transcript("Откуда у вас мой номер?") == "number_source"
+
+
+def test_acknowledgments_are_not_added_to_greeting_or_unknown():
+    dialogue = AuroraDialogue()
+    greeting = dialogue.handle_route("start")
+    assert dialogue.acknowledgment("start", greeting) == ""
+    dialogue.handle_route("unknown")
+    assert dialogue.acknowledgment("unknown", dialogue.handle_route("unknown")) == ""

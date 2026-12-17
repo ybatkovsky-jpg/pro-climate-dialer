@@ -68,6 +68,7 @@ class AuroraYandex(YandexDuplex):
         route_call = None
         speech_action = None
         audio_tail = b""
+        last_user_transcript = ""
 
         async def send_input():
             nonlocal input_bytes, dropped_input_bytes, mode, listen_after
@@ -89,6 +90,7 @@ class AuroraYandex(YandexDuplex):
             nonlocal mode, listen_after, output_bytes, responses
             nonlocal user_transcripts, assistant_transcripts
             nonlocal current_response, route_call, speech_action, audio_tail
+            nonlocal last_user_transcript
             while True:
                 event = await self.event(ws)
                 kind = event["type"]
@@ -134,6 +136,7 @@ class AuroraYandex(YandexDuplex):
                 if kind == "conversation.item.input_audio_transcription.completed":
                     if isinstance(event.get("transcript"), str):
                         user_transcripts += 1
+                        last_user_transcript = event["transcript"]
                     continue
                 if kind == "response.output_audio_transcript.done":
                     if isinstance(event.get("transcript"), str):
@@ -162,6 +165,13 @@ class AuroraYandex(YandexDuplex):
                     current_response = None
                     if mode == "listen":
                         intent = route_call["intent"] if route_call else "unknown"
+                        transcript_intent = (
+                            self.dialogue.classify_transcript(last_user_transcript)
+                            if last_user_transcript else None
+                        )
+                        if transcript_intent is not None:
+                            intent = transcript_intent
+                        last_user_transcript = ""
                         call_id = route_call.get("call_id") if route_call else ""
                         if call_id:
                             await asyncio.wait_for(ws.send_json({
@@ -177,13 +187,18 @@ class AuroraYandex(YandexDuplex):
                         action = self.dialogue.handle_route(intent)
                         if action.opt_out:
                             self.last_opt_out = True
+                        acknowledgment = self.dialogue.acknowledgment(intent, action)
+                        speech_text = (
+                            f"{acknowledgment} {action.text}"
+                            if acknowledgment else action.text
+                        )
                         speech_action = action
                         mode = "speak"
                         await asyncio.wait_for(ws.send_json({
                             "type": "session.update",
                             "session": {
                                 "type": "realtime",
-                                "instructions": self.dialogue.speech_instruction(action.text),
+                                "instructions": self.dialogue.speech_instruction(speech_text),
                                 "tools": [],
                             },
                         }), 2)
