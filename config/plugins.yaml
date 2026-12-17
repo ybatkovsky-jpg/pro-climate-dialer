@@ -1,0 +1,28 @@
+# Deployment profiles for the plugin/channel runtime.
+# See docs/HYBRID_PLUGINS.md.
+version: 1
+
+plugins:
+  studio:
+    app: "plugins.studio:create_app"
+    description: "Voice Scenario Studio: scenarios, knowledge, recordings, simulations"
+    host_env: STUDIO_HOST
+    host: 127.0.0.1
+    port_env: STUDIO_PORT
+    port: 8081
+
+  voice:
+    app: "plugins.voice:create_app"
+    description: "Voice and telephony core: middleware API, ESL, Yandex Realtime"
+    host_env: APP_HOST
+    host: 127.0.0.1
+    port_env: APP_PORT
+    port: 8000
+
+profiles:
+  all:
+    plugins: [studio, voice]
+  studio:
+    plugins: [studio]
+  voice:
+    plugins: [voice]
