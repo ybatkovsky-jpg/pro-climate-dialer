@@ -282,6 +282,8 @@ def main():
     parser.add_argument("--caller-id")
     parser.add_argument("--gateway")
     parser.add_argument("--esl-port", type=int, default=8021)
+    parser.add_argument("--record-dir",
+                        help="absolute private 0700 directory for a WAV call recording")
     parser.add_argument("--tone-dir")
     parser.add_argument("--llm-model")
     parser.add_argument("--tts-model")
@@ -360,11 +362,19 @@ def main():
         budget_from_args(args)
     except ValueError as exc:
         parser.error(str(exc))
+    observation = {} if args.record_dir else None
     try:
-        asyncio.run(run(args))
+        asyncio.run(run(args, observation=observation))
     except (Exception, KeyboardInterrupt) as exc:
         print("Staging stopped:", failure_reason(exc), "; check durable state and SIP channel before retry")
         raise SystemExit(2) from None
+    if observation is not None:
+        print(json.dumps({
+            "session_uuid": observation.get("session_uuid"),
+            "recording_candidate": observation.get("recording_candidate"),
+            "recording_error": observation.get("recording_error"),
+            "provider_failure": observation.get("provider_failure"),
+        }, ensure_ascii=False))
 
 
 if __name__ == "__main__":
